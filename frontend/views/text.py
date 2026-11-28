@@ -27,6 +27,7 @@ from frontend.views.helpers import (
     theatre_city,
     theatre_label,
 )
+from frontend.views.mentions import render_description
 from frontend.views.organization import (
     THEATRE_PRODUCTION_SORTS,
     domain_date_label,
@@ -362,7 +363,7 @@ def render_text_page(data: dict) -> None:
     )
     if description := localized_field(data, "description"):
         st.subheader(_("Description"))
-        st.markdown(description)
+        render_description(description, "text", data.get("id"))
     _render_text_details(data)
     _render_text_connections(data)
     st.subheader(_("Where is this text staged?"))

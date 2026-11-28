@@ -10,6 +10,7 @@ from backend.orif import orif_documents
 from backend.taxonomy import FACETS, LAYER_LABELS, ORIGIN_LABELS, unmapped_source_tags
 from frontend.public_data import get_people_productions
 from frontend.views.helpers import entity_anchor, render_entity_title, render_orif_download, render_tags, theatre_label
+from frontend.views.mentions import render_description
 from frontend.views.organization import (
     domain_date_interval,
     domain_date_label,
@@ -320,7 +321,7 @@ def _render_overview(data: dict, memberships: list[dict]) -> None:
     with overview:
         if description:
             st.subheader("Beschreibung")
-            st.markdown(description)
+            render_description(description, "production", data.get("id"))
     with cast:
         _render_cast(memberships, data.get("text") or {})
 
