@@ -28,6 +28,7 @@ from backend.models import (
 from backend.reconciliation import (
     audit_event,
     ensure_credit,
+    find_candidates_in_session,
     normalize,
     queue_credit,
     resolve_id,
@@ -364,10 +365,11 @@ def _names(session: Session, texts: Iterable[Text], role: str) -> set[str]:
 class CreditPeople:
     """Lazy name lookup for one import or resolution, not a session-wide cache."""
 
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, *, review_nonexact: bool = False) -> None:
         """Bind the lookup to the caller's session."""
         self._session = session
         self._ids_by_name: dict[str, list[uuid.UUID]] | None = None
+        self.review_nonexact = review_nonexact
         self.review_cases: list[ReconciliationCase] = []
 
     def candidate_ids(self, name: str) -> list[uuid.UUID]:
@@ -491,10 +493,13 @@ def resolve_text(
 def _match_text(
     session: Session, payload: dict, source: Text | None, people: CreditPeople
 ) -> Text | ReconciliationCase | None:
-    text_ids = session.exec(
-        select(Text.id).join(TextTitle).where(TextTitle.normalized == normalize(payload["title"])).distinct()
-    ).all()
-    matches = list(session.exec(select(Text).where(Text.id.in_(text_ids))).all())
+    matches = list(
+        session.exec(
+            select(Text).where(
+                col(Text.id).in_(select(TextTitle.text_id).where(TextTitle.normalized == normalize(payload["title"])))
+            )
+        ).all()
+    )
     if genre := payload.get("genre"):
         compatible = {None, genre} | ({"novel", "film"} if genre == "other" else set())
         matches = [match for match in matches if match.genre in compatible]
@@ -507,17 +512,66 @@ def _match_text(
         adapter_names = {normalize(name) for name in adapters}
         matches = [match for match in matches if adapter_names == _names(session, [match], "adapter")]
     author_names = {normalize(name) for name in payload["authors"]}
-    families: dict[frozenset[uuid.UUID], list[Text]] = {}
-    for match in matches:
-        family = work_family(session, match.id)
-        known_authors = _names(session, family_roots(session, match.id), "author")
-        if not author_names or not known_authors or author_names & known_authors:
-            families[frozenset(text.id for text in family)] = family
+    families, uncertain = _author_matches(session, matches, author_names, strict=people.review_nonexact)
     if len(families) > 1:
         return _link_case(session, payload, matches, "Several works share this title; select a text.")
     if families:
         return _choose_family_text(session, next(iter(families.values())), matches, payload, people)
+    if uncertain:
+        return _link_case(session, payload, uncertain, "Title matches, but the complete author set is not identical.")
+    if people.review_nonexact and not matches and source is None:
+        return _similar_title_case(session, payload, author_names, people)
     return None
+
+
+def _author_matches(
+    session: Session, matches: list[Text], author_names: set[str], *, strict: bool
+) -> tuple[dict[frozenset[uuid.UUID], list[Text]], list[Text]]:
+    families: dict[frozenset[uuid.UUID], list[Text]] = {}
+    uncertain = []
+    for match in matches:
+        family = work_family(session, match.id)
+        known_authors = _names(session, family_roots(session, match.id), "author")
+        compatible = not author_names or not known_authors or bool(author_names & known_authors)
+        if author_names == known_authors or (not strict and compatible):
+            families[frozenset(text.id for text in family)] = family
+        elif compatible:
+            uncertain.append(match)
+    return families, uncertain
+
+
+def _similar_title_case(
+    session: Session, payload: dict, author_names: set[str], people: CreditPeople
+) -> Text | ReconciliationCase | None:
+    if not author_names:
+        return None
+    person_ids = {person_id for name in payload["authors"] for person_id in people.candidate_ids(name)}
+    if not person_ids:
+        return None
+    roots = set(
+        session.exec(
+            select(TextContribution.text_id).where(
+                col(TextContribution.person_id).in_(person_ids), TextContribution.role == "author"
+            )
+        ).all()
+    )
+    if not roots:
+        return None
+    components, _ = _family_components(session, roots)
+    rows = list(session.exec(select(Text).where(col(Text.id).in_(components))).all())
+    candidates = find_candidates_in_session(
+        session, EntityType.TEXT, payload, context={"authors": payload["authors"]}, candidate_rows=rows
+    )
+    close = [
+        candidate
+        for row in candidates
+        if row["similarity"] >= 0.8
+        and (candidate := session.get(Text, uuid.UUID(row["id"]))) is not None
+        and author_names == _names(session, family_roots(session, candidate.id), "author")
+    ]
+    return (
+        _link_case(session, payload, close, "Similar title with the same authors; confirm the text.") if close else None
+    )
 
 
 def _source_title_matches(

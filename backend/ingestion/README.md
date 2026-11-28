@@ -130,6 +130,15 @@ Reimports resolve publisher identity before matching titles. Changed nonempty te
 metadata queues review without creating a duplicate or overwriting canonical text
 fields; known identities only fill missing fields and credits automatically.
 
+New publisher observations reuse exactly one normalized title (including title
+variants) and complete author-set match automatically. Partial author matches,
+multiple work families, and similar titles with the same authors need review.
+Similarity checks use those authors' work families, including single-word title
+typos, with a minimum normalized title similarity of 0.8.
+Genuinely new titles are created automatically; different known authors can
+identify separate works with the same title. Existing source identities remain
+authoritative, and conflicts in known metadata still require review.
+
 Ambiguous person names do not abort an import or select an arbitrary namesake.
 Each affected text/production credit gets its own **person** review case with
 candidate IDs and the publisher's record URL. Other credits and records continue

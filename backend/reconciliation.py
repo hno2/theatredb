@@ -344,7 +344,7 @@ def _candidates(
     context: dict,
     source_id: uuid.UUID | None,
     *,
-    candidate_rows: list[Entity] | None = None,
+    candidate_rows: Sequence[Entity] | None = None,
     related_names: dict[uuid.UUID, dict[str | None, set[str]]] | None = None,
 ) -> list[dict]:
     model = ENTITY_MODELS[kind]
@@ -407,6 +407,18 @@ def find_candidates(
     """Explain possible matches; even strong recommendations require approval."""
     with get_session() as session:
         return _candidates(session, _kind(kind), incoming, context or {}, source_id)
+
+
+def find_candidates_in_session(
+    session: Session,
+    kind: EntityType | str,
+    incoming: dict,
+    *,
+    context: dict | None = None,
+    candidate_rows: Sequence[Entity] | None = None,
+) -> list[dict]:
+    """Reuse candidate matching inside an import's transaction."""
+    return _candidates(session, _kind(kind), incoming, context or {}, None, candidate_rows=candidate_rows)
 
 
 def queue_credit(

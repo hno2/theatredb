@@ -22,7 +22,7 @@ from backend.models import (
     Text,
     TextContribution,
 )
-from backend.texts import add_title, resolve_text_case
+from backend.texts import add_title, resolve_text, resolve_text_case
 
 
 @pytest.fixture
@@ -192,6 +192,35 @@ def test_publisher_queues_ambiguous_people_without_losing_or_leaking_credits(ses
     assert case.context["publisher_observations"][0]["url"] == target["url"]
     assert not session.exec(select(TextContribution).where(TextContribution.text_id == imported.id)).all()
     assert session.exec(select(TextContribution).where(TextContribution.text_id == unrelated.id)).one().role == "author"
+
+
+def test_publisher_exact_full_author_match_is_automatic_but_partial_and_similar_matches_need_review(session) -> None:
+    exact = resolve_text(session, "The long journey", ["Alice", "Bob"])
+    assert isinstance(exact, Text)
+    records = [
+        {"title": "THE LONG JOURNEY", "authors": ["Bob", "ALICE"], "url": "https://example.org/exact"},
+        {"title": "The long journey", "authors": ["Alice"], "url": "https://example.org/partial"},
+        {"title": "The long journeys", "authors": ["Alice", "Bob"], "url": "https://example.org/similar"},
+        {"title": "A genuinely new play", "authors": ["Alice"], "url": "https://example.org/new"},
+    ]
+    matched, partial, similar, created = ingest_text_metadata(session, "Rowohlt", records)
+    assert isinstance(matched, Text) and matched.id == exact.id
+    assert isinstance(partial, ReconciliationCase) and partial.context["candidate_ids"] == [str(exact.id)]
+    assert isinstance(similar, ReconciliationCase) and similar.context["candidate_ids"] == [str(exact.id)]
+    assert isinstance(created, Text) and created.id != exact.id
+    assert len(session.exec(select(Text)).all()) == 2
+
+
+@pytest.mark.parametrize("title", ["Hamllet", "Damlet"])
+def test_publisher_single_word_typo_with_same_author_needs_review(session, title) -> None:
+    original = resolve_text(session, "Hamlet", ["Shakespeare"])
+    assert isinstance(original, Text)
+    case = ingest_text_metadata(
+        session, "Rowohlt", [{"title": title, "authors": ["SHAKESPEARE"], "url": "https://example.org/typo"}]
+    )[0]
+    assert isinstance(case, ReconciliationCase)
+    assert case.context["candidate_ids"] == [str(original.id)]
+    assert len(session.exec(select(Text)).all()) == 1
 
 
 def test_publisher_validates_entire_batch_before_writing(session) -> None:

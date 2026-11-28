@@ -303,7 +303,7 @@ def ingest_text_metadata(
         session.add(source)
         session.flush()
     results = []
-    people = CreditPeople(session)
+    people = CreditPeople(session, review_nonexact=True)
     for record in validated:
         people.review_cases.clear()
         observation = record.model_dump(mode="json", exclude_none=True)

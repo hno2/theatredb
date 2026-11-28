@@ -105,6 +105,11 @@ administrative tools for imports, review, and data maintenance.
   editing reuses the CRUD field controls. All decisions retain transaction,
   validation, history, dependency, and stale-preview checks. Duplicate discovery
   and manual submission work for all five types.
+- Publisher matching automatically accepts one normalized title and complete
+  author-set match, and creates genuinely new texts. Partial or ambiguous
+  matches and similar titles with the same authors wait for review. Ambiguous
+  people become individual credit-review cases without stopping an import or
+  merging namesakes. Known metadata conflicts still require review.
 - A text may have a `description` (blurb/synopsis). Imports fill it only when
   empty; it shows on the text detail page.
 - Text publisher metadata includes `subtitle`, `keywords`, `genre_labels`,
