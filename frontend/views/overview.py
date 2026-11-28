@@ -14,6 +14,7 @@ from backend.entity_management import (
 )
 from backend.models import Award, Organization, Person, Production, Source, Text
 from backend.reconciliation import stable_digest
+from frontend.i18n import gettext_text as _
 from frontend.views.helpers import has_coordinates, theatre_city
 from frontend.views.settings import render_verified_toggle, theatre_filter_link_params, verified_only
 
@@ -62,7 +63,7 @@ def theater_map(data: pd.DataFrame) -> pdk.Deck:
                 auto_highlight=True,
             ),
         ],
-        tooltip={"text": "{name}\n{city}\nAnklicken, um den Detail-Link anzuzeigen."},
+        tooltip={"text": "{name}\n{city}\n" + _("Click to show the detail link.")},
     )
 
 
@@ -73,14 +74,14 @@ def render_location_links(data: pd.DataFrame, entity_id: str) -> None:
         position = selected_data.iloc[0]
         at_location = cast(pd.DataFrame, data[(data["lat"] == position["lat"]) & (data["lon"] == position["lon"])])
         if len(at_location) > 1:
-            st.caption(f"{len(at_location)} Einträge an diesem Standort")
+            st.caption(_("{count} entries at this location").format(count=len(at_location)))
         for theater in at_location.to_dict("records"):
             with st.container(border=True):
                 st.text(theater["name"])
                 st.caption(" · ".join(part for part in (theater["city"], theater["country"]) if part))
                 st.page_link(
                     "views/detail.py",
-                    label="Theater ansehen",
+                    label=_("View theatre"),
                     icon=":material/arrow_forward:",
                     query_params={"kind": "organization", "id": theater["id"], **theatre_filter_link_params()},
                 )
@@ -89,8 +90,8 @@ def render_location_links(data: pd.DataFrame, entity_id: str) -> None:
 @st.fragment
 def _render_theatre_search(only_verified: bool, total: int) -> None:
     search = st.text_input(
-        "Theater, Ort oder Land suchen",
-        placeholder="Zum Beispiel: Burgtheater, Berlin oder Österreich",
+        _("Search by theatre, city or country"),
+        placeholder=_("For example: Burgtheater, Berlin or Austria"),
         type="search",
         live="500ms",
     ).strip()
@@ -100,8 +101,9 @@ def _render_theatre_search(only_verified: bool, total: int) -> None:
     visible = data.take([index for index, valid in enumerate(starmap(has_coordinates, positions)) if valid])
 
     st.caption(
-        f"{len(data)} Treffer insgesamt · {len(visible)} davon auf der Karte. "
-        "Punkt anklicken und über den Link das Theater öffnen."
+        _("{total} results · {visible} on the map. Click a point and follow the link to open the theatre.").format(
+            total=len(data), visible=len(visible)
+        )
     )
     if not visible.empty:
         event = st.pydeck_chart(
@@ -110,46 +112,48 @@ def _render_theatre_search(only_verified: bool, total: int) -> None:
             on_select="rerun",
             selection_mode="single-object",
             height=480,
-            alt="Standorte der gefundenen Theater und Organisationen",
+            alt=_("Locations of matching theatres and organizations"),
         )
         selected = event["selection"].get("objects", {}).get("theaters", [])
         if selected:
             render_location_links(visible, selected[0]["id"])
     elif data.empty:
         if only_verified:
-            st.info("Keine geprüften Theater gefunden. Ändere die Suche oder deaktiviere „Nur geprüfte Theater“.")
+            st.info(_("No verified theatres found. Change your search or disable “Verified theatres only”."))
         else:
-            st.info("Keine Theater gefunden. Versuche einen anderen Suchbegriff.")
+            st.info(_("No theatres found. Try another search term."))
     else:
-        st.info("Für diese Treffer sind noch keine gültigen Koordinaten hinterlegt. Nutze das Verzeichnis unten.")
+        st.info(_("These results have no valid coordinates yet. Use the directory below."))
 
-    st.subheader("Theaterverzeichnis")
-    st.caption("Auch Treffer ohne Kartenposition werden angezeigt. Über „Ansehen“ öffnest du den jeweiligen Eintrag.")
+    st.subheader(_("Theatre directory"))
+    st.caption(_("Results without a map position are also shown. Select “View” to open an entry."))
     if not data.empty:
         st.dataframe(
             data[["name", "city", "country", "detail"]],
             hide_index=True,
             column_config={
-                "name": st.column_config.TextColumn("Theater / Organisation", width="large"),
-                "city": "Ort",
-                "country": "Land",
-                "detail": st.column_config.LinkColumn("Eintrag", display_text="Ansehen"),
+                "name": st.column_config.TextColumn(_("Theatre / organization"), width="large"),
+                "city": _("City"),
+                "country": _("Country"),
+                "detail": st.column_config.LinkColumn(_("Entry"), display_text=_("View")),
             },
-            alt="Gefundene Theater mit Ort und Link zum Eintrag",
+            alt=_("Matching theatres with city and entry link"),
         )
     elif not total and not only_verified:
-        st.info("Noch keine Theater erfasst. Sobald Einträge vorliegen, erscheinen sie hier und auf der Karte.")
+        st.info(_("No theatres recorded yet. Entries will appear here and on the map."))
 
 
 def render_overview() -> None:
-    """Render the German-language entry point to the theatre database."""
-    st.caption("THEATERDB / THEATER IM DEUTSCHSPRACHIGEN RAUM")
-    st.title("Theaterlandschaft entdecken")
+    """Render the entry point to the theatre database."""
+    st.caption(_("THEATERDB / THEATRE IN THE GERMAN-SPEAKING WORLD"))
+    st.title(_("Discover the theatre landscape"))
     st.markdown(
-        "Welche Menschen, Stücke und Produktionen verbinden Theater miteinander? "
-        "TheaterDB sammelt Informationen über Theater im deutschsprachigen Raum. "
-        "Ziel ist es, **Muster und Verbindungen zwischen den Häusern sichtbar zu machen** "
-        "und die Theaterlandschaft gemeinsam zu erkunden."
+        _(
+            "Which people, plays and productions connect theatres? "
+            "TheaterDB collects information about theatres in the German-speaking world. "
+            "The aim is to **make patterns and connections between theatres visible** "
+            "and explore the theatre landscape together."
+        )
     )
 
     only_verified = verified_only()
@@ -158,57 +162,71 @@ def render_overview() -> None:
 
     st.space("small")
     metrics = [
-        ("Theater & Organisationen", total, "Häuser und Organisationen entsprechend der gewählten Einstellung."),
-        ("Orte", places, "Orte der angezeigten Häuser und Organisationen; fehlende Ortsangaben zählen nicht."),
-        ("Produktionen", counts[Production], "Alle in der Datenbank erfassten Produktionen."),
-        ("Personen", counts[Person], "Alle in der Datenbank erfassten Personen."),
+        (_("Theatres & organizations"), total, _("Theatres and organizations matching the selected setting.")),
+        (_("Cities"), places, _("Cities of displayed theatres and organizations; missing cities are excluded.")),
+        (_("Productions"), counts[Production], _("All productions recorded in the database.")),
+        (_("People"), counts[Person], _("All people recorded in the database.")),
     ]
     for column, (label, value, help_text) in zip(st.columns(4), metrics, strict=True):
         column.metric(label, f"{value:,}".replace(",", "."), help=help_text, border=True)
     st.caption(
-        f"Erfasster Datenbestand · {counts[Text]:,} Texte · {counts[Award]:,} Auszeichnungen · "
-        f"{counts[Source]:,} Quellen. Keine vollständige Bestandsaufnahme der Theaterlandschaft.".replace(",", ".")
+        _(
+            "Recorded data · {texts} texts · {awards} awards · {sources} sources. "
+            "This is not a complete survey of the theatre landscape."
+        ).format(
+            texts=f"{counts[Text]:,}".replace(",", "."),
+            awards=f"{counts[Award]:,}".replace(",", "."),
+            sources=f"{counts[Source]:,}".replace(",", "."),
+        )
     )
     st.divider()
 
-    st.subheader("Häuser finden")
+    st.subheader(_("Find theatres"))
     render_verified_toggle("_map_verified_only")
     _render_theatre_search(only_verified, total)
 
     coverage_column, cities_column = st.columns(2, gap="large")
     with coverage_column:
-        st.markdown("#### Was die Karte zeigt")
+        st.markdown(_("#### What the map shows"))
         st.write(
-            "Jeder Punkt steht für eine erfasste Organisation mit gültigen Koordinaten. "
-            "Mehrere Häuser können am selben Standort liegen."
+            _(
+                "Each point represents a recorded organization with valid coordinates. "
+                "Several theatres can share a location."
+            )
         )
         coverage = positioned / total if total else 0
-        st.progress(coverage, text=f"{coverage:.0%} der Einträge mit Kartenposition")
-        st.caption(f"{total - positioned} Einträge ohne gültige Koordinaten. Sie bleiben im Verzeichnis auffindbar.")
+        st.progress(coverage, text=_("{coverage} of entries with a map position").format(coverage=f"{coverage:.0%}"))
+        st.caption(
+            _("{count} entries without valid coordinates remain available in the directory.").format(
+                count=total - positioned
+            )
+        )
     with cities_column:
-        st.markdown("#### Orte mit vielen Einträgen")
+        st.markdown(_("#### Cities with many entries"))
         if top:
             top_cities = pd.DataFrame(
                 [(" · ".join(filter(None, (city, country))), count) for city, country, count in top],
-                columns=["Ort", "Einträge"],
+                columns=[_("City"), _("Entries")],
             )
             st.bar_chart(
                 top_cities,
-                x="Ort",
-                y="Einträge",
+                x=_("City"),
+                y=_("Entries"),
                 horizontal=True,
                 color="#8b3a32",
                 height=220,
-                sort="-Einträge",
+                sort="-" + _("Entries"),
             )
-            st.caption("Entsprechend der gewählten Einstellung, unabhängig von der Suche.")
+            st.caption(_("Based on the selected setting, independently of the search."))
         else:
-            st.caption("Noch keine Ortsangaben vorhanden.")
+            st.caption(_("No cities recorded yet."))
 
     st.divider()
     st.caption(
-        "Die Datenbasis wächst. Fehlende Angaben bedeuten nicht, dass es keine Verbindung gibt. "
-        "Die Detailseiten zeigen den bisherigen Stand zu Häusern, Produktionen und beteiligten Personen."
+        _(
+            "The database is growing. Missing information does not mean there is no connection. "
+            "Detail pages show the current information about theatres, productions and participants."
+        )
     )
 
 

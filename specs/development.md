@@ -2,6 +2,21 @@
 
 Run commands from the repository root.
 
+## UI translations
+
+The sidebar language setting is session-local and defaults to German. Gettext
+messages use English source strings and the German catalog at
+`frontend/locale/de/LC_MESSAGES/messages.po`. After editing the catalog, rebuild
+and commit its runtime binary:
+
+```bash
+msgfmt --check -o frontend/locale/de/LC_MESSAGES/messages.mo frontend/locale/de/LC_MESSAGES/messages.po
+```
+
+The English UI translation is still incomplete; untranslated pages remain in
+German. Text descriptions use their English data when available and otherwise
+fall back to the original.
+
 ## Local app reload
 
 Set `THEATERDB_DEV_RELOAD=1` in `.env`, then run:

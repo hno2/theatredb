@@ -10,6 +10,7 @@ import streamlit as st
 
 from backend.library import find_or_create_user
 from backend.user_management import get_session  # also loads .env
+from frontend.i18n import gettext_text as _
 
 DEV_KEY = "dev:local"
 
@@ -51,7 +52,7 @@ def current_user() -> Principal | None:
     if st.user.get("is_logged_in"):
         issuer, subject = st.user.get("iss"), st.user.get("sub")
         if not issuer or not subject:
-            st.error("Anmeldung unvollständig: Der Anbieter hat keine Kennung geliefert.")
+            st.error(_("Incomplete sign-in: the provider did not return an identifier."))
             return None
         key, name, admin, dev = f"oidc:{issuer}|{subject}", st.user.get("name"), False, False
     elif dev_auth_enabled():
@@ -62,16 +63,18 @@ def current_user() -> Principal | None:
         user = find_or_create_user(session, str(key), str(name or "") or None, is_admin=admin)
         if not user.is_active:
             return None
-        return Principal(user.id, user.display_name or "Ich", user.is_admin, dev)
+        return Principal(user.id, user.display_name or _("Me"), user.is_admin, dev)
 
 
 def login_button(key: str) -> None:
     """Native login, or a hint when the operator has not configured it yet."""
     provider = login_provider()
     if provider is False:
-        st.caption("Anmeldung ist hier noch nicht eingerichtet.")
+        st.caption(_("Sign-in is not configured here yet."))
     else:
-        st.button("Anmelden", icon=":material/login:", key=key, on_click=st.login, args=(provider,) if provider else ())
+        st.button(
+            _("Sign in"), icon=":material/login:", key=key, on_click=st.login, args=(provider,) if provider else ()
+        )
 
 
 def principal() -> Principal | None:

@@ -1,5 +1,7 @@
 import streamlit as st
 
+from frontend.i18n import gettext_text as _
+
 VERIFIED_ONLY = "verified_only"
 
 
@@ -21,7 +23,7 @@ def render_verified_toggle(key: str) -> None:
     """Render a control synchronized with the shared theatre filter."""
     st.session_state[key] = verified_only()
     st.toggle(
-        "Nur geprüfte Theater",
+        _("Verified theatres only"),
         key=key,
         on_change=_update_verified_only,
         args=(key,),

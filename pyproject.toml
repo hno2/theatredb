@@ -102,6 +102,7 @@ include = ["backend*", "frontend*", "old_do_not_use*"]
 
 [tool.setuptools.package-data]
 "backend.ingestion" = ["configs/*.yaml", "staging.schema.json"]
+"frontend" = ["locale/de/LC_MESSAGES/*.mo", "locale/de/LC_MESSAGES/*.po"]
 
 [tool.pyrefly]
 project-includes = [

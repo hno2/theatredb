@@ -1,0 +1,236 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"MIME-Version: 1.0\n"
+"Project-Id-Version: TheaterDB\n"
+"PO-Revision-Date: 2026-11-28 00:00+0000\n"
+"Last-Translator: TheaterDB contributors\n"
+"Language-Team: German\n"
+"Language: de\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Keep your watchlist, stars and lists?"
+msgstr "Merkliste, Sterne und Listen behalten?"
+
+msgid ":orange-badge[:material/developer_mode: Development access]"
+msgstr ":orange-badge[:material/developer_mode: Dev-Zugang]"
+
+msgid "Sign out"
+msgstr "Abmelden"
+
+msgid "Discover"
+msgstr "Entdecken"
+
+msgid "Home"
+msgstr "Startseite"
+
+msgid "Theatres"
+msgstr "Theater"
+
+msgid "Productions"
+msgstr "Produktionen"
+
+msgid "People"
+msgstr "Personen"
+
+msgid "Texts"
+msgstr "Texte"
+
+msgid "My collection"
+msgstr "Meine Sammlung"
+
+msgid "Details"
+msgstr "Detailansicht"
+
+msgid "Management"
+msgstr "Verwaltung"
+
+msgid "Overview"
+msgstr "Übersicht"
+
+msgid "Reconciliation & duplicates"
+msgstr "Datenabgleich & Duplikate"
+
+msgid "Authority matching"
+msgstr "Normdaten-Abgleich"
+
+msgid "Organizations"
+msgstr "Organisationen"
+
+msgid "Awards"
+msgstr "Auszeichnungen"
+
+msgid "Sources"
+msgstr "Quellen"
+
+msgid "Settings"
+msgstr "Einstellungen"
+
+msgid "Incomplete sign-in: the provider did not return an identifier."
+msgstr "Anmeldung unvollständig: Der Anbieter hat keine Kennung geliefert."
+
+msgid "Me"
+msgstr "Ich"
+
+msgid "Sign-in is not configured here yet."
+msgstr "Anmeldung ist hier noch nicht eingerichtet."
+
+msgid "Sign in"
+msgstr "Anmelden"
+
+msgid "Verified theatres only"
+msgstr "Nur geprüfte Theater"
+
+msgid "Unknown commit"
+msgstr "Commit unbekannt"
+
+msgid "Upcoming premiere"
+msgstr "Kommende Premiere"
+
+msgid "Recent premiere"
+msgstr "Kürzlich Premiere"
+
+msgid "Previous production"
+msgstr "Frühere Produktion"
+
+msgid "Date unknown"
+msgstr "Datum unbekannt"
+
+msgid "No upcoming or recent premieres recorded."
+msgstr "Keine kommenden oder kürzlichen Premieren erfasst."
+
+msgid "No productions recorded."
+msgstr "Keine Produktionen erfasst."
+
+msgid "Premiere dates, not confirmed performances. Check the theatre's schedule."
+msgstr "Premierendaten, keine bestätigten Aufführungstermine. Spielplan beim Theater prüfen."
+
+msgid "created {date}"
+msgstr "entstanden {date}"
+
+msgid "Description"
+msgstr "Beschreibung"
+
+msgid "Other titles"
+msgstr "Weitere Titel"
+
+msgid "Where is this text staged?"
+msgstr "Wo wird der Text inszeniert?"
+
+msgid "Click to show the detail link."
+msgstr "Anklicken, um den Detail-Link anzuzeigen."
+
+msgid "{count} entries at this location"
+msgstr "{count} Einträge an diesem Standort"
+
+msgid "View theatre"
+msgstr "Theater ansehen"
+
+msgid "Search by theatre, city or country"
+msgstr "Theater, Ort oder Land suchen"
+
+msgid "For example: Burgtheater, Berlin or Austria"
+msgstr "Zum Beispiel: Burgtheater, Berlin oder Österreich"
+
+msgid "{total} results · {visible} on the map. Click a point and follow the link to open the theatre."
+msgstr "{total} Treffer insgesamt · {visible} davon auf der Karte. Punkt anklicken und über den Link das Theater öffnen."
+
+msgid "Locations of matching theatres and organizations"
+msgstr "Standorte der gefundenen Theater und Organisationen"
+
+msgid "No verified theatres found. Change your search or disable “Verified theatres only”."
+msgstr "Keine geprüften Theater gefunden. Ändere die Suche oder deaktiviere „Nur geprüfte Theater“."
+
+msgid "No theatres found. Try another search term."
+msgstr "Keine Theater gefunden. Versuche einen anderen Suchbegriff."
+
+msgid "These results have no valid coordinates yet. Use the directory below."
+msgstr "Für diese Treffer sind noch keine gültigen Koordinaten hinterlegt. Nutze das Verzeichnis unten."
+
+msgid "Theatre directory"
+msgstr "Theaterverzeichnis"
+
+msgid "Results without a map position are also shown. Select “View” to open an entry."
+msgstr "Auch Treffer ohne Kartenposition werden angezeigt. Über „Ansehen“ öffnest du den jeweiligen Eintrag."
+
+msgid "Theatre / organization"
+msgstr "Theater / Organisation"
+
+msgid "City"
+msgstr "Ort"
+
+msgid "Country"
+msgstr "Land"
+
+msgid "Entry"
+msgstr "Eintrag"
+
+msgid "View"
+msgstr "Ansehen"
+
+msgid "Matching theatres with city and entry link"
+msgstr "Gefundene Theater mit Ort und Link zum Eintrag"
+
+msgid "No theatres recorded yet. Entries will appear here and on the map."
+msgstr "Noch keine Theater erfasst. Sobald Einträge vorliegen, erscheinen sie hier und auf der Karte."
+
+msgid "THEATERDB / THEATRE IN THE GERMAN-SPEAKING WORLD"
+msgstr "THEATERDB / THEATER IM DEUTSCHSPRACHIGEN RAUM"
+
+msgid "Discover the theatre landscape"
+msgstr "Theaterlandschaft entdecken"
+
+msgid "Which people, plays and productions connect theatres? TheaterDB collects information about theatres in the German-speaking world. The aim is to **make patterns and connections between theatres visible** and explore the theatre landscape together."
+msgstr "Welche Menschen, Stücke und Produktionen verbinden Theater miteinander? TheaterDB sammelt Informationen über Theater im deutschsprachigen Raum. Ziel ist es, **Muster und Verbindungen zwischen den Häusern sichtbar zu machen** und die Theaterlandschaft gemeinsam zu erkunden."
+
+msgid "Theatres & organizations"
+msgstr "Theater & Organisationen"
+
+msgid "Theatres and organizations matching the selected setting."
+msgstr "Häuser und Organisationen entsprechend der gewählten Einstellung."
+
+msgid "Cities"
+msgstr "Orte"
+
+msgid "Cities of displayed theatres and organizations; missing cities are excluded."
+msgstr "Orte der angezeigten Häuser und Organisationen; fehlende Ortsangaben zählen nicht."
+
+msgid "All productions recorded in the database."
+msgstr "Alle in der Datenbank erfassten Produktionen."
+
+msgid "All people recorded in the database."
+msgstr "Alle in der Datenbank erfassten Personen."
+
+msgid "Recorded data · {texts} texts · {awards} awards · {sources} sources. This is not a complete survey of the theatre landscape."
+msgstr "Erfasster Datenbestand · {texts} Texte · {awards} Auszeichnungen · {sources} Quellen. Keine vollständige Bestandsaufnahme der Theaterlandschaft."
+
+msgid "Find theatres"
+msgstr "Häuser finden"
+
+msgid "#### What the map shows"
+msgstr "#### Was die Karte zeigt"
+
+msgid "Each point represents a recorded organization with valid coordinates. Several theatres can share a location."
+msgstr "Jeder Punkt steht für eine erfasste Organisation mit gültigen Koordinaten. Mehrere Häuser können am selben Standort liegen."
+
+msgid "{coverage} of entries with a map position"
+msgstr "{coverage} der Einträge mit Kartenposition"
+
+msgid "{count} entries without valid coordinates remain available in the directory."
+msgstr "{count} Einträge ohne gültige Koordinaten. Sie bleiben im Verzeichnis auffindbar."
+
+msgid "#### Cities with many entries"
+msgstr "#### Orte mit vielen Einträgen"
+
+msgid "Entries"
+msgstr "Einträge"
+
+msgid "Based on the selected setting, independently of the search."
+msgstr "Entsprechend der gewählten Einstellung, unabhängig von der Suche."
+
+msgid "No cities recorded yet."
+msgstr "Noch keine Ortsangaben vorhanden."
+
+msgid "The database is growing. Missing information does not mean there is no connection. Detail pages show the current information about theatres, productions and participants."
+msgstr "Die Datenbasis wächst. Fehlende Angaben bedeuten nicht, dass es keine Verbindung gibt. Die Detailseiten zeigen den bisherigen Stand zu Häusern, Produktionen und beteiligten Personen."

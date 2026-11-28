@@ -9,6 +9,8 @@ from pathlib import Path
 
 import streamlit as st
 
+from frontend.i18n import gettext_text as _
+
 REPOSITORY_URL = "https://github.com/hno2/theatredb"
 logger = logging.getLogger(__name__)
 
@@ -43,7 +45,7 @@ def render_github_link() -> None:
     st.link_button(
         "GitHub",
         f"{REPOSITORY_URL}/commit/{commit}" if commit else REPOSITORY_URL,
-        help=f"Commit: {commit}" if commit else "Commit unbekannt",
+        help=f"Commit: {commit}" if commit else _("Unknown commit"),
         icon=":material/code:",
         type="tertiary",
     )
