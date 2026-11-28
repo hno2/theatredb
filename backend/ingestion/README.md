@@ -142,7 +142,8 @@ the chosen side survives; gaps and lists are combined and references preserved.
 Deleting a duplicate requires explicit confirmation. Imports retain their
 selected target; the side chooses field values, not an unreviewed identity.
 The separate discard action keeps records apart. Text management uses the same
-review renderer.
+review renderer. Legacy aggregate credit cases can be split into individual
+person decisions explicitly from this desk.
 
 The same text resolver handles publisher and theatre metadata. German labels
 `Titel`, `Originaltitel`, `Originalsprache`, `Autor`/`Autoren`, `Übersetzung`,

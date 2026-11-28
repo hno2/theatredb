@@ -56,6 +56,7 @@ from backend.reconciliation import (
     resolve_id,
     search_entities,
     search_people_for_merge,
+    split_all_credit_cases,
     union_values,
 )
 from backend.scd2 import SCD2History
@@ -857,6 +858,36 @@ def test_ambiguous_credit_review_attaches_chosen_person_without_merging_namesake
         assert session.get(Person, first.id) is not None
         assert session.get(Person, second.id) is not None
     assert count_cases() == {}
+
+
+def test_legacy_credit_case_is_split_without_attaching_arbitrary_people(db) -> None:
+    first, second, text = save(db, Person(name="Namesake"), Person(name="Namesake"), Text(title="Play"))
+    save(
+        db,
+        ReconciliationCase(
+            key="old-credits",
+            entity_type=EntityType.TEXT,
+            operation="ambiguous_credits",
+            target_id=text.id,
+            incoming={"title": text.title, "authors": ["Namesake"]},
+            # Legacy imports leaked earlier records' names into this list.
+            context={"ambiguous_credits": [["Namesake", "author"], ["Namesake", "adapter"], ["Other", "author"]]},
+            reason="Legacy ambiguity",
+        ),
+    )
+    assert split_all_credit_cases(actor_id="test") == 1
+    assert count_cases() == {"person": 1}
+    assert count(db, TextContribution) == 0
+    case = list_cases()[0]
+    assert set(case["context"]["candidate_ids"]) == {str(first.id), str(second.id)}
+    approve_case(
+        case["id"],
+        revision=preview_case(case["id"], target_id=second.id)["revision"],
+        target_id=second.id,
+        actor_id="test",
+    )
+    with Session(db) as session:
+        assert session.exec(select(TextContribution)).one().person_id == second.id
 
 
 def test_reviewed_date_edit_keeps_its_precision_and_rejects_unknown_fields(db, source) -> None:

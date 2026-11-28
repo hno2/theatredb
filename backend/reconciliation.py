@@ -447,6 +447,53 @@ def queue_credit(
     return case
 
 
+def _split_credit_case(session: Session, case: ReconciliationCase, actor_id: str) -> None:
+    if case.target_id is None:
+        raise ValueError("Credit target is missing")
+    entity = _get(session, case.entity_type, case.target_id)
+    if not isinstance(entity, (Text, Production)):
+        raise TypeError("Credit target must be a text or production")
+    # Legacy lists accumulated names across a whole import; only this record's own credits are evidence.
+    own = {
+        (normalize(name), role)
+        for role in ("author", "translator", "adapter")
+        for name in case.incoming.get(f"{role}s", [])
+    }
+    for name, role in dict.fromkeys(map(tuple, case.context.get("ambiguous_credits", []))):
+        if (normalize(name), role) in own:
+            queue_credit(session, entity, name, role)
+    case.status, case.actor_id = "rejected", actor_id
+    case.decision_note = "Durch einzelne Personen-Prüffälle ersetzt; noch keine Credits übernommen."
+    case.decided_at = dt.datetime.now(dt.UTC)
+    session.add(case)
+
+
+def split_credit_case(case_id: uuid.UUID | str, *, revision: str, actor_id: str) -> None:
+    """Replace a legacy aggregate with individually decidable person credits."""
+    with get_session() as session:
+        case = session.get(ReconciliationCase, uuid.UUID(str(case_id)), with_for_update=True)
+        if case is None or case.status != "pending" or case.operation != "ambiguous_credits":
+            raise ValueError("Pending ambiguous credit case required")
+        if _preview(session, case, None)["revision"] != revision:
+            raise ValueError("Data changed since preview. Refresh and review again.")
+        _split_credit_case(session, case, actor_id)
+        session.commit()
+
+
+def split_all_credit_cases(*, actor_id: str) -> int:
+    """Split every legacy aggregate at once; attaches no person, so no per-case preview is needed."""
+    with get_session() as session:
+        cases = session.exec(
+            select(ReconciliationCase)
+            .where(ReconciliationCase.operation == "ambiguous_credits", ReconciliationCase.status == "pending")
+            .with_for_update()
+        ).all()
+        for case in cases:
+            _split_credit_case(session, case, actor_id)
+        session.commit()
+        return len(cases)
+
+
 def validate_payload(kind: EntityType, payload: dict, *, complete: bool = False) -> dict:
     """Validate entity fields and return their JSON-compatible representation."""
     model = ENTITY_MODELS[kind]

@@ -42,6 +42,8 @@ from backend.reconciliation import (
     preview_case,
     queue_duplicate,
     search_entities,
+    split_all_credit_cases,
+    split_credit_case,
 )
 from frontend.management.merge import FIELD_LABELS
 from frontend.management.merge import format_value as _format
@@ -867,6 +869,19 @@ def _pending_case(case: dict) -> None:
     if preview_key not in st.session_state:
         st.session_state[preview_key] = preview_case(case_id, target_id=target_id) if target_id else initial
     preview = st.session_state[preview_key]
+    if case["operation"] == "ambiguous_credits":
+        st.warning(
+            "Alter Sammelfall: Nur die Personen dieses Datensatzes werden als einzelne Personen-Prüffälle angelegt. "
+            "Noch keine Person wird zugeordnet."
+        )
+        single, bulk = st.columns(2)
+        if single.button("Diesen Fall aufteilen", key=f"split_{case_id}", width="stretch"):
+            split_credit_case(case_id, revision=preview["revision"], actor_id=_actor())
+            st.rerun()
+        if bulk.button("Alle alten Sammelfälle aufteilen", key="split_all_credits", type="primary", width="stretch"):
+            st.session_state["_flash"] = f"{split_all_credit_cases(actor_id=_actor())} Sammelfälle aufgeteilt."
+            st.rerun()
+        return
     if case["operation"] == "merge":
         reverse_key = f"reverse_{case_id}_{preview['revision']}"
         if reverse_key not in st.session_state:
