@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from backend import library, user_management
 from backend.entity_management import get_entity_graph
+from backend.ingestion.publishers import ingest_text_metadata
 from backend.models import (
     Award,
     AwardNomination,
@@ -38,6 +39,7 @@ from backend.reconciliation import (
     approve_case,
     approve_case_in_session,
     canonical_role,
+    count_cases,
     decide_case,
     discover_duplicates,
     find_candidates,
@@ -49,6 +51,7 @@ from backend.reconciliation import (
     preview_entity_merge,
     preview_people_merge,
     propose_record,
+    queue_credit,
     queue_duplicate,
     resolve_id,
     search_entities,
@@ -583,8 +586,8 @@ def test_review_ui_empty_and_manual_submission(db) -> None:
     assert not app.exception
     assert app.title[0].value == "Datenabgleich & Duplikate"
     app.selectbox(key="duplicate_kind").set_value("organization").run()
-    app.selectbox(key="duplicate_left").set_value(str(left.id)).run()
-    app.selectbox(key="duplicate_right").set_value(str(right.id)).run()
+    app.selectbox(key="duplicate_left_organization").set_value(str(left.id)).run()
+    app.selectbox(key="duplicate_right_organization").set_value(str(right.id)).run()
     app.text_input(key="duplicate_reason").set_value("Same organization").run()
     next(button for button in app.button if button.label == "Duplikat zur Prüfung einreichen").click().run()
     assert not app.exception
@@ -592,9 +595,9 @@ def test_review_ui_empty_and_manual_submission(db) -> None:
     assert count(db, Organization) == 2
     app.run()
     assert not app.exception
-    app.session_state["reconciliation_tab"] = "Andere Quellen & gemeldete Duplikate"
+    app.session_state["reconciliation_tab"] = "Organisationen (1)"
     app.run()
-    assert any("Genehmigen" in button.label and button.disabled for button in app.button)
+    assert app.button(key=f"left_{list_cases()[0]['id']}").disabled
 
 
 def test_matching_uses_approved_person_identity_not_scraped_spelling(db, source) -> None:
@@ -765,15 +768,164 @@ def test_review_ui_merges_only_after_explicit_confirmation(db) -> None:
     left, right = save(db, Person(name="Same"), Person(name="Same"))
     case = queue_duplicate("person", left.id, right.id, reason="Same person")
     app = AppTest.from_file(str(REVIEW_APP))
-    app.session_state["reconciliation_tab"] = "Andere Quellen & gemeldete Duplikate"
+    app.session_state["reconciliation_tab"] = "Personen (1)"
     app.run()
     assert not app.exception
     assert count(db, Person) == 2
     next(box for box in app.checkbox if box.label.startswith("Identität")).check().run()
-    next(button for button in app.button if button.label == "Genehmigen und speichern").click().run()
+    next(button for button in app.button if button.label == "Links übernehmen").click().run()
     assert not app.exception
     assert count(db, Person) == 1
     assert list_cases(status="approved")[0]["id"] == str(case.id)
+
+
+@pytest.mark.parametrize(
+    ("kind", "model", "label", "tab"),
+    [
+        ("person", Person, "name", "Personen"),
+        ("text", Text, "title", "Texte"),
+        ("organization", Organization, "name", "Organisationen"),
+        ("production", Production, "name", "Produktionen"),
+        ("award", Award, "name", "Auszeichnungen"),
+    ],
+)
+def test_every_entity_review_uses_right_values_and_survivor_and_keeps_sources(db, kind, model, label, tab) -> None:
+    left, right, source = save(
+        db,
+        model.model_validate({label: "Same", "description": "Left biography"}),
+        model.model_validate({label: "Same", "description": "Right biography"}),
+        Source(name="Archive"),
+    )
+    save(
+        db,
+        EntitySource(
+            source_id=source.id,
+            entity_type=EntityType(kind),
+            entity_id=left.id,
+            external_url="https://example.org/left",
+        ),
+        EntitySource(
+            source_id=source.id,
+            entity_type=EntityType(kind),
+            entity_id=right.id,
+            external_url="https://example.org/right",
+        ),
+    )
+    case = queue_duplicate(kind, left.id, right.id, reason="Same identity")
+    app = AppTest.from_file(str(REVIEW_APP))
+    app.session_state["reconciliation_tab"] = f"{tab} (1)"
+    app.run()
+    assert not app.exception
+    assert app.button(key=f"right_{case.id}").disabled
+    assert {button.proto.url for button in app.get("link_button")} == {
+        "https://example.org/left",
+        "https://example.org/right",
+    }
+    assert "Left biography" in str(app.dataframe[0].value) and "Right biography" in str(app.dataframe[0].value)
+    next(box for box in app.checkbox if box.label.startswith("Identität")).check().run()
+    app.button(key=f"right_{case.id}").click().run()
+    assert not app.exception
+    assert count_cases().get(kind, 0) == 0
+    with Session(db) as session:
+        survivor = session.get(model, right.id)
+        assert survivor is not None and survivor.description == "Right biography"
+        assert session.get(model, left.id) is None
+        assert session.exec(select(ReconciliationCase)).one().target_id == right.id
+        assert session.exec(select(EntitySource)).one().entity_id == right.id
+
+
+def test_ambiguous_credit_review_attaches_chosen_person_without_merging_namesakes(db) -> None:
+    first, second, text = save(
+        db, Person(name="Namesake", born="1970"), Person(name="Namesake", born="1990"), Text(title="Play")
+    )
+    with Session(db) as session:
+        stored = session.get(Text, text.id)
+        assert stored is not None
+        case = queue_credit(session, stored, "Namesake", "author")
+        session.commit()
+        case_id = str(case.id)
+    app = AppTest.from_file(str(REVIEW_APP))
+    app.session_state["reconciliation_tab"] = "Personen (1)"
+    app.run()
+    assert not app.exception
+    app.selectbox(key=f"target_{case_id}").set_value(str(second.id)).run()
+    app.button(key=f"left_{case_id}").click().run()
+    assert not app.exception
+    with Session(db) as session:
+        credit = session.exec(select(TextContribution)).one()
+        assert (credit.text_id, credit.person_id, credit.role) == (text.id, second.id, "author")
+        assert session.get(Person, first.id) is not None
+        assert session.get(Person, second.id) is not None
+    assert count_cases() == {}
+
+
+def test_reviewed_date_edit_keeps_its_precision_and_rejects_unknown_fields(db, source) -> None:
+    person = save(db, Person.model_validate({"name": "Person", "born": "1980"}))[0]
+    case = propose_record("person", {"name": "Person", "born": "1981"}, source_id=source.id, external_id="date")
+    preview = preview_case(case.id, target_id=person.id)
+    with pytest.raises(ValueError, match="Edited fields"):
+        approve_case(
+            case.id,
+            revision=preview["revision"],
+            target_id=person.id,
+            actor_id="test",
+            overrides={"id": str(person.id)},
+        )
+    approve_case(
+        case.id,
+        revision=preview["revision"],
+        target_id=person.id,
+        actor_id="test",
+        overrides={"born": "1985-06"},
+    )
+    stored = get_entity_graph(Person, str(person.id))
+    assert stored["born"] == "1985-06-01T00:00:00" and stored["born_precision"] == "month"
+
+
+def test_text_review_can_create_one_new_version_with_credits_and_source(db) -> None:
+    save(db, Text(title="Shared"), Text(title="Shared"))
+    with Session(db) as session:
+        case = ingest_text_metadata(
+            session,
+            "Rowohlt",
+            [{"title": "Shared", "translators": ["Translator"], "language": "de", "url": "https://example.org/play"}],
+        )[0]
+        assert isinstance(case, ReconciliationCase)
+        session.commit()
+        case_id = str(case.id)
+    app = AppTest.from_file(str(REVIEW_APP))
+    app.session_state["reconciliation_tab"] = "Texte (1)"
+    app.run()
+    app.selectbox(key=f"target_{case_id}").set_value("new").run()
+    app.button(key=f"right_{case_id}").click().run()
+    assert not app.exception
+    with Session(db) as session:
+        stored = session.exec(select(ReconciliationCase)).one()
+        assert stored.status == "approved"
+        assert len(session.exec(select(Text)).all()) == 3
+        credit = session.exec(select(TextContribution)).one()
+        assert credit.role == "translator" and credit.text_id == stored.target_id
+        assert session.exec(select(EntitySource)).one().entity_id == stored.target_id
+        assert not session.exec(select(TextLineage)).all()
+
+
+def test_review_editor_saves_manual_value_with_validation_and_audit(db, source) -> None:
+    person = save(db, Person(name="Person", description="Old biography"))[0]
+    case = propose_record(
+        "person", {"name": "Person", "description": "Incoming biography"}, source_id=source.id, external_id="1"
+    )
+    app = AppTest.from_file(str(REVIEW_APP))
+    app.session_state["reconciliation_tab"] = "Personen (1)"
+    app.run()
+    app.button(key=f"edit_{case.id}").click().run()
+    app.multiselect[0].select("description").run()
+    next(widget for widget in app.text_input if widget.label == "Beschreibung").set_value("Checked manually").run()
+    app.button(key=f"right_{case.id}").click().run()
+    assert not app.exception
+    assert get_entity_graph(Person, str(person.id))["description"] == "Checked manually"
+    with Session(db) as session:
+        assert session.exec(select(ReconciliationCase)).one().status == "approved"
+        assert session.exec(select(SCD2History).where(SCD2History.entity_name == "person")).one().operation == "update"
 
 
 def test_review_ui_preserves_stale_preview_until_refreshed(db, source) -> None:
@@ -782,17 +934,16 @@ def test_review_ui_preserves_stale_preview_until_refreshed(db, source) -> None:
         "person", {"name": "Person", "description": "Source bio"}, source_id=source.id, external_id="1"
     )
     app = AppTest.from_file(str(REVIEW_APP))
-    app.session_state["reconciliation_tab"] = "Andere Quellen & gemeldete Duplikate"
+    app.session_state["reconciliation_tab"] = "Personen (1)"
     app.run()
     app.selectbox(key=f"target_{case.id}").set_value(str(person.id)).run()
-    next(box for box in app.checkbox if box.label.startswith("Identität")).check().run()
     with Session(db) as session:
         row = session.get(Person, person.id)
         assert row is not None
         row.description = "Concurrent edit"
         session.add(row)
         session.commit()
-    next(button for button in app.button if button.label == "Genehmigen und speichern").click().run()
+    next(button for button in app.button if button.label == "Rechts übernehmen").click().run()
     assert not app.exception
     assert any("Data changed" in error.value for error in app.error)
     assert get_entity_graph(Person, str(person.id))["description"] == "Concurrent edit"
@@ -1424,19 +1575,20 @@ def test_table_merge_requires_all_conflict_choices(db, kind, model, label) -> No
     assert count(db, ReconciliationCase) == 0
 
 
-def test_other_source_review_remains_and_theapolis_is_hidden(db) -> None:
+def test_review_includes_all_sources_in_their_entity_tab(db) -> None:
     sources = save(db, Source(name="theapolis.de"), Source(name="Other"))
     for source in sources:
         propose_record("person", {"name": source.name}, source_id=source.id, external_id="1")
     app = AppTest.from_file(str(REVIEW_APP), default_timeout=10)
-    app.session_state["reconciliation_tab"] = "Andere Quellen & gemeldete Duplikate"
+    app.session_state["reconciliation_tab"] = "Personen (2)"
     app.run()
     assert not app.exception
     assert "Weitere Prüffälle" not in [tab.label for tab in app.tabs]
-    assert "Andere Quellen & gemeldete Duplikate" in [tab.label for tab in app.tabs]
+    assert "Personen (2)" in [tab.label for tab in app.tabs]
     review_selector = next(box for box in app.selectbox if box.label == "Prüffall")
-    assert len(review_selector.options) == 1
-    assert "Other" in review_selector.options[0]
+    assert len(review_selector.options) == 2
+    assert any("Other" in option for option in review_selector.options)
+    assert any("theapolis.de" in option for option in review_selector.options)
 
 
 @pytest.mark.parametrize("record_url", ["https://example.org/person/123", None])
@@ -1447,11 +1599,29 @@ def test_review_source_links_prefer_record_url_then_source_website(db, record_ur
     )
 
     app = AppTest.from_file(str(REVIEW_APP), default_timeout=10)
-    app.session_state["reconciliation_tab"] = "Andere Quellen & gemeldete Duplikate"
+    app.session_state["reconciliation_tab"] = "Personen (1)"
     app.run()
 
     assert not app.exception
     assert [button.proto.url for button in app.get("link_button")] == [record_url or source.base_url]
+
+
+def test_review_target_links_use_source_record_url_over_homepage(db) -> None:
+    source, person = save(db, Source(name="Example", base_url="https://example.org"), Person(name="Known"))
+    save(
+        db,
+        EntitySource(source_id=source.id, entity_type=EntityType.PERSON, entity_id=person.id),
+        SourceRecord(
+            source_id=source.id,
+            entity_type=EntityType.PERSON,
+            record_key="1",
+            entity_id=person.id,
+            external_url="https://example.org/person/1",
+        ),
+    )
+    case = propose_record("person", {"name": "Known"}, source_id=source.id, external_id="2")
+    links = preview_case(case.id, target_id=person.id)["sources"]["left"]
+    assert links == [{"name": "Example", "url": "https://example.org/person/1"}]
 
 
 def test_production_conflict_header_links_both_sources() -> None:

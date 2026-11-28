@@ -130,6 +130,20 @@ Reimports resolve publisher identity before matching titles. Changed nonempty te
 metadata queues review without creating a duplicate or overwriting canonical text
 fields; known identities only fill missing fields and credits automatically.
 
+Ambiguous person names do not abort an import or select an arbitrary namesake.
+Each affected text/production credit gets its own **person** review case with
+candidate IDs and the publisher's record URL. Other credits and records continue
+importing. No ambiguous name is carried over to another record.
+
+Use **Verwaltung → Datenabgleich & Duplikate**: every entity type has a counted
+queue, side-by-side colored field comparison, source links, and **Links
+übernehmen**, **Rechts übernehmen**, and **Bearbeiten** actions. For duplicates,
+the chosen side survives; gaps and lists are combined and references preserved.
+Deleting a duplicate requires explicit confirmation. Imports retain their
+selected target; the side chooses field values, not an unreviewed identity.
+The separate discard action keeps records apart. Text management uses the same
+review renderer.
+
 The same text resolver handles publisher and theatre metadata. German labels
 `Titel`, `Originaltitel`, `Originalsprache`, `Autor`/`Autoren`, `Übersetzung`,
 `Sprache`, `Beschreibung`/`Inhalt`/`Klappentext` (→ `description`), and

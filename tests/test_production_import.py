@@ -743,33 +743,45 @@ def test_conflict_ui_shows_both_sides_and_merges(db, theatre) -> None:
     upload(theatre, HAMLET)
     app = AppTest.from_file(str(REVIEW_APP)).run()
     assert not app.exception
-    assert app.tabs[0].label == "Produktionskonflikte (1)"
+    assert app.tabs[0].label == "Produktionen (1)"
     markdown = " ".join(element.value for element in app.markdown)
     assert "Hamlet · Staatstheater" in markdown
     assert "Hamlet · Premiere 14.02.2026 · Staatstheater" in markdown
     shown = " ".join(" ".join(element.options) for element in app.selectbox) + markdown
     assert str(theatre.id) not in shown
-    radio = next(r for r in app.radio if (r.key or "").endswith("_description"))
-    radio.set_value("incoming").run()
-    next(button for button in app.button if button.label == "Zusammenführen").click().run()
+    next(button for button in app.button if button.label == "Rechts übernehmen").click().run()
     assert not app.exception
     assert rows(db, Production)[0].description == "Official text"
     assert len(rows(db, Production)) == 1
-    assert app.tabs[0].label == "Produktionskonflikte (0)"
+    assert app.tabs[0].label == "Produktionen (0)"
+
+
+def test_production_review_editor_uses_shared_field_controls_for_manual_correction(db, theatre) -> None:
+    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+    upload(theatre, HAMLET)
+    app = AppTest.from_file(str(REVIEW_APP)).run()
+    next(button for button in app.button if button.label == "Bearbeiten").click().run()
+    app.multiselect[0].select("description").run()
+    next(widget for widget in app.text_input if widget.label == "Beschreibung").set_value("Manually verified").run()
+    next(button for button in app.button if button.label == "Änderungen speichern").click().run()
+    assert not app.exception
+    assert rows(db, Production)[0].description == "Manually verified"
+    assert rows(db, ReconciliationCase)[0].status == "approved"
 
 
 def test_review_tabs_render_only_active_panel(db, monkeypatch) -> None:
-    calls = []
-    for name in ("_conflict_tab", "_import_tab", "_review_tab", "_duplicates_tab"):
+    calls: list[str | None] = []
+    for name in ("_import_tab", "_duplicates_tab"):
         monkeypatch.setattr(review_ui, name, lambda name=name: calls.append(name))
-    monkeypatch.setattr(review_ui, "list_production_cases", lambda: pytest.fail("Badge must not load case payloads"))
+    monkeypatch.setattr(review_ui, "render_review_queue", lambda kind=None: calls.append(kind))
+    monkeypatch.setattr(review_ui, "list_cases", lambda: pytest.fail("Badge must not load case payloads"))
     app = AppTest.from_string("from frontend.management.reconciliation import render\nrender()").run()
     assert not app.exception
-    assert calls == ["_conflict_tab"]
+    assert calls == ["production"]
     app.session_state["show_import_tab"] = True
     app.run()
     assert not app.exception
-    assert calls == ["_conflict_tab", "_import_tab"]
+    assert calls == ["production", "_import_tab"]
     assert app.session_state["reconciliation_tab"] == "Theater-JSON hochladen"
 
 
@@ -787,7 +799,7 @@ def test_conflict_ui_adds_false_positive_upload_anyway(db, theatre) -> None:
     assert created.description == HAMLET["description"]
     assert len(rows(db, ProductionMembership, ProductionMembership.production_id == created.id)) == 3
     assert rows(db, EntitySource, EntitySource.entity_id == created.id)
-    assert app.tabs[0].label == "Produktionskonflikte (0)"
+    assert app.tabs[0].label == "Produktionen (0)"
     assert upload(theatre, record)["unchanged"] == [record["title"]]
     assert len(rows(db, Production)) == 2
 
@@ -797,13 +809,13 @@ def test_upload_ui_updates_conflict_count_without_reload(db, theatre) -> None:
     app = AppTest.from_file(str(REVIEW_APP))
     app.session_state["reconciliation_tab"] = "Theater-JSON hochladen"
     app.run()
-    assert app.tabs[0].label == "Produktionskonflikte (0)"
+    assert app.tabs[0].label == "Produktionen (0)"
     app.selectbox(key="upload_theatre").set_value(str(theatre.id))
     app.file_uploader[0].upload("20260607_productions.json", json.dumps([HAMLET]).encode(), "application/json")
     app.run()
     next(button for button in app.button if button.label == "Importieren").click().run()
     assert not app.exception
-    assert app.tabs[0].label == "Produktionskonflikte (1)"
+    assert app.tabs[0].label == "Produktionen (1)"
     assert any("Import für Staatstheater abgeschlossen" in element.value for element in app.success)
 
 

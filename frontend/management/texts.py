@@ -19,12 +19,11 @@ from backend.models import (
     TextTitle,
     normalize_text_languages,
 )
-from backend.reconciliation import decide_case, normalize
+from backend.reconciliation import normalize
 from backend.texts import (
     add_lineage,
     add_title,
     labels_for_texts,
-    resolve_text_case,
     save_text_credit,
     text_family_view,
 )
@@ -359,70 +358,11 @@ def _selected(row: dict) -> None:
 
 
 def _inbox() -> None:
-    st.subheader("Text-Prüffälle")
-    with get_session() as session:
-        cases = session.exec(
-            select(ReconciliationCase).where(
-                ReconciliationCase.status == "pending",
-                col(ReconciliationCase.operation).in_(["link_text", "text_lineage"]),
-            )
-        ).all()
-        if not cases:
-            st.caption("Keine offenen Text-Prüffälle.")
-            return
-        for case in cases:
-            with st.expander(f"{case.operation}: {case.incoming.get('title') or case.reason}"):
-                st.write(case.reason)
-                st.json({"Vorschlag": case.incoming, "Kontext": case.context})
-                suggested = str(case.target_id or case.context.get("suggested_target_id") or "")
-                query = st.text_input(
-                    "Texttitel suchen", key=f"case_search_{case.id}", type="search", live="500ms"
-                ).strip()
-                labels = _text_options(session, query, set(), suggested)
-                options = [None, *labels]
-                target_label = "Vorlage für den neuen Text" if case.context.get("pending_derived") else "Ziel"
-                target = st.selectbox(
-                    target_label,
-                    options,
-                    format_func=lambda i, labels=labels: labels[i] if i else "Bitte wählen",
-                    index=options.index(suggested) if suggested in options else 0,
-                    key=f"case_target_{case.id}",
-                )
-                source = st.selectbox(
-                    "Vorlage / Ausgangstext (optional)",
-                    options,
-                    format_func=lambda i, labels=labels: labels[i] if i else "Keine Änderung",
-                    key=f"case_source_{case.id}",
-                )
-                relation = st.selectbox(
-                    "Beziehung (optional)",
-                    [None, *list(LineageRelation)],
-                    format_func=lambda r: LINEAGE_LABELS[r] if r else "Vorschlag übernehmen",
-                    key=f"case_relation_{case.id}",
-                )
-                note = st.text_input("Ablehnungsgrund", key=f"case_note_{case.id}")
-                accept, reject = st.columns(2)
-                if accept.button("Annehmen / Änderungen speichern", key=f"case_accept_{case.id}"):
-                    try:
-                        resolve_text_case(
-                            session,
-                            case.id,
-                            target_id=UUID(target) if target else None,
-                            relation=relation,
-                            source_id=UUID(source) if source else None,
-                            actor_id=_actor_id() or "frontend",
-                        )
-                        session.commit()
-                        st.rerun()
-                    except Exception as exc:  # ruff: ignore[blind-except]
-                        session.rollback()
-                        st.error(str(exc))
-                if reject.button("Ablehnen", key=f"case_reject_{case.id}", disabled=not note.strip()):
-                    try:
-                        decide_case(case.id, status="rejected", actor_id=_actor_id() or "frontend", note=note)
-                        st.rerun()
-                    except Exception as exc:  # ruff: ignore[blind-except]
-                        st.error(str(exc))
+    from backend.reconciliation import count_cases  # ruff: ignore[import-outside-top-level]
+    from frontend.management.reconciliation import render_review_queue  # ruff: ignore[import-outside-top-level]
+
+    st.subheader(f"Text-Prüffälle ({count_cases().get('text', 0)})")
+    render_review_queue("text")
 
 
 def main() -> None:

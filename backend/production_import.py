@@ -1012,6 +1012,7 @@ def resolve_production_case(
     create: bool = False,
     choices: dict[str, str] | None = None,
     note: str = "",
+    overrides: dict | None = None,
 ) -> uuid.UUID:
     """Merge the upload into ``target_id`` (or create it) including people, text and source.
 
@@ -1028,6 +1029,7 @@ def resolve_production_case(
             create=create,
             choices=choices,
             note=note,
+            overrides=overrides,
         )
         session.commit()
         return production_id
@@ -1043,6 +1045,7 @@ def resolve_production_case_in_session(
     create: bool = False,
     choices: dict[str, str] | None = None,
     note: str = "",
+    overrides: dict | None = None,
 ) -> uuid.UUID:
     """Apply a reviewed theatre upload, leaving commit and rollback to the caller."""
     choices = choices or {}
@@ -1054,6 +1057,13 @@ def resolve_production_case_in_session(
     review = _review(session, case, target_id, create)
     if review["revision"] != revision:
         raise ValueError("Data changed since preview. Refresh and review again.")
+    overrides = dict(overrides or {})
+    if overrides.keys() - FIELD_LABELS.keys():
+        raise ValueError("Edited fields are not in the preview")
+    if "premiere" in overrides:
+        overrides["premiere_precision"] = (
+            parse_date(overrides["premiere"])[1] if overrides["premiere"] is not None else None
+        )
     target = session.get(Production, uuid.UUID(review["target"]["id"])) if review["target"] else None
     before = entity_snapshot(target) if target else None
     if case.source_id is None:
@@ -1068,6 +1078,10 @@ def resolve_production_case_in_session(
         choices={field: choices[field] for field in review["conflicts"] if field in choices},
         actor_id=actor_id,
     )
+    if overrides:
+        writes = EntityWriter(session, actor_id)
+        writes.update(production, overrides)
+        writes.finish()
     case.context = {
         **case.context,
         "decision": {"before": before, "after": entity_snapshot(production), "choices": choices},

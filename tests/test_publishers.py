@@ -164,7 +164,7 @@ def test_publisher_shares_people_lookup_across_replay_and_nested_import(session)
 
 
 @pytest.mark.parametrize("replay", [False, True])
-def test_publisher_rejects_ambiguous_people_in_a_new_batch(session, replay) -> None:
+def test_publisher_queues_ambiguous_people_without_losing_or_leaking_credits(session, replay) -> None:
     publisher = "theatertexte.de"
     original = {"title": "Original", "url": "https://example.org/original", "authors": ["Same Name"]}
     ingest_text_metadata(session, publisher, [original])
@@ -172,8 +172,26 @@ def test_publisher_rejects_ambiguous_people_in_a_new_batch(session, replay) -> N
     if replay:
         ingest_text_metadata(session, publisher, [target])
     session.add(Person(name="SAME—NAME", type=["translator"]))
-    with pytest.raises(ValueError, match="Ambiguous person credit: Same Name"):
-        ingest_text_metadata(session, publisher, [{**target, "authors": ["Same Name"]}])
+    imported, unrelated = ingest_text_metadata(
+        session,
+        publisher,
+        [
+            {**target, "authors": ["Same Name"]},
+            {"title": "Unrelated", "authors": ["Unique Author"], "url": "https://example.org/unrelated"},
+        ],
+    )
+    assert isinstance(imported, Text) and isinstance(unrelated, Text)
+    case = session.exec(select(ReconciliationCase)).one()
+    assert case.entity_type.value == "person" and case.operation == "credit"
+    assert case.context["credit_target"] == {
+        "entity_type": "text",
+        "entity_id": str(imported.id),
+        "role": "author",
+    }
+    assert len(case.context["candidate_ids"]) == 2
+    assert case.context["publisher_observations"][0]["url"] == target["url"]
+    assert not session.exec(select(TextContribution).where(TextContribution.text_id == imported.id)).all()
+    assert session.exec(select(TextContribution).where(TextContribution.text_id == unrelated.id)).one().role == "author"
 
 
 def test_publisher_validates_entire_batch_before_writing(session) -> None:

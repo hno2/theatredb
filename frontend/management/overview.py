@@ -197,13 +197,13 @@ def render() -> None:
     st.page_link(
         "management/reconciliation.py",
         label="Produktionskonflikte und andere Prüffälle bearbeiten",
-        help="Andere Prüffälle stehen im Reiter „Andere Quellen & gemeldete Duplikate“.",
+        help="Jeder Datentyp hat einen eigenen Reiter mit Anzahl, Vergleich und Entscheidung.",
     )
     st.page_link("management/texts.py", label="Text-Prüffälle bearbeiten")
     if counts["theapolis"]:
         st.caption(
             f"Zusätzlich {counts['theapolis']} offene Theapolis-Prüffälle; "
-            "diese sind nicht im allgemeinen Prüffall-Reiter enthalten."
+            "diese stehen jetzt ebenfalls in den jeweiligen Typ-Reitern des Datenabgleichs."
         )
     if flagged:
         st.subheader("Vorgemerkte Aktualisierungen")

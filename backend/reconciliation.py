@@ -409,6 +409,44 @@ def find_candidates(
         return _candidates(session, _kind(kind), incoming, context or {}, source_id)
 
 
+def queue_credit(
+    session: Session,
+    entity: Text | Production,
+    name: str,
+    role: str,
+    *,
+    candidate_ids: list[uuid.UUID] | None = None,
+) -> ReconciliationCase:
+    """Queue one ambiguous credit without attaching an arbitrary person."""
+    kind = EntityType.TEXT if isinstance(entity, Text) else EntityType.PRODUCTION
+    key = stable_digest(["credit", kind, str(entity.id), normalize(name), role])
+    case = session.exec(select(ReconciliationCase).where(ReconciliationCase.key == key)).first()
+    if case is None:
+        candidates = (
+            [str(person_id) for person_id in candidate_ids]
+            if candidate_ids is not None
+            else [
+                str(person_id)
+                for person_id, stored_name in session.exec(select(Person.id, Person.name))
+                if normalize(stored_name) == normalize(name)
+            ]
+        )
+        case = ReconciliationCase(
+            key=key,
+            entity_type=EntityType.PERSON,
+            operation="credit",
+            incoming={"name": name, "type": [role]},
+            context={
+                "candidate_ids": candidates,
+                "credit_target": {"entity_type": kind.value, "entity_id": str(entity.id), "role": role},
+            },
+            reason=f"Mehrdeutige Person: {name} · {role} · {entity.title if isinstance(entity, Text) else entity.name}",
+        )
+        session.add(case)
+        session.flush()
+    return case
+
+
 def validate_payload(kind: EntityType, payload: dict, *, complete: bool = False) -> dict:
     """Validate entity fields and return their JSON-compatible representation."""
     model = ENTITY_MODELS[kind]
@@ -753,6 +791,18 @@ def list_cases(
         ]
 
 
+def count_cases(*, status: str = "pending", kind: EntityType | str | None = None) -> dict[str, int]:
+    """Count every review operation in SQL, without loading queue payloads."""
+    with get_session() as session:
+        stmt = select(ReconciliationCase.entity_type, func.count()).where(ReconciliationCase.status == status)
+        if kind is not None:
+            stmt = stmt.where(ReconciliationCase.entity_type == _kind(kind))
+        return {
+            _kind(entity_type).value: count
+            for entity_type, count in session.exec(stmt.group_by(ReconciliationCase.entity_type))
+        }
+
+
 def _dependencies(session: Session, case: ReconciliationCase) -> tuple[dict, list[str]]:
     incoming, blocked = dict(case.incoming), []
     for dep in case.context.get("dependencies", []):
@@ -810,6 +860,8 @@ def _state(session: Session, kind: EntityType, entity: Entity) -> dict:
 
 def _matching_context(session: Session, case: ReconciliationCase) -> dict:
     context = dict(case.context)
+    if case.entity_type == EntityType.TEXT:
+        context.setdefault("authors", case.incoming.get("authors", []))
     personnel = {}
     for credit in context.get("credits", []):
         related = session.get(ReconciliationCase, uuid.UUID(credit["case_id"]))
@@ -897,7 +949,61 @@ def _review_incoming(case: ReconciliationCase, incoming: dict, duplicate: Entity
         incoming.pop("id")
     elif case.entity_type == EntityType.ORGANIZATION:
         incoming = {field: value for field, value in incoming.items() if field not in QUALITY_FIELDS}
+    if case.operation in {"link_text", "text_lineage"}:
+        incoming = {key: value for key, value in incoming.items() if key in Text.model_fields and key != "id"}
+        if language := case.incoming.get("language"):
+            incoming["languages"] = [language]
     return incoming
+
+
+def _review_candidates(
+    session: Session, case: ReconciliationCase, incoming: dict, duplicate: Entity | None
+) -> list[dict]:
+    candidates = (
+        _candidates(session, case.entity_type, incoming, _matching_context(session, case), case.source_id)
+        if not duplicate and (incoming.get("name") or incoming.get("title"))
+        else []
+    )
+    known_ids = {row["id"] for row in candidates}
+    for candidate_id in case.context.get("candidate_ids", []):
+        candidate = _get(session, case.entity_type, candidate_id)
+        if str(candidate.id) not in known_ids:
+            candidates.append(
+                {
+                    "id": str(candidate.id),
+                    "label": getattr(candidate, "title" if isinstance(candidate, Text) else "name"),
+                    "record": entity_snapshot(candidate),
+                    "similarity": SequenceMatcher(
+                        None,
+                        normalize(incoming.get("title") or incoming.get("name") or ""),
+                        normalize(getattr(candidate, "title" if isinstance(candidate, Text) else "name")),
+                    ).ratio(),
+                    "evidence": ["Vorgeschlagener Datensatz"],
+                    "conflicts": [],
+                    "recommendation": "review",
+                }
+            )
+            known_ids.add(str(candidate.id))
+    proposed = set(case.context.get("candidate_ids", []))
+    candidates.sort(key=lambda row: row["id"] not in proposed)
+    return candidates
+
+
+def _text_review_credits(session: Session, target: Entity | None) -> dict[str, list[str]]:
+    if not isinstance(target, Text):
+        return {}
+    from backend.texts import family_roots  # ruff: ignore[import-outside-top-level]
+
+    roots = {root.id for root in family_roots(session, target.id)}
+    credits: dict[str, list[str]] = {}
+    for text_id, role, name in session.exec(
+        select(TextContribution.text_id, TextContribution.role, Person.name)
+        .join(Person, col(Person.id) == col(TextContribution.person_id))
+        .where(col(TextContribution.text_id).in_({target.id, *roots}))
+    ):
+        if role and (text_id == target.id or (role == "author" and text_id in roots)):
+            credits.setdefault(role, []).append(name)
+    return {role: sorted(set(names)) for role, names in credits.items()}
 
 
 def _preview(session: Session, case: ReconciliationCase, target_id: uuid.UUID | str | None) -> dict:
@@ -936,11 +1042,10 @@ def _preview(session: Session, case: ReconciliationCase, target_id: uuid.UUID | 
         )
     target_state = _state(session, case.entity_type, target) if target else None
     duplicate_state = _state(session, case.entity_type, duplicate) if duplicate else None
-    candidates = (
-        _candidates(session, case.entity_type, incoming, _matching_context(session, case), case.source_id)
-        if not duplicate
-        else []
-    )
+    candidates = _review_candidates(session, case, incoming, duplicate)
+    credit_target = None
+    if credit := case.context.get("credit_target"):
+        credit_target = _get(session, _kind(credit["entity_type"]), credit["entity_id"])
     blocked.extend(_source_conflicts(session, case, target))
     credit_targets = []
     for credit in case.context.get("credits", []):
@@ -958,12 +1063,15 @@ def _preview(session: Session, case: ReconciliationCase, target_id: uuid.UUID | 
         case.id,
         case.status,
         case.context,
+        case.incoming,
         incoming,
         blocked,
         credit_targets,
         target_state,
         duplicate_state,
         assessment_state,
+        entity_snapshot(credit_target) if credit_target else None,
+        [row["record"] for row in candidates],
     ]
     return {
         "case": entity_snapshot(case),
@@ -979,6 +1087,50 @@ def _preview(session: Session, case: ReconciliationCase, target_id: uuid.UUID | 
         "duplicate_state": duplicate_state,
         "assessment_conflicts": assessment_conflicts,
         "assessment_result": assessment_result,
+        "sources": _review_sources(session, case, target_state, duplicate_state, credit_target),
+        "credit_target": entity_snapshot(credit_target) if credit_target else None,
+        "text_credits": _text_review_credits(session, target),
+        "duplicate_text_credits": _text_review_credits(session, duplicate),
+    }
+
+
+def _review_sources(
+    session: Session,
+    case: ReconciliationCase,
+    target: dict | None,
+    duplicate: dict | None,
+    credit_target: Entity | None,
+) -> dict[str, list[dict]]:
+    sources = {source.id: source for source in session.exec(select(Source))}
+
+    def links(rows: list[dict]) -> list[dict]:
+        found: dict[tuple[str, str | None], bool] = {}
+        for row in rows:
+            source = sources.get(uuid.UUID(str(row["source_id"])))
+            name = source.name if source else "Quelle"
+            specific = row.get("external_url") or row.get("url")
+            found.setdefault((name, specific or (source.base_url if source else None)), bool(specific))
+        # A record URL makes the bare homepage fallback of the same source redundant.
+        named = {name for (name, _), specific in found.items() if specific}
+        return [{"name": name, "url": url} for (name, url), specific in found.items() if specific or name not in named]
+
+    def state_rows(state: dict | None) -> list[dict]:
+        return [*(state or {}).get("sources", []), *(state or {}).get("source_records", [])]
+
+    incoming = list(case.context.get("publisher_observations", []))
+    if case.source_id and not any(row.get("source_id") == str(case.source_id) for row in incoming):
+        incoming.append({"source_id": str(case.source_id), "external_url": case.context.get("external_url")})
+    if credit_target is not None:
+        kind = EntityType.TEXT if isinstance(credit_target, Text) else EntityType.PRODUCTION
+        incoming.extend(
+            entity_snapshot(row)
+            for row in session.exec(
+                select(EntitySource).where(EntitySource.entity_type == kind, EntitySource.entity_id == credit_target.id)
+            )
+        )
+    return {
+        "left": links(state_rows(target)),
+        "right": links(state_rows(duplicate) if duplicate else incoming),
     }
 
 
@@ -1972,8 +2124,65 @@ def _selected_changes(entity: Entity, options: dict, selected: list[str]) -> dic
 
 
 def _require_general_case(case: ReconciliationCase) -> None:
+    if case.operation == "ambiguous_credits":
+        raise ValueError("Split this legacy case into individual person credits first")
+
+
+def _apply_review_entity(
+    writes: EntityWriter,
+    case: ReconciliationCase,
+    preview: dict,
+    selected: list[str],
+    overrides: dict,
+    allow_create: bool,
+) -> Entity:
+    target_id = preview["target_id"]
+    options = {row["field"]: row for row in preview["fields"]}
     if case.operation in {"link_text", "text_lineage"}:
-        raise ValueError("Use the text lineage inbox to resolve this case")
+        from backend.texts import resolve_text_case  # ruff: ignore[import-outside-top-level]
+
+        entity = resolve_text_case(
+            writes.session,
+            case.id,
+            target_id=target_id,
+            actor_id=writes.actor_id or "management",
+            allow_create=allow_create,
+        )
+    elif target_id:
+        entity = _get(writes.session, case.entity_type, target_id)
+    else:
+        return writes.create(ENTITY_MODELS[case.entity_type], {**preview["incoming"], **overrides})
+    writes.update(entity, {**_selected_changes(entity, options, selected), **overrides})
+    return entity
+
+
+def _apply_review_links(
+    writes: EntityWriter,
+    case: ReconciliationCase,
+    preview: dict,
+    entity: Entity,
+    assessment_choices: dict[str, str] | None,
+) -> None:
+    if case.operation == "merge":
+        merge_entity(
+            writes,
+            case.entity_type,
+            entity,
+            preview["duplicate_state"]["record"]["id"],
+            assessment_choices=assessment_choices,
+        )
+        case.duplicate_id = uuid.UUID(preview["duplicate_state"]["record"]["id"])
+    elif case.operation == "credit":
+        if not isinstance(entity, Person):
+            raise TypeError("A credit must resolve to a person")
+        credit = case.context["credit_target"]
+        credit_entity = _get(writes.session, _kind(credit["entity_type"]), credit["entity_id"])
+        if not isinstance(credit_entity, (Text, Production)):
+            raise TypeError("A credit requires a text or production")
+        apply_credit(writes, credit_entity, entity.id, credit["role"], None)
+    elif case.operation not in {"link_text", "text_lineage"}:
+        _save_source(writes.session, case, entity.id)
+        _apply_credits(writes, case, entity)
 
 
 def approve_case(
@@ -1986,6 +2195,7 @@ def approve_case(
     allow_create: bool = False,
     note: str = "",
     assessment_choices: dict[str, str] | None = None,
+    overrides: dict | None = None,
 ) -> uuid.UUID:
     """Apply exactly reviewed fields atomically; creation always requires explicit opt-in.
 
@@ -2003,6 +2213,7 @@ def approve_case(
             allow_create=allow_create,
             note=note,
             assessment_choices=assessment_choices,
+            overrides=overrides,
         )
         session.commit()
         return entity_id
@@ -2019,6 +2230,7 @@ def approve_case_in_session(
     allow_create: bool = False,
     note: str = "",
     assessment_choices: dict[str, str] | None = None,
+    overrides: dict | None = None,
 ) -> uuid.UUID:
     """Apply a reviewed proposal with history, never committing the caller's session."""
     case = session.get(ReconciliationCase, uuid.UUID(str(case_id)), with_for_update=True)
@@ -2037,24 +2249,15 @@ def approve_case_in_session(
     selected = fields if fields is not None else [f for f, row in options.items() if row["selected"]]
     if set(selected) - options.keys():
         raise ValueError("Selected fields are not in the preview")
+    if set(overrides or {}) - options.keys():
+        raise ValueError("Edited fields are not in the preview")
+    overrides = dict(overrides or {})
+    for field in getattr(ENTITY_MODELS[case.entity_type], "date_fields", ()):
+        if field in overrides:
+            overrides[f"{field}_precision"] = parse_date(overrides[field])[1] if overrides[field] is not None else None
     writes = EntityWriter(session, actor_id)
-    if target_id:
-        entity = _get(session, case.entity_type, target_id)
-        writes.update(entity, _selected_changes(entity, options, selected))
-    else:
-        entity = writes.create(ENTITY_MODELS[case.entity_type], preview["incoming"])
-    if case.operation == "merge":
-        merge_entity(
-            writes,
-            case.entity_type,
-            entity,
-            preview["duplicate_state"]["record"]["id"],
-            assessment_choices=assessment_choices,
-        )
-        case.duplicate_id = uuid.UUID(preview["duplicate_state"]["record"]["id"])
-    else:
-        _save_source(session, case, entity.id)
-        _apply_credits(writes, case, entity)
+    entity = _apply_review_entity(writes, case, preview, selected, overrides, allow_create)
+    _apply_review_links(writes, case, preview, entity, assessment_choices)
     case.context = {
         **case.context,
         "decision": {

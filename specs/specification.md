@@ -98,6 +98,13 @@ administrative tools for imports, review, and data maintenance.
   production adaptations remain credits unless published as their own text.
 - Text management shows credits, related works, versions, and productions.
   Ambiguous imported matches wait for review.
+- The administrative review desk has counted queues for productions, people,
+  texts, organizations, and awards, including text-link and lineage proposals.
+  Reviews show source links and a colored side-by-side field comparison.
+  Left/right actions choose preferred values (and the surviving duplicate);
+  editing reuses the CRUD field controls. All decisions retain transaction,
+  validation, history, dependency, and stale-preview checks. Duplicate discovery
+  and manual submission work for all five types.
 - A text may have a `description` (blurb/synopsis). Imports fill it only when
   empty; it shows on the text detail page.
 - Text publisher metadata includes `subtitle`, `keywords`, `genre_labels`,

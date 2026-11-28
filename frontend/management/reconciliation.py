@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend.config import (
     CONFLICT_CHOICE_LABELS,
+    ENTITY_MODELS,
     FIELD_STATUS,
     IMPORT_RESULT_LABELS,
     PEOPLE_STATUS,
@@ -21,22 +22,20 @@ from backend.config import ROLE_LABELS as ROLES
 from backend.config import SCRAPE_FRESHNESS as FRESHNESS
 from backend.config import SCRAPE_SCOPES as SCOPES
 from backend.data_quality import public_summary, season_label
-from backend.date_precision import DatePrecision, format_date, parse_date
 from backend.entity_management import list_entities
 from backend.import_status import FIELDS, scrape_overview, theatre_status
-from backend.models import Organization, Source
+from backend.models import EntityType, Organization
 from backend.orif import as_staged
 from backend.production_import import (
     OPERATION,
-    count_production_cases,
     ingest_records,
-    list_production_cases,
     production_review,
     reject_production_case,
     resolve_production_case,
 )
 from backend.reconciliation import (
     approve_case,
+    count_cases,
     decide_case,
     discover_duplicates,
     list_cases,
@@ -44,9 +43,10 @@ from backend.reconciliation import (
     queue_duplicate,
     search_entities,
 )
+from frontend.management.merge import FIELD_LABELS
 from frontend.management.merge import format_value as _format
 from frontend.management.merge import styled as _styled
-from frontend.management.uifactory import _actor_id
+from frontend.management.uifactory import _actor_id, _build_fields, _render_field
 from frontend.views.helpers import theatre_city, theatre_label
 from frontend.views.organization import load_organization_profile, render_quality_summary, render_web_link
 
@@ -89,7 +89,7 @@ def _import_tab() -> None:
     st.write(
         "Theater wählen und JSON hochladen. Gleiche Produktionen dieses Theaters werden automatisch ergänzt, "
         "neue Produktionen angelegt. Unterschiedliche bekannte Premierenjahre bleiben getrennt. "
-        "Nur echte Widersprüche landen unter **Produktionskonflikte**."
+        "Nur echte Widersprüche landen im Reiter **Produktionen**."
     )
     theatres = sorted(list_entities(Organization), key=lambda org: org.name.casefold())
     if not theatres:
@@ -163,7 +163,7 @@ def _import_summary() -> None:
                 with st.expander(f"{label}: {len(result[key])}"):
                     st.write("\n".join(f"- {name} · {theatre_name}" for name in result[key]))
         if result["review"]:
-            st.info("Offene Konflikte im Reiter **Produktionskonflikte** bearbeiten.")
+            st.info("Offene Konflikte im Reiter **Produktionen** bearbeiten.")
 
 
 def _scope(scope: str | None) -> str:
@@ -379,32 +379,7 @@ def _header(review: dict) -> None:
         render_web_link("Quelle öffnen", review["source"]["url"])
 
 
-def _conflict_tab() -> None:
-    theatres = _theatre_names()
-    cases = list_production_cases()
-    if not cases:
-        st.success("Keine offenen Produktionskonflikte.")
-        return
-    theatre_filter = st.selectbox(
-        "Theater",
-        [None, *sorted({case["organization_id"] for case in cases}, key=lambda key: theatres.get(key, ""))],
-        format_func=lambda key: "Alle Theater" if key is None else theatres.get(key, "Unbekanntes Theater"),
-        key="conflict_theatre",
-    )
-    cases = [case for case in cases if theatre_filter is None or case["organization_id"] == theatre_filter]
-    by_id = {case["id"]: case for case in cases}
-    st.caption(f"{len(cases)} offene Konflikte - nach dem Speichern folgt automatisch der nächste.")
-    case_labels = _unique(
-        {key: f"{case['name']} · {case['theatre']} - {case['reason']}" for key, case in by_id.items()}
-    )
-    case_id = st.selectbox(
-        "Konflikt",
-        list(by_id),
-        format_func=case_labels.__getitem__,
-        key="conflict_case",
-    )
-    if case_id is None:
-        return
+def _conflict_case(case_id: str) -> None:
     suggested = production_review(case_id)
     candidates = {row["id"]: row for row in suggested["candidates"]}
     options = [*candidates, NEW_PRODUCTION]
@@ -431,23 +406,36 @@ def _conflict_tab() -> None:
     _header(review)
     st.subheader("Felder")
     _field_table(review)
-    choices = _conflict_choices(review) if review["target"] else {}
+    editing = st.session_state.get(f"editing_{case_id}", False)
+    choices = _conflict_choices(review) if review["target"] and editing else {}
     st.subheader("Beteiligte")
     _people_table(review)
+    overrides = _production_edits(review, choices) if editing else {}
     revision_key = f"conflict_revision_{case_id}_{choice}"
     shown_revision = st.session_state.get(revision_key, review["revision"])
     st.session_state[revision_key] = review["revision"]
-    save_col, add_col, reject_col = st.columns([2, 2, 1])
-    action = "Als neue Produktion anlegen" if create else "Zusammenführen"
-    save = save_col.button(action, type="primary", width="stretch", key=f"resolve_{case_id}")
-    add_anyway = add_col.button(
+    left_col, right_col, edit_col = st.columns(3)
+    use_left = left_col.button("Links übernehmen", disabled=create, width="stretch", key=f"left_{case_id}")
+    save = right_col.button(
+        "Änderungen speichern" if editing else "Rechts übernehmen",
+        type="primary",
+        width="stretch",
+        key=f"resolve_{case_id}",
+    )
+    if edit_col.button("Bearbeiten", width="stretch", key=f"edit_{case_id}"):
+        st.session_state[f"editing_{case_id}"] = not editing
+        st.rerun()
+    st.caption("Links: bekannte Werte behalten. Rechts: Upload-Werte übernehmen. Lücken und Listen werden ergänzt.")
+    add_anyway = st.button(
         "Upload trotzdem hinzufügen",
         width="stretch",
         key=f"add_anyway_{case_id}",
         disabled=create,
         help="Upload als eigene Produktion anlegen und den bestehenden Datensatz unverändert behalten.",
     )
-    if save or add_anyway:
+    if save or use_left or add_anyway:
+        if not add_anyway and (not editing or use_left):
+            choices = dict.fromkeys(review["conflicts"], "existing" if use_left else "incoming")
         try:
             if add_anyway:
                 review = production_review(case_id, create=True)
@@ -459,6 +447,7 @@ def _conflict_tab() -> None:
                 target_id=None if create else choice,
                 create=create,
                 choices=choices,
+                overrides=overrides if editing and not use_left and not add_anyway else {},
             )
         except ValueError as exc:
             if "Data changed" not in str(exc):
@@ -468,11 +457,27 @@ def _conflict_tab() -> None:
             st.session_state["_flash"] = f"Gespeichert: {review['incoming_label']}"
             st.session_state.pop("conflict_case", None)
             st.rerun()
-    if reject_col.button("Upload verwerfen", width="stretch", key=f"reject_{case_id}"):
+    if st.button("Upload verwerfen", key=f"reject_{case_id}"):
         reject_production_case(case_id, actor_id=_actor())
         st.session_state["_flash"] = f"Verworfen: {review['incoming_label']}"
         st.session_state.pop("conflict_case", None)
         st.rerun()
+
+
+def _production_edits(review: dict, choices: dict[str, str]) -> dict:
+    preview = {
+        "case": {"id": review["case_id"], "entity_type": "production"},
+        "revision": review["revision"],
+        "current": {row["field"]: row["existing"] for row in review["fields"]},
+        "fields": [
+            {
+                "field": row["field"],
+                "value": row["existing"] if choices.get(row["field"]) == "existing" else row["incoming"],
+            }
+            for row in review["fields"]
+        ],
+    }
+    return _review_edits(preview, list(choices))
 
 
 def _duplicates_tab() -> None:
@@ -483,10 +488,7 @@ def _duplicates_tab() -> None:
         key="duplicate_kind",
     )
     query = st.text_input("Name, Titel oder UUID suchen", key="duplicate_query", type="search", live="500ms")
-    if kind in {"person", "text"}:
-        st.info(f"{KINDS[kind]} direkt in ihrer Verwaltungsansicht auswählen und zusammenführen.")
-    else:
-        _duplicate_pairs(kind, query, search_entities(kind, query))
+    _duplicate_pairs(kind, query, search_entities(kind, query))
 
 
 def _duplicate_pairs(kind: str, query: str, records: list[dict]) -> None:
@@ -498,7 +500,7 @@ def _duplicate_pairs(kind: str, query: str, records: list[dict]) -> None:
         "Bevorzugter Datensatz",
         [None, *choices],
         format_func=left_labels.__getitem__,
-        key="duplicate_left",
+        key=f"duplicate_left_{kind}",
     )
     right_query = st.text_input(
         "Zweiten Datensatz suchen (auch anderer Name möglich)",
@@ -513,7 +515,7 @@ def _duplicate_pairs(kind: str, query: str, records: list[dict]) -> None:
         "Mögliches Duplikat",
         [None, *right_choices],
         format_func=right_labels.__getitem__,
-        key="duplicate_right",
+        key=f"duplicate_right_{kind}",
     )
     reason = st.text_input("Begründung", key="duplicate_reason")
     if (
@@ -522,7 +524,10 @@ def _duplicate_pairs(kind: str, query: str, records: list[dict]) -> None:
         and right
     ):
         case = queue_duplicate(kind, left, right, reason=reason, actor_id=_actor())
-        st.success(f"Prüffall {case.id} gespeichert. Noch nichts zusammengeführt.")
+        st.session_state["_flash"] = (
+            "Duplikat gespeichert. Im passenden Typ-Reiter prüfen; noch nichts zusammengeführt."
+        )
+        st.rerun()
     st.divider()
     st.caption(
         "Ähnlichkeitssuche ist begrenzt, kein vollständiger Datenbankscan. Vorschläge werden nie automatisch gemergt."
@@ -550,70 +555,78 @@ def _duplicate_pairs(kind: str, query: str, records: list[dict]) -> None:
                         actor_id=_actor(),
                     )
                     st.success(f"Prüffall {case.id} gespeichert.")
+                    st.rerun()
 
 
 def _select_target(case: dict, initial: dict) -> str | None:
     if case["operation"] == "merge":
-        ids = [initial["target_state"]["record"]["id"], initial["duplicate_state"]["record"]["id"]]
-        records = {
-            initial["target_state"]["record"]["id"]: initial["target_state"]["record"],
-            initial["duplicate_state"]["record"]["id"]: initial["duplicate_state"]["record"],
-        }
-        labels = _unique({key: _label(records[key]) for key in ids})
-        return st.selectbox(
-            "Dieser Datensatz bleibt erhalten",
-            ids,
-            format_func=labels.__getitem__,
-            key=f"survivor_{case['id']}",
+        return initial["target_id"]
+    with st.expander("Anderen Datensatz suchen"):
+        query = st.text_input(
+            "Name, Titel oder UUID",
+            key=f"target_query_{case['id']}",
+            type="search",
+            live="500ms",
         )
-    query = st.text_input(
-        "Zusätzlich nach bestehendem Ziel suchen (Name oder UUID)",
-        key=f"target_query_{case['id']}",
-        type="search",
-        live="500ms",
-    )
     options = {c["id"]: c["record"] for c in initial["candidates"]}
+    if initial["target_state"]:
+        record = initial["target_state"]["record"]
+        options[record["id"]] = record
     if query:
         options.update({row["id"]: row for row in search_entities(case["entity_type"], query)})
     labels = _unique(
         {
             "choose": "Bitte wählen",
-            "new": "Neuen Datensatz anlegen (nur nach Zustimmung)",
+            **(
+                {"new": "Neuen Datensatz anlegen (nur nach Zustimmung)"}
+                if case["operation"] != "text_lineage" and not case["context"].get("pending_derived")
+                else {}
+            ),
             **{key: _label(row) for key, row in options.items()},
         }
     )
     choice = st.selectbox(
         "Ziel auswählen",
-        ["choose", "new", *options],
+        list(labels),
         format_func=labels.__getitem__,
+        index=list(labels).index(initial["target_id"])
+        if initial["target_id"] in labels
+        else list(labels).index(next(iter(options)))
+        if options
+        else 0,
         key=f"target_{case['id']}",
     )
     return choice
 
 
-def _review_value(value: object, precision: str | None) -> str:
-    if not value:
-        return "—"
-    parsed, inferred = parse_date(value)
-    return format_date(parsed, DatePrecision(precision or inferred))
+def _review_header(case: dict, preview: dict) -> None:
+    left, right = st.columns(2)
+    for column, side, record in (
+        (left, "left", preview["current"]),
+        (right, "right", preview["incoming"]),
+    ):
+        with column.container(border=True):
+            st.caption("LINKS · Bestand" if side == "left" else "RECHTS · Duplikat / Quelle")
+            st.subheader(_label(record) if record else "Neuer Datensatz")
+            for source in preview["sources"][side]:
+                render_web_link(source["name"], source["url"])
+            if not preview["sources"][side]:
+                st.caption("Keine Quelle hinterlegt.")
+            credits = preview["text_credits"] if side == "left" else preview["duplicate_text_credits"]
+            if side == "right" and case["entity_type"] == "text" and not credits:
+                credits = {role: case["incoming"].get(f"{role}s", []) for role in ("author", "translator", "adapter")}
+            for role, names in credits.items():
+                if names:
+                    st.caption(f"{ROLES.get(role, role)}: {', '.join(names)}")
+    if preview.get("credit_target"):
+        st.info(
+            f"Person für Credit wählen: {_label(preview['credit_target'])}. Andere Namensvetter bleiben unverändert."
+        )
 
 
 def _comparison(case: dict, preview: dict, target_id: str | None) -> list[str]:
     case_id = case["id"]
-    if preview["candidates"]:
-        st.dataframe(
-            [
-                {
-                    "Name/Titel": row["label"],
-                    "Ähnlichkeit": row["similarity"],
-                    "Belege": "; ".join(row["evidence"]),
-                    "Konflikte": "; ".join(row["conflicts"]),
-                    "Empfehlung": row["recommendation"],
-                }
-                for row in preview["candidates"]
-            ],
-            hide_index=True,
-        )
+    _review_header(case, preview)
     if preview["blocked"]:
         st.warning("Noch nicht genehmigbar: " + " · ".join(preview["blocked"]))
         st.caption("Abhängige Prüffälle zuerst bearbeiten. Fehlende Angaben gelten nicht als Widerspruch.")
@@ -631,26 +644,44 @@ def _comparison(case: dict, preview: dict, target_id: str | None) -> list[str]:
         )
         with st.expander("Betroffene Verknüpfungen und Quellen"):
             st.json({"Ziel": preview["target_state"], "Duplikat": preview["duplicate_state"]})
-    st.subheader("Felder vergleichen")
-    selected = []
-    for row in preview["fields"]:
-        with st.expander(row["field"], expanded=False):
-            if "precision" in row:
-                st.json(
-                    {
-                        "Datenbank": _review_value(row["current"], row["current_precision"]),
-                        "Quelle / Duplikat": _review_value(row["incoming"], row["precision"]),
-                        "Ergebnis": _review_value(row["value"], row["precision"]),
-                    }
+    st.caption("Grün: neu ergänzt · Blau: Liste erweitert · Rot: abweichender bekannter Wert.")
+    rows = preview["fields"]
+    compared = [
+        {
+            "Feld": FIELD_LABELS.get(row["field"], row["field"].replace("_", " ")),
+            "Links": _format(row["field"], row["current"], row.get("current_precision")),
+            "Rechts": _format(row["field"], row["incoming"], row.get("precision")),
+        }
+        for row in rows
+    ]
+    statuses = [
+        "new" if row["current"] in (None, "", [], {}) else "extended" if isinstance(row["value"], list) else "conflict"
+        for row in rows
+    ]
+    if case["entity_type"] == "text":
+        for role in ("author", "translator", "composer", "lyricist", "adapter", "editor"):
+            current = preview["text_credits"].get(role, [])
+            incoming = preview["duplicate_text_credits"].get(role, case["incoming"].get(f"{role}s", []))
+            if incoming and set(current) != set(incoming):
+                compared.append(
+                    {"Feld": ROLES.get(role, role), "Links": _format(role, current), "Rechts": _format(role, incoming)}
                 )
-            else:
-                st.json({"Datenbank": row["current"], "Quelle / Duplikat": row["incoming"], "Ergebnis": row["value"]})
+                statuses.append("conflict" if current else "new")
+        st.caption("Credits und Fassungen werden mitgeprüft; bestehende Credits werden nicht gelöscht.")
+    if compared:
+        frame = pd.DataFrame(compared)
+        st.dataframe(_styled(frame, statuses), hide_index=True, width="stretch", alt="Feldvergleich links und rechts")
+    selected = [row["field"] for row in rows if row["selected"]]
+    if st.session_state.get(f"editing_{case_id}"):
+        selected = [
+            row["field"]
+            for row in rows
             if st.checkbox(
-                "Wert übernehmen",
+                f"{FIELD_LABELS.get(row['field'], row['field'])}: rechts übernehmen",
                 value=row["selected"],
                 key=f"field_{case_id}_{target_id}_{row['field']}_{preview['revision']}",
-            ):
-                selected.append(row["field"])
+            )
+        ]
     if not preview["fields"]:
         st.info("Keine Feldänderungen. Quellzuordnung und neue, geprüfte Credits können trotzdem übernommen werden.")
     with st.expander("Vollständige Quelldaten und Credits"):
@@ -722,12 +753,15 @@ def _decision_buttons(
     selected: list[str],
     assessment_choices: dict[str, str],
 ) -> None:
-    target_id = preview["target_id"]
-    note = st.text_input("Entscheidungsnotiz", key=f"note_{case_id}")
-    confirmed = st.checkbox(
-        "Identität, Felder und Credits geprüft; Entscheidung ausführen",
-        key=f"confirm_{case_id}_{target_choice}_{preview['revision']}",
-    )
+    case = preview["case"]
+    editing = st.session_state.get(f"editing_{case_id}", False)
+    overrides = _review_edits(preview, selected) if editing else {}
+    confirmed = True
+    if case["operation"] == "merge":
+        confirmed = st.checkbox(
+            "Identität geprüft; Zusammenführung und Löschen des Duplikats bestätigen",
+            key=f"confirm_{case_id}_{target_choice}_{preview['revision']}",
+        )
     if target_choice == "new":
         st.info("Neuanlage übernimmt alle Quelldaten. Feldhäkchen gelten nur für Updates / Zusammenführungen.")
     allowed = (
@@ -736,20 +770,90 @@ def _decision_buttons(
         and not preview["blocked"]
         and len(assessment_choices) == len(preview.get("assessment_conflicts", []))
     )
-    if st.button("Genehmigen und speichern", type="primary", disabled=not allowed):
-        entity_id = approve_case(
-            case_id,
-            revision=preview["revision"],
-            target_id=target_id,
-            fields=selected,
-            allow_create=target_choice == "new",
-            actor_id=_actor(),
-            note=note,
-            assessment_choices=assessment_choices,
-        )
+    left, right, edit = st.columns(3)
+    use_left = left.button(
+        "Links übernehmen", disabled=not allowed or target_choice == "new", width="stretch", key=f"left_{case_id}"
+    )
+    use_right = right.button(
+        "Änderungen speichern" if editing else "Rechts übernehmen",
+        type="primary",
+        disabled=not allowed,
+        width="stretch",
+        key=f"right_{case_id}",
+    )
+    if edit.button("Bearbeiten", width="stretch", key=f"edit_{case_id}"):
+        st.session_state[f"editing_{case_id}"] = not editing
+        st.rerun()
+    if use_left or use_right:
+        entity_id = _save_review(preview, target_choice, selected, assessment_choices, overrides, use_left, editing)
         load_organization_profile.clear()
         st.session_state["_flash"] = f"Gespeichert: {entity_id}"
         st.rerun()
+    st.caption(
+        "Links behält den Bestand, rechts übernimmt den Vorschlag. Bearbeiten erlaubt eigene Feldwerte. "
+        "Listen und bestehende Verknüpfungen bleiben erhalten."
+    )
+    if st.button(
+        "Getrennt lassen" if case["operation"] == "merge" else "Vorschlag verwerfen", key=f"discard_{case_id}"
+    ):
+        decide_case(case_id, status="rejected", actor_id=_actor(), note="Vorschlag manuell verworfen.")
+        st.rerun()
+
+
+def _review_edits(preview: dict, selected: list[str]) -> dict:
+    case_id = preview["case"]["id"]
+    custom = st.multiselect(
+        "Werte selbst bearbeiten",
+        [row["field"] for row in preview["fields"]],
+        format_func=lambda name: FIELD_LABELS.get(name, name),
+        key=f"custom_{case_id}_{preview['revision']}",
+    )
+    defaults = {
+        **preview["current"],
+        **{row["field"]: row["value"] for row in preview["fields"] if row["field"] in selected},
+    }
+    for row in preview["fields"]:
+        if row["field"] in selected and "precision" in row:
+            defaults[f"{row['field']}_precision"] = row["precision"]
+    return {
+        field.name: _render_field(field, defaults, form_key=f"review_edit_{case_id}_{preview['revision']}", errors={})
+        for field in _build_fields(
+            ENTITY_MODELS[EntityType(preview["case"]["entity_type"])],
+            field_overrides={name: {"label": FIELD_LABELS.get(name, name)} for name in custom},
+        )
+        if field.name in custom
+    }
+
+
+def _save_review(
+    preview: dict,
+    target_choice: str | None,
+    selected: list[str],
+    assessment_choices: dict[str, str],
+    overrides: dict,
+    use_left: bool,
+    editing: bool,
+) -> object:
+    case_id = preview["case"]["id"]
+    if not use_left and preview["case"]["operation"] == "merge" and not editing:
+        preview = st.session_state[f"reverse_{case_id}_{preview['revision']}"]
+        selected = [row["field"] for row in preview["fields"] if row["selected"]]
+    fields = (
+        selected
+        if editing or use_left or preview["case"]["operation"] == "merge"
+        else [row["field"] for row in preview["fields"]]
+    )
+    return approve_case(
+        case_id,
+        revision=preview["revision"],
+        target_id=preview["target_id"],
+        fields=fields,
+        allow_create=target_choice == "new",
+        actor_id=_actor(),
+        note="Bearbeitete Werte geprüft." if editing else "Links übernommen." if use_left else "Rechts übernommen.",
+        assessment_choices=assessment_choices,
+        overrides=overrides,
+    )
 
 
 def _pending_case(case: dict) -> None:
@@ -763,39 +867,54 @@ def _pending_case(case: dict) -> None:
     if preview_key not in st.session_state:
         st.session_state[preview_key] = preview_case(case_id, target_id=target_id) if target_id else initial
     preview = st.session_state[preview_key]
+    if case["operation"] == "merge":
+        reverse_key = f"reverse_{case_id}_{preview['revision']}"
+        if reverse_key not in st.session_state:
+            reverse = preview_case(case_id, target_id=preview["duplicate_state"]["record"]["id"])
+            if (
+                reverse["target_state"] != preview["duplicate_state"]
+                or reverse["duplicate_state"] != preview["target_state"]
+                or reverse["case"] != preview["case"]
+            ):
+                raise ValueError("Data changed since preview. Refresh and review again.")
+            st.session_state[reverse_key] = reverse
     selected = _comparison(case, preview, target_id)
     assessment_choices = _assessment_choices(preview)
     _decision_buttons(case_id, preview, target_choice, selected, assessment_choices)
 
 
-def _review_tab() -> None:
+def render_review_queue(kind: str | None = None) -> None:
+    """Render the same review workflow for every entity type and its management page."""
     st.caption("Vorschläge sind Hinweise, keine automatischen Entscheidungen. Namen allein beweisen keine Identität.")
-    kind = st.selectbox(
+    kind = kind or st.selectbox(
         "Typ filtern",
         ["all", *KINDS],
         format_func=lambda k: "Alle Typen" if k == "all" else KINDS[k],
         key="review_kind",
     )
-    status = st.selectbox(
-        "Status",
-        ["pending", "approved", "rejected"],
-        format_func=REVIEW_STATUS_LABELS.__getitem__,
-    )
-    query = st.text_input("Prüffälle suchen (Name, Titel, Grund oder Fall-UUID)", type="search", live="500ms")
-    page = st.number_input("Seite", min_value=1, value=1, step=1)
+    with st.expander("Suche und Verlauf"):
+        status = st.selectbox(
+            "Status",
+            ["pending", "approved", "rejected"],
+            format_func=REVIEW_STATUS_LABELS.__getitem__,
+        )
+        query = st.text_input("Prüffälle suchen (Name, Titel, Grund oder Fall-UUID)", type="search", live="500ms")
+        total = sum(count_cases(status=status, kind=None if kind == "all" else kind).values())
+        page = st.number_input("Seite", min_value=1, value=1, step=1) if total > 200 else 1
     cases = list_cases(
         status=status,
         kind=None if kind == "all" else kind,
         query=query,
         offset=(page - 1) * 200,
-        exclude_operations=[OPERATION, "link_text", "text_lineage"],
-        exclude_source_ids=[source.id for source in list_entities(Source) if source.name == "theapolis.de"],
     )
     if not cases:
         st.info("Keine Prüffälle für diesen Filter.")
         return
     by_id = {case["id"]: case for case in cases}
-    st.caption("Bis zu 200 Fälle, älteste zuerst. Voraussetzungen zuerst genehmigen.")
+    st.caption(
+        f"{total} {REVIEW_STATUS_LABELS[status].lower()} · "
+        "Nach dem Speichern folgt der nächste Fall. Abhängige Personen zuerst prüfen."
+    )
     case_labels = _unique(
         {
             key: f"{KINDS[case['entity_type']]} · "
@@ -813,21 +932,11 @@ def _review_tab() -> None:
         return
     case = by_id[case_id]
     st.write(case["reason"])
-    sources = {str(source.id): source for source in list_entities(Source)}
-    source = sources.get(case["source_id"])
-    source_name = source.name if source else case["source_id"] or "Manuelle Einreichung"
-    st.caption(f"Quelle: {source_name} · Quellstand: {case['captured_at'] or 'Unbekannt'}")
-    render_web_link(
-        "Quelle öffnen",
-        case["context"].get("external_url") or (source.base_url if source else None),
-    )
     if status == "pending":
-        with st.expander("Prüffall ablehnen"):
-            note = st.text_input("Ablehnungsgrund", key=f"reject_note_{case_id}")
-            if st.button("Ablehnen", disabled=not note.strip()):
-                decide_case(case_id, status="rejected", actor_id=_actor(), note=note)
-                st.rerun()
-        _pending_case(case)
+        if case["operation"] == OPERATION:
+            _conflict_case(case_id)
+        else:
+            _pending_case(case)
     else:
         st.json(case)
         if status == "rejected":
@@ -841,28 +950,27 @@ IMPORT_TAB = "Theater-JSON hochladen"
 
 
 def _render_tabs() -> None:
-    labels = [
-        f"Produktionskonflikte ({count_production_cases()})",
-        IMPORT_TAB,
-        "Andere Quellen & gemeldete Duplikate",
-        "Duplikate suchen / melden",
-    ]
+    counts = count_cases()
+    kinds = ["production", "person", "text", "organization", "award"]
+    labels = [*[f"{KINDS[kind]} ({counts.get(kind, 0)})" for kind in kinds], IMPORT_TAB, "Duplikate suchen / melden"]
+    st.caption(f"{sum(counts.values())} insgesamt offen · Jeder Typ zeigt seine gesamte Prüfwarteschlange.")
     key = "reconciliation_tab"
     selected = st.session_state.get(key, labels[0])
     if st.session_state.pop("show_import_tab", False):
         selected = IMPORT_TAB
-    elif selected.startswith("Produktionskonflikte (") or selected not in labels:
-        selected = labels[0]
+    elif selected not in labels:
+        selected = next((label for label in labels if label.split(" (")[0] == selected.split(" (")[0]), labels[0])
     if st.session_state.get(key) != selected:
         st.session_state[key] = selected
-    for tab, render_tab in zip(
-        st.tabs(labels, key=key, on_change="rerun"),
-        (_conflict_tab, _import_tab, _review_tab, _duplicates_tab),
-        strict=True,
-    ):
+    for index, tab in enumerate(st.tabs(labels, key=key, on_change="rerun")):
         if tab.open:
             with tab:
-                render_tab()
+                if index < len(kinds):
+                    render_review_queue(kinds[index])
+                elif index == len(kinds):
+                    _import_tab()
+                else:
+                    _duplicates_tab()
 
 
 def render() -> None:

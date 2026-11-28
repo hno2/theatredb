@@ -305,6 +305,7 @@ def ingest_text_metadata(
     results = []
     people = CreditPeople(session)
     for record in validated:
+        people.review_cases.clear()
         observation = record.model_dump(mode="json", exclude_none=True)
         metadata = record.model_dump(
             mode="json", exclude={"url", "external_id", "world_premiere", "source_metadata"}, exclude_none=True
@@ -327,6 +328,16 @@ def ingest_text_metadata(
             session.add(result)
         else:
             _save_publisher_observation(session, result, source.id, record, stored)
+        for credit_case in people.review_cases:
+            credit_observation = {"source_id": str(source.id), **observation}
+            observations = credit_case.context.get("publisher_observations", [])
+            credit_case.context = {
+                **credit_case.context,
+                "publisher_observations": (
+                    observations if credit_observation in observations else [*observations, credit_observation]
+                ),
+            }
+            session.add(credit_case)
         if progress is not None:
             progress.update()
     session.add(

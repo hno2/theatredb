@@ -174,13 +174,13 @@ else:
     app.run()
     assert not app.exception
     app.checkbox[0].check().run()
-    assert next(button for button in app.button if button.label == "Genehmigen und speichern").disabled
+    assert next(button for button in app.button if button.label == "Links übernehmen").disabled
     app.selectbox[0].set_value(str(duplicate_id)).run()
     app.selectbox[1].set_value(str(organization_id)).run()
     assert not app.exception
     assert any("Allgemeine Angaben geprüft" in item.value for item in app.text)
     app.checkbox[0].check().run()
-    _submit(app, "Genehmigen und speichern")
+    _submit(app, "Links übernehmen")
     with Session(engine) as session:
         survivor = session.get(Organization, organization_id)
         assert survivor is not None

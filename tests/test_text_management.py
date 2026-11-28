@@ -441,7 +441,7 @@ def test_lineage_inbox_accepts_proposed_target(db):
         session.commit()
     app = AppTest.from_file(str(TEXT_APP)).run()
     assert not app.exception
-    next(button for button in app.button if button.label == "Annehmen / Änderungen speichern").click()
+    next(button for button in app.button if button.label == "Rechts übernehmen").click()
     app.run()
     assert not app.exception
     with Session(db) as session:

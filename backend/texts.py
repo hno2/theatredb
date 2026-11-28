@@ -25,7 +25,14 @@ from backend.models import (
     TextTitle,
     normalize_text_languages,
 )
-from backend.reconciliation import audit_event, ensure_credit, normalize, resolve_id, stable_digest
+from backend.reconciliation import (
+    audit_event,
+    ensure_credit,
+    normalize,
+    queue_credit,
+    resolve_id,
+    stable_digest,
+)
 
 FAMILY_RELATIONS = frozenset({LineageRelation.TRANSLATION, LineageRelation.ADAPTATION})
 LABEL_ROLES = ("author", "translator", "adapter")
@@ -361,23 +368,21 @@ class CreditPeople:
         """Bind the lookup to the caller's session."""
         self._session = session
         self._ids_by_name: dict[str, list[uuid.UUID]] | None = None
-        self.ambiguous_credits: list[tuple[str, str]] = []
+        self.review_cases: list[ReconciliationCase] = []
 
-    def person_id(self, name: str, role: str) -> uuid.UUID | None:
-        """Reuse the unique normalized match or create a person for this role.
-
-        Returns None if the credit is ambiguous (matches multiple people);
-        caller should handle via add_credits to create a reconciliation case.
-        """
+    def candidate_ids(self, name: str) -> list[uuid.UUID]:
+        """Find normalized identities without creating a person."""
         if self._ids_by_name is None:
             ids_by_name: dict[str, list[uuid.UUID]] = {}
             for person_id, stored_name in self._session.exec(select(Person.id, Person.name)):
                 ids_by_name.setdefault(normalize(stored_name), []).append(person_id)
             self._ids_by_name = ids_by_name
-        key = normalize(name)
-        matches = self._ids_by_name.get(key, [])
+        return self._ids_by_name.get(normalize(name), [])
+
+    def person_id(self, name: str, role: str) -> uuid.UUID | None:
+        """Reuse a unique normalized match; ambiguous identities need credit review."""
+        matches = self.candidate_ids(name)
         if len(matches) > 1:
-            self.ambiguous_credits.append((name, role))
             return None
         if matches:
             self._session.flush()
@@ -385,19 +390,24 @@ class CreditPeople:
         person = Person(name=name, type=[role])
         self._session.add(person)
         self._session.flush()
-        self._ids_by_name[key] = [person.id]
+        if self._ids_by_name is None:
+            raise RuntimeError("Person lookup was not initialized")
+        self._ids_by_name[normalize(name)] = [person.id]
         return person.id
 
-    def add_credits(self, text: Text, names: Iterable[str], role: str) -> None:
-        """Attach credits in input order without duplicating them.
-
-        Ambiguous credits (multiple person matches) are tracked but not attached;
-        callers should check ambiguous_credits and create reconciliation cases.
-        """
+    def add_credits(
+        self, text: Text | Production, names: Iterable[str], role: str, actor_id: str | None = None
+    ) -> None:
+        """Attach unique credits and persist each ambiguous identity for review."""
         for name in dict.fromkeys(name.strip() for name in names if name.strip()):
             person_id = self.person_id(name, role)
             if person_id is not None:
-                ensure_credit(self._session, text, person_id, role, None, None)
+                ensure_credit(self._session, text, person_id, role, None, actor_id)
+            else:
+                if self._ids_by_name is None:
+                    raise RuntimeError("Person lookup was not initialized")
+                case = queue_credit(self._session, text, name, role, candidate_ids=self._ids_by_name[normalize(name)])
+                self.review_cases.append(case)
 
 
 def _link_case(session: Session, payload: dict, candidates: list[Text], reason: str) -> Text | ReconciliationCase:
@@ -473,20 +483,6 @@ def resolve_text(
         people.add_credits(text, authors, "author")
     people.add_credits(text, translators, "translator")
     people.add_credits(text, adapters, "adapter")
-    if people.ambiguous_credits:
-        key = f"ambiguous_credits:{stable_digest(payload)}"
-        case = session.exec(select(ReconciliationCase).where(ReconciliationCase.key == key)).first()
-        if case is None:
-            case = ReconciliationCase(
-                key=key,
-                entity_type=EntityType.TEXT,
-                operation="ambiguous_credits",
-                target_id=text.id,
-                incoming=payload,
-                context={"ambiguous_credits": people.ambiguous_credits},
-                reason=f"Ambiguous person credits: {'; '.join(f'{name} ({role})' for name, role in people.ambiguous_credits)}",
-            )
-            session.add(case)
     if source is not None:
         add_lineage(session, source.id, text.id, lineage_relation)
     return text
@@ -766,7 +762,7 @@ def _apply_text_credit(
     production_id: str | None,
     relink: bool,
     actor_id: str | None,
-) -> Text | ReconciliationCase:
+) -> Text:
     if source_id:
         roots = family_roots(session, result.id)
         if len(roots) != 1:
@@ -777,25 +773,7 @@ def _apply_text_credit(
         if production is None:
             raise ValueError("Production no longer exists")
         people = CreditPeople(session)
-        for name in dict.fromkeys(name.strip() for name in parsed["adapters"] if name.strip()):
-            person_id = people.person_id(name, "adapter")
-            if person_id is not None:
-                ensure_credit(session, production, person_id, "adapter", None, actor_id)
-        if people.ambiguous_credits:
-            key = f"ambiguous_production_adapters:{stable_digest({'production_id': production_id, 'credits': people.ambiguous_credits})}"
-            case = session.exec(select(ReconciliationCase).where(ReconciliationCase.key == key)).first()
-            if case is None:
-                case = ReconciliationCase(
-                    key=key,
-                    entity_type=EntityType.PRODUCTION,
-                    operation="ambiguous_credits",
-                    target_id=production_id,
-                    incoming={"adapters": parsed["adapters"]},
-                    context={"ambiguous_credits": people.ambiguous_credits, "text_id": str(result.id)},
-                    reason=f"Ambiguous adapter credits: {'; '.join(f'{name} (adapter)' for name, _ in people.ambiguous_credits)}",
-                )
-                session.add(case)
-            return case
+        people.add_credits(production, parsed["adapters"], "adapter", actor_id)
         if relink:
             production.text_id = result.id
             session.add(production)
@@ -953,15 +931,20 @@ def resolve_text_case(
     relation: LineageRelation | str | None = None,
     source_id: uuid.UUID | str | None = None,
     actor_id: str = "management",
+    *,
+    allow_create: bool = False,
 ) -> Text:
     """Apply an explicit text/lineage decision within the caller's transaction."""
     case = session.get(ReconciliationCase, uuid.UUID(str(case_id)), with_for_update=True)
     if case is None or case.status != "pending" or case.operation not in {"link_text", "text_lineage"}:
         raise ValueError("Pending text review case required")
     chosen = target_id or case.target_id
-    if chosen is None:
+    if chosen is None and allow_create and case.operation == "link_text" and not case.context.get("pending_derived"):
+        text = _create_reviewed_text(session, case)
+    elif chosen is not None:
+        text = session.get(Text, resolve_id(session, EntityType.TEXT, chosen))
+    else:
         raise ValueError("Select a text")
-    text = session.get(Text, resolve_id(session, EntityType.TEXT, chosen))
     if text is None:
         raise ValueError("Text not found")
     if case.operation == "link_text":
@@ -980,6 +963,28 @@ def resolve_text_case(
     case.decided_at = dt.datetime.now(dt.UTC)
     session.add(case)
     session.flush()
+    return text
+
+
+def _create_reviewed_text(session: Session, case: ReconciliationCase) -> Text:
+    text = Text.model_validate(
+        {
+            **{key: value for key, value in case.incoming.items() if key in Text.model_fields and key != "id"},
+            "languages": [case.incoming["language"]] if case.incoming.get("language") else [],
+        }
+    )
+    session.add(text)
+    session.flush()
+    people = CreditPeople(session)
+    if case.incoming.get("lineage_relation") != LineageRelation.TRANSLATION:
+        people.add_credits(text, case.incoming.get("authors", []), "author")
+    for role in ("translator", "composer", "lyricist", "adapter", "editor"):
+        people.add_credits(text, case.incoming.get(f"{role}s", []), role)
+    if based_on := case.incoming.get("based_on"):
+        source = _resolve_source(session, based_on, people)
+        if not isinstance(source, Text):
+            raise ValueError("Select the source work before creating this text")
+        add_lineage(session, source.id, text.id, case.incoming.get("lineage_relation", LineageRelation.BASED_ON))
     return text
 
 
@@ -1004,10 +1009,7 @@ def _apply_text_link(session: Session, case: ReconciliationCase, text: Text, act
             production.text_id = text.id
             session.add(production)
             audit_event(session, production, "update", actor_id)
-        for name in adapters.get(str(production.id), []):
-            person_id = people.person_id(name, "adapter")
-            if person_id is not None:
-                ensure_credit(session, production, person_id, "adapter", None, actor_id)
+        people.add_credits(production, adapters.get(str(production.id), []), "adapter", actor_id)
     _apply_reviewed_sources(session, case, text)
     _apply_publisher_observations(session, case, text)
 
@@ -1048,12 +1050,12 @@ def _reviewed_text(session: Session, case: ReconciliationCase, text: Text, actor
             raise ValueError("Choose a specific translation")
         text = result
     roots = family_roots(session, text.id)
-    if len(roots) == 1 and not _names(session, roots, "author"):
+    if len(roots) == 1:
         people.add_credits(roots[0], case.incoming.get("authors", []), "author")
     if title := case.incoming.get("title"):
         language = case.incoming.get("language")
         add_title(session, text, title, language if language != "mul" else None)
-    for role in ("adapter", "editor"):
+    for role in ("translator", "composer", "lyricist", "adapter", "editor"):
         people.add_credits(text, case.incoming.get(f"{role}s", []), role)
     return text
 
