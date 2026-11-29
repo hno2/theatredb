@@ -2,11 +2,11 @@ from backend.data_quality import QUALITY_FIELDS
 from backend.models import EntityType, Organization, OrganizationMembership, Person
 from frontend.management.authority import render_authority_panel
 from frontend.management.quality import render_quality_editor
+from frontend.management.seasons import current_season_count, render_season_editor
 from frontend.management.uifactory import render_sqlmodel_crud
 
 
 def _selected(row: dict) -> None:
-    render_quality_editor(row)
     render_authority_panel(EntityType.ORGANIZATION, row)
 
 
@@ -21,11 +21,15 @@ def main() -> None:
             "tags": {"label": "Schlagworte"},
         },
         selected_callback=_selected,
+        tabbed_relations=True,
+        edit_tab_label="Allgemein",
+        leading_tabs=[("Aktuelle Spielzeit", render_season_editor, current_season_count)],
+        trailing_tabs=[("Datenqualität", render_quality_editor, None)],
         inline_relations=[
             {
                 "model": OrganizationMembership,
                 "fk_field": "organization_id",
-                "title": "Leitung & Mitglieder",
+                "title": "Leitung & Menschen",
                 "order_by": "role",
                 "editable_table": True,
                 "fk_autocreate": {

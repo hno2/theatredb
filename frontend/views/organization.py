@@ -582,9 +582,13 @@ def render_organization(data: dict) -> None:
     st.space("small")
     render_location(data)
     st.divider()
-    production_tab, house_tab, source_tab = st.tabs(["Produktionen", "Spielstätten & Menschen", "Quellen & Nachweise"])
+    production_tab, season_tab, house_tab, source_tab = st.tabs(
+        ["Produktionen", "Spielzeiten", "Spielstätten & Menschen", "Quellen & Nachweise"]
+    )
     with production_tab:
         render_production_list(productions, str(data["id"]))
+    with season_tab:
+        render_seasons(data)
     with source_tab:
         render_sources(sources)
     with house_tab:
@@ -633,6 +637,40 @@ def render_house(data: dict) -> None:
     for membership in memberships:
         with st.container(border=True):
             render_membership(membership)
+
+
+def render_seasons(data: dict) -> None:
+    """Show explicitly recorded season programmes and people."""
+    people = data.get("season_people") or []
+    productions = data.get("season_productions") or []
+    years = sorted({row["season_start_year"] for row in [*people, *productions]}, reverse=True)
+    if not years:
+        st.info("Noch keine Spielzeiten erfasst.")
+        return
+    year = st.selectbox(
+        "Spielzeit",
+        years,
+        format_func=lambda value: f"{value}/{(value + 1) % 100:02d}",
+        key=f"public_season_{data['id']}",
+    )
+    st.caption("Nur ausdrücklich erfasste Einträge; keine vollständige Spielplan- oder Ensembleliste.")
+    st.subheader("Produktionen")
+    season_productions = [row for row in productions if row["season_start_year"] == year]
+    if not season_productions:
+        st.info("Keine Produktionen für diese Spielzeit erfasst.")
+    for row in season_productions:
+        entity_link(row["name"], "production", row["production_id"])
+        label = "Premiere" if row["kind"] == "premiere" else "Wiederaufnahme"
+        st.caption(f"{label} · {date.fromisoformat(row['date']):%d.%m.%Y}" if row["date"] else label)
+    st.subheader("Ensemble & Leitung")
+    season_people = [row for row in people if row["season_start_year"] == year]
+    if not season_people:
+        st.info("Keine Personen für diese Spielzeit erfasst.")
+    for row in season_people:
+        entity_link(row["name"], "person", row["person_id"])
+        labels = (["Ensemble"] if row["ensemble"] else []) + row["functions"]
+        if labels:
+            st.caption(" · ".join(labels))
 
 
 def render_membership(membership: dict) -> None:

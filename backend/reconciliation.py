@@ -1741,6 +1741,40 @@ def _merge_author_texts(writes: EntityWriter, person_id: uuid.UUID) -> None:
 
 def _prepare_link_merge(writes: EntityWriter, kind: EntityType, target_id: uuid.UUID, duplicate_id: uuid.UUID) -> None:
     """Resolve uniquely keyed child rows before foreign keys move to the target."""
+    from backend.models import OrganizationSeason, SeasonPerson, SeasonProduction  # ruff: ignore[import-outside-top-level]
+
+    if kind == EntityType.ORGANIZATION:
+        existing_years = set(
+            writes.session.exec(
+                select(OrganizationSeason.season_start_year).where(OrganizationSeason.organization_id == target_id)
+            )
+        )
+        for season in writes.session.exec(
+            select(OrganizationSeason).where(OrganizationSeason.organization_id == duplicate_id)
+        ).all():
+            if season.season_start_year in existing_years:
+                writes.record(season, "delete")
+                writes.session.delete(season)
+        writes.session.flush()
+    for model, field, other in (
+        (SeasonPerson, "organization_id", "person_id"),
+        (SeasonPerson, "person_id", "organization_id"),
+        (SeasonProduction, "organization_id", "production_id"),
+        (SeasonProduction, "production_id", "organization_id"),
+    ):
+        if (kind, field) not in {
+            (EntityType.ORGANIZATION, "organization_id"),
+            (EntityType.PERSON, "person_id"),
+            (EntityType.PRODUCTION, "production_id"),
+        }:
+            continue
+        existing = {
+            (row.season_start_year, getattr(row, other))
+            for row in writes.session.exec(select(model).where(getattr(model, field) == target_id)).all()
+        }
+        duplicates = writes.session.exec(select(model).where(getattr(model, field) == duplicate_id)).all()
+        if any((row.season_start_year, getattr(row, other)) in existing for row in duplicates):
+            raise ValueError("Spielzeiteinträge überschneiden sich; bitte vor dem Zusammenführen prüfen.")
     if kind == EntityType.TEXT:
         _prepare_text_merge(writes, target_id, duplicate_id)
     elif kind == EntityType.PRODUCTION:

@@ -21,6 +21,18 @@ administrative tools for imports, review, and data maintenance.
   by publication year. Sources appear at the bottom.
 - Review theatre general information, scoped production-history coverage, and
   the current Spielzeit; browse assessment colours and filters on the overview.
+- Manage explicit theatre-season programmes and people from organization
+  management. A production may be recorded as a premiere or Wiederaufnahme
+  with an optional season-specific date, including co-productions. Ensemble
+  membership and multiple optional functions at the house are separate from
+  production credits. Theatre pages show the recorded entries by season;
+  neither programme nor ensemble is claimed complete. In organization
+  management, one action adds unassigned house productions whose premiere
+  intervals overlap 1 September through 31 August, including year-only dates.
+  Existing season assignments are not overwritten; uncertain matches require
+  editorial review, and Wiederaufnahmen are added manually. The current season
+  is always selectable; editors can create further seasons even before adding
+  entries. Productions may be removed from a season without deleting them.
 - Search and filter productions across the full dataset.
 - Upload theatre production JSON. Conflict-free changes can be applied
   automatically; ambiguous matches wait for review.

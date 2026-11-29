@@ -18,6 +18,7 @@ from backend.data_quality import QUALITY_FIELDS
 from backend.date_precision import DatePrecision
 from backend.reconciliation import resolve_id
 from backend.scd2 import add_scd2_event
+from backend.seasons import season_entries
 from backend.taxonomy import production_tags
 from backend.user_management import get_session
 
@@ -26,10 +27,13 @@ from .models import (
     EntityType,
     Organization,
     OrganizationMembership,
+    OrganizationSeason,
     OrganizationSeasonCheck,
     Person,
     Production,
     ProductionMembership,
+    SeasonPerson,
+    SeasonProduction,
     Source,
     Text,
     TextContribution,
@@ -404,6 +408,7 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False) -> 
             .where(OrganizationSeasonCheck.organization_id == resolved_id)
             .order_by(col(OrganizationSeasonCheck.season_start_year))
         ).all()
+        season_people, season_productions = season_entries(session, resolved_id)
         entries = [
             {
                 **_snapshot(production),
@@ -425,6 +430,8 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False) -> 
                 }
                 for check in quality_checks
             ],
+            "season_people": season_people,
+            "season_productions": season_productions,
             "productions": entries,
             "memberships": [
                 {**_snapshot(membership), "person": _snapshot(membership.person)}
@@ -702,7 +709,33 @@ def delete_entity[ModelT: SQLModel](
         if entity is None:
             raise ValueError(f"{model_cls.__name__} not found")
 
+        references = []
         if isinstance(entity, Organization):
+            references = [
+                select(SeasonPerson.id).where(SeasonPerson.organization_id == entity.id),
+                select(SeasonProduction.id).where(SeasonProduction.organization_id == entity.id),
+            ]
+        elif isinstance(entity, Person):
+            references = [select(SeasonPerson.id).where(SeasonPerson.person_id == entity.id)]
+        elif isinstance(entity, Production):
+            references = [select(SeasonProduction.id).where(SeasonProduction.production_id == entity.id)]
+        if any(session.exec(statement).first() for statement in references):
+            raise ValueError("Spielzeiteinträge zuerst entfernen, bevor dieser Datensatz gelöscht werden kann.")
+
+        if isinstance(entity, Organization):
+            seasons = session.exec(
+                select(OrganizationSeason).where(OrganizationSeason.organization_id == entity.id)
+            ).all()
+            for season in seasons:
+                add_scd2_event(
+                    session,
+                    entity_name="organizationseason",
+                    entity_id=str(season.id),
+                    operation="delete",
+                    snapshot=_snapshot(season),
+                    actor_id=actor_id,
+                )
+                session.delete(season)
             checks = session.exec(
                 select(OrganizationSeasonCheck).where(OrganizationSeasonCheck.organization_id == entity.id)
             ).all()

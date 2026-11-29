@@ -609,6 +609,52 @@ class OrganizationMembership(DomainModel, table=True):
     person: Person = Relationship(back_populates="organization_memberships")
 
 
+class OrganizationSeason(SQLModel, table=True):
+    """An explicitly created season, including one without programme entries."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    organization_id: uuid.UUID = Field(foreign_key="organization.id", index=True)
+    season_start_year: int
+
+    __table_args__ = (
+        UniqueConstraint("organization_id", "season_start_year", name="uq_organization_season"),
+        CheckConstraint("season_start_year BETWEEN 1000 AND 9998", name="ck_organization_season_year"),
+    )
+
+
+class SeasonPerson(SQLModel, table=True):
+    """A person's explicitly recorded participation in a theatre season."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    organization_id: uuid.UUID = Field(foreign_key="organization.id", index=True)
+    person_id: uuid.UUID = Field(foreign_key="person.id", index=True)
+    season_start_year: int
+    ensemble: bool = True
+    functions: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+
+    __table_args__ = (
+        UniqueConstraint("organization_id", "person_id", "season_start_year", name="uq_season_person"),
+        CheckConstraint("season_start_year BETWEEN 1000 AND 9998", name="ck_season_person_year"),
+    )
+
+
+class SeasonProduction(SQLModel, table=True):
+    """A production's explicitly recorded place in a theatre season."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    organization_id: uuid.UUID = Field(foreign_key="organization.id", index=True)
+    production_id: uuid.UUID = Field(foreign_key="production.id", index=True)
+    season_start_year: int
+    kind: str
+    date: dt.date | None = None
+
+    __table_args__ = (
+        UniqueConstraint("organization_id", "production_id", "season_start_year", name="uq_season_production"),
+        CheckConstraint("season_start_year BETWEEN 1000 AND 9998", name="ck_season_production_year"),
+        CheckConstraint("kind IN ('premiere', 'revival')", name="ck_season_production_kind"),
+    )
+
+
 class Text(SourceMixin, DomainModel, table=True):
     """Represents a text, such as a play, that can be used in productions."""
 

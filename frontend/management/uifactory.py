@@ -875,13 +875,22 @@ def _tab_name(label: str) -> str:
     return label.split(" :grey-badge[", maxsplit=1)[0]
 
 
-def _sync_tab_url(key: str) -> None:
+def _sync_tab_url(key: str, default: str = "Edit") -> None:
     # bind="query-params" would put the badge count into the URL, so sync the bare tab name.
     name = _tab_name(st.session_state[key])
-    if name == "Edit":
+    if name == default:
         st.query_params.pop("tab", None)
     else:
         st.query_params["tab"] = name
+
+
+def _render_extra_tabs(
+    tabs: list, specs: list[tuple[str, Callable[[dict], None], Callable[[UUID], int] | None]], row: dict
+) -> None:
+    for tab, (_, callback, _) in zip(tabs, specs, strict=True):
+        if tab.open:
+            with tab:
+                callback(row)
 
 
 def _render_selected_tabs(
@@ -891,9 +900,14 @@ def _render_selected_tabs(
     actor: str | None,
     relations: list[dict],
     selected_callback: Callable[[dict], None] | None,
+    edit_tab_label: str,
+    leading_tabs: list[tuple[str, Callable[[dict], None], Callable[[UUID], int] | None]],
+    trailing_tabs: list[tuple[str, Callable[[dict], None], Callable[[UUID], int] | None]],
 ) -> None:
     parent_id = str(row["id"])
-    labels = ["Edit"]
+    labels = [edit_tab_label]
+    for label, _, counter in leading_tabs:
+        labels.append(f"{label} :grey-badge[{counter(UUID(parent_id))}]" if counter else label)
     with get_session() as session:
         for relation in relations:
             count = session.exec(
@@ -902,20 +916,27 @@ def _render_selected_tabs(
                 .where(getattr(relation["model"], relation["fk_field"]) == UUID(parent_id))
             ).one()
             labels.append(f"{relation['title']} :grey-badge[{count}]")
+    for label, _, counter in trailing_tabs:
+        labels.append(f"{label} :grey-badge[{counter(UUID(parent_id))}]" if counter else label)
     key = f"detail_tabs_{model_cls.__name__}_{parent_id}"
-    active = st.query_params.get("tab") or _tab_name(st.session_state.get(key, "Edit"))
+    active = st.query_params.get("tab") or _tab_name(st.session_state.get(key, edit_tab_label))
     st.session_state[key] = next((label for label in labels if _tab_name(label) == active), labels[0])
-    tabs = st.tabs(labels, key=key, on_change=_sync_tab_url, args=(key,))
+    tabs = st.tabs(labels, key=key, on_change=_sync_tab_url, args=(key, edit_tab_label))
     if tabs[0].open:
         with tabs[0]:
             _render_edit_form(model_cls, fields, row, actor)
             if selected_callback:
                 selected_callback(row)
             _render_sources_for_selected(model_cls, row)
-    for tab, relation in zip(tabs[1:], relations, strict=True):
+    offset = 1
+    _render_extra_tabs(list(tabs[offset : offset + len(leading_tabs)]), leading_tabs, row)
+    offset += len(leading_tabs)
+    for tab, relation in zip(tabs[offset : offset + len(relations)], relations, strict=True):
         if tab.open:
             with tab:
                 _render_inline_relations(parent_id, [relation], actor)
+    offset += len(relations)
+    _render_extra_tabs(list(tabs[offset:]), trailing_tabs, row)
 
 
 def _entity_to_row(e: SQLModel) -> dict:
@@ -1393,6 +1414,9 @@ def render_sqlmodel_crud(
     merge_kind: str | None = None,
     selected_callback: Callable[[dict], None] | None = None,
     tabbed_relations: bool = False,
+    edit_tab_label: str = "Edit",
+    leading_tabs: list[tuple[str, Callable[[dict], None], Callable[[UUID], int] | None]] | None = None,
+    trailing_tabs: list[tuple[str, Callable[[dict], None], Callable[[UUID], int] | None]] | None = None,
 ) -> None:
     """Render a CRUD UI for a given SQLModel class.
 
@@ -1402,6 +1426,9 @@ def render_sqlmodel_crud(
         merge_kind: Enable native people/text table merges for this entity type.
         selected_callback: Render additional detail for the selected entity.
         tabbed_relations: Put editing and each relation in lazy tabs with relation counts.
+        edit_tab_label: Label for the edit tab.
+        leading_tabs: Additional lazy tabs before relation tabs, optionally with count callbacks.
+        trailing_tabs: Additional lazy tabs after relation tabs, optionally with count callbacks.
         field_overrides: Optional dict of field overrides, keyed by field name. Each override can specify:
             - kind: Optional explicit kind (e.g. "multiselect", "datetime", "list_text", etc.)
             - label: Optional explicit label for the field
@@ -1432,7 +1459,17 @@ def render_sqlmodel_crud(
     if len(selected) == 1:
         sel_row = selected[0]
         if tabbed_relations:
-            _render_selected_tabs(model_cls, fields, sel_row, actor, inline_relations or [], selected_callback)
+            _render_selected_tabs(
+                model_cls,
+                fields,
+                sel_row,
+                actor,
+                inline_relations or [],
+                selected_callback,
+                edit_tab_label,
+                leading_tabs or [],
+                trailing_tabs or [],
+            )
             return
         if selected_callback:
             selected_callback(sel_row)
