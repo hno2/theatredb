@@ -571,9 +571,17 @@ def _observe(
     captured_at: dt.datetime | None,
 ) -> None:
     context = incoming["context"]
+    previous_url = record.external_url
     record.entity_id = entity_id
     record.external_id = context.get("external_id")
     record.external_url = context.get("external_url")
+    if (
+        record.entity_type == EntityType.PRODUCTION
+        and record.external_url
+        and source.external_id == record.external_id
+        and source.external_url == previous_url
+    ):
+        source.external_url = record.external_url
     payload = {**record.payload, "incoming": incoming["incoming"], "context": context}
     if record.payload != payload:
         record.payload = payload

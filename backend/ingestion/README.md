@@ -428,6 +428,11 @@ variants, lineage or library entries, use the reviewed merge path. Schema
 migration `0006` indexes person references so matching does not scan every
 credit table per name.
 
+Theapolis production source links use the supplied slug when available.
+Text review shows the source productions' permalinks when no direct work URL
+exists, including for previously merged texts. Older links gain the slug when
+their source observation is reimported.
+
 To apply this matching to an existing database without importing:
 
 ```bash

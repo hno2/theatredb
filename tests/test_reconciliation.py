@@ -1655,6 +1655,52 @@ def test_review_target_links_use_source_record_url_over_homepage(db) -> None:
     assert links == [{"name": "Example", "url": "https://example.org/person/1"}]
 
 
+def test_text_review_links_source_productions_instead_of_theapolis_homepage(db) -> None:
+    source, left, right = save(
+        db, Source(name="theapolis.de", base_url="https://www.theapolis.de"), Text(title="Alles"), Text(title="Alles")
+    )
+    base = "https://www2.theapolis.de/de/produktionen"
+    save(
+        db,
+        EntitySource(source_id=source.id, entity_type=EntityType.TEXT, entity_id=left.id),
+        *[
+            SourceRecord(
+                source_id=source.id, entity_type=EntityType.TEXT, entity_id=work.id, record_key=f"work:production:{key}"
+            )
+            for work, key in [(left, "32697"), (left, "91945"), (right, "87921")]
+        ],
+        SourceRecord(
+            source_id=source.id,
+            entity_type=EntityType.TEXT,
+            entity_id=right.id,
+            record_key="work:direct",
+            external_url="https://example.org/work",
+        ),
+    )
+    for path in ["32697-alles", "91945-alles-3", "87921-alles-4", "123-alles"]:
+        (production,) = save(db, Production(name="Alles", text_id=left.id))
+        save(
+            db,
+            SourceRecord(
+                source_id=source.id,
+                entity_type=EntityType.PRODUCTION,
+                entity_id=production.id,
+                record_key=f"id:{path.split('-')[0]}",
+                external_url=f"{base}/{path}",
+            ),
+        )
+    queue_duplicate("text", left.id, right.id, reason="Compare work records")
+
+    app = AppTest.from_file(str(REVIEW_APP), default_timeout=10)
+    app.session_state["reconciliation_tab"] = "Texte (1)"
+    app.run()
+
+    assert not app.exception
+    expected = {("theapolis.de · Produktion", f"{base}/32697-alles"), ("theapolis.de", "https://example.org/work")}
+    links = {(button.proto.label, button.proto.url) for button in app.get("link_button")}
+    assert expected <= links <= expected | {("theapolis.de · Produktion", f"{base}/91945-alles-3")}
+
+
 def test_production_conflict_header_links_both_sources() -> None:
     app = AppTest.from_string(
         "from frontend.management.reconciliation import _header\n"

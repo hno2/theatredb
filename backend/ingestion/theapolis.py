@@ -69,7 +69,7 @@ PARTICIPATION_CACHE_AGE = 7 * 86400
 DETAIL_CONCURRENCY = 32
 DACH_COUNTRIES = frozenset(country for code in ("DE", "AT", "CH") if (country := split_country(code)[0]))
 type PreparedCredit = tuple[str, str] | tuple[str, str, str | None]
-type PreparedProduction = tuple[str, str | None, dict, list[PreparedCredit]]
+type PreparedProduction = tuple[str, str | None, str, dict, list[PreparedCredit]]
 
 
 async def _parallel[T, R](
@@ -269,7 +269,7 @@ def staged_records(items: list[dict]) -> list[dict]:
         records.append(
             {
                 "title": _name(item),
-                "url": f"https://www2.theapolis.de/de/produktionen/{quote(_identity(item), safe='')}",
+                "url": _production_source_url(_identity(item)),
                 **fields,
                 "tags": tags,
                 **_description(item),
@@ -1066,6 +1066,15 @@ def _identity(item: dict) -> str:
     return str(value)
 
 
+def _production_source_url(identity: str, slug: object = None) -> str:
+    if slug is not None and not isinstance(slug, str):
+        raise ValueError(f"Invalid Theapolis production slug: {identity}")
+    path = quote(identity, safe="")
+    if slug:
+        path += f"-{quote(slug, safe='')}"
+    return f"https://www2.theapolis.de/de/produktionen/{path}"
+
+
 def _name(item: dict) -> str:
     value = item.get("name")
     if not isinstance(value, str) or not value.strip():
@@ -1348,7 +1357,9 @@ def _prepare_import(
         )
         if detail:
             payload["_theapolis_detail"] = detail
-        productions.append((production_id, org_id, payload, credits))
+        productions.append(
+            (production_id, org_id, _production_source_url(production_id, item.get("slug")), payload, credits)
+        )
     for key, (payload, url) in organizations.items():
         organizations[key] = (
             validate_payload(EntityType.ORGANIZATION, payload, complete=True),
@@ -1469,7 +1480,7 @@ def _import_productions(
             }
             for key, role, *character in raw_credits
         ]
-        for _, _, _, raw_credits in batch
+        for _, _, _, _, raw_credits in batch
     ]
     authors = [
         [
@@ -1477,7 +1488,7 @@ def _import_productions(
             for credit, member in zip(raw, members, strict=True)
             if len(credit) == 2 and credit[1] == "author"
         ]
-        for (_, _, _, raw), members in zip(batch, credits, strict=True)
+        for (_, _, _, _, raw), members in zip(batch, credits, strict=True)
     ]
     text_ids, text_changes = accept(
         EntityType.TEXT,
@@ -1490,7 +1501,7 @@ def _import_productions(
                     "credits": [credit for _, credit in work_credits],
                 },
             )
-            for (production_id, _, payload, _), work_credits in zip(batch, authors, strict=True)
+            for (production_id, _, _, payload, _), work_credits in zip(batch, authors, strict=True)
         ],
     )
     production_ids, production_changes = accept(
@@ -1503,13 +1514,15 @@ def _import_productions(
                     **({"organization_id": str(org_ids[org_id])} if org_id else {}),
                 },
                 external_id=production_id,
-                external_url=f"https://www2.theapolis.de/de/produktionen/{production_id}",
+                external_url=source_url,
                 context={
                     "credits": members,
                     **({"theapolis_detail": payload["_theapolis_detail"]} if "_theapolis_detail" in payload else {}),
                 },
             )
-            for (production_id, org_id, payload, _), text_id, members in zip(batch, text_ids, credits, strict=True)
+            for (production_id, org_id, source_url, payload, _), text_id, members in zip(
+                batch, text_ids, credits, strict=True
+            )
         ],
     )
     for kind, identities, changes, members_by_entity in (
@@ -1649,7 +1662,7 @@ def _dach_import(
     organizations: dict[str, tuple[dict, str | None]], people: dict[str, dict], productions: list[PreparedProduction]
 ) -> tuple[dict[str, tuple[dict, str | None]], dict[str, dict], list[PreparedProduction]]:
     production_ids: dict[str, set[str]] = {}
-    for production_id, org_id, _, _ in productions:
+    for production_id, org_id, _, _, _ in productions:
         if org_id:
             production_ids.setdefault(org_id, set()).add(production_id)
     organizations = {
@@ -1658,7 +1671,7 @@ def _dach_import(
         if value[0].get("address_country") in DACH_COUNTRIES and len(production_ids.get(key, set())) > 1
     }
     productions = [production for production in productions if production[1] in organizations]
-    person_keys = {key for _, _, _, credits in productions for key, *_ in credits}
+    person_keys = {key for _, _, _, _, credits in productions for key, *_ in credits}
     return organizations, {key: value for key, value in people.items() if key in person_keys}, productions
 
 

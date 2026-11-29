@@ -949,8 +949,12 @@ def test_invalid_production_preserves_raw_page_and_last_valid_json(monkeypatch, 
 def test_accepted_import_is_idempotent_and_preserves_source_only_urls(db, tmp_path, item):
     path = tmp_path / "export.json"
     year_only = {**copy.deepcopy(item), "id": 124, "premierDate": None}
-    path.write_text(json.dumps({"items": [item, year_only], "captured_at": "2026-11-05T12:00:00Z"}))
+    snapshot = {"items": [item, year_only], "captured_at": "2026-11-05T12:00:00Z"}
+    path.write_text(json.dumps(snapshot))
     result = theapolis.import_all(path, dach_only=False)
+    item["slug"] = "hamlet-2"
+    path.write_text(json.dumps(snapshot))
+    assert result == theapolis.import_all(path, dach_only=False)
     assert result == theapolis.import_all(path, dach_only=False)
     assert {key: len(value) for key, value in result.items()} == {
         "organization": 1,
@@ -973,7 +977,18 @@ def test_accepted_import_is_idempotent_and_preserves_source_only_urls(db, tmp_pa
         organization = session.exec(select(Organization)).one()
         assert organization.url is None
         assert organization.latitude == pytest.approx(52.5) and organization.longitude == pytest.approx(13.4)
-        assert any("produktionen/123" in (s.external_url or "") for s in session.exec(select(EntitySource)).all())
+        expected_urls = {
+            "https://www2.theapolis.de/de/produktionen/123-hamlet-2",
+            "https://www2.theapolis.de/de/produktionen/124",
+        }
+        assert {
+            row.external_url
+            for row in session.exec(select(EntitySource).where(EntitySource.entity_type == EntityType.PRODUCTION))
+        } == expected_urls
+        assert {
+            row.external_url
+            for row in session.exec(select(SourceRecord).where(SourceRecord.entity_type == EntityType.PRODUCTION))
+        } == expected_urls
 
 
 def test_dach_import_limits_all_related_records_and_counts_distinct_productions(db, tmp_path, item):
@@ -1858,7 +1873,7 @@ def _old_theapolis_cases(db, item):
     orgs = {key: propose("organization", payload, identity=key) for key, (payload, _) in organizations.items()}
     persons = {key: propose("person", payload, identity=key) for key, payload in people.items()}
     cases = [*orgs.values(), *persons.values()]
-    for production_id, org_id, payload, raw_credits in productions:
+    for production_id, org_id, _, payload, raw_credits in productions:
         assert org_id is not None
         credits = [{"case_id": str(persons[key].id), "role": role} for key, role, *_ in raw_credits]
         text = propose(

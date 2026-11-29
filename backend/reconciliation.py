@@ -15,7 +15,7 @@ from difflib import SequenceMatcher
 from operator import itemgetter
 from urllib.parse import urlsplit, urlunsplit
 
-from sqlalchemy import Boolean, Integer, String, Uuid, and_, cast, func, literal, or_, union_all, values
+from sqlalchemy import Boolean, Integer, String, Uuid, and_, cast, func, literal, or_, tuple_, union_all, values
 from sqlalchemy import column as sql_column
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.sql.elements import ColumnElement
@@ -1153,6 +1153,25 @@ def _preview(session: Session, case: ReconciliationCase, target_id: uuid.UUID | 
     }
 
 
+def _review_source_links(rows: list[dict], sources: dict[uuid.UUID, Source]) -> list[dict]:
+    found: dict[uuid.UUID, dict[str, bool]] = {}
+    for row in rows:
+        urls = found.setdefault(uuid.UUID(str(row["source_id"])), {})
+        if url := row.get("external_url") or row.get("url"):
+            urls.setdefault(url, row.get("production", False))
+    result: list[dict[str, str | None]] = []
+    for source_id, urls in found.items():
+        source = sources.get(source_id)
+        name = source.name if source else "Quelle"
+        if urls:
+            result.extend(
+                {"name": f"{name} · Produktion" if production else name, "url": url} for url, production in urls.items()
+            )
+        else:
+            result.append({"name": name, "url": source.base_url if source else None})
+    return result
+
+
 def _review_sources(
     session: Session,
     case: ReconciliationCase,
@@ -1162,19 +1181,33 @@ def _review_sources(
 ) -> dict[str, list[dict]]:
     sources = {source.id: source for source in session.exec(select(Source))}
 
-    def links(rows: list[dict]) -> list[dict]:
-        found: dict[tuple[str, str | None], bool] = {}
-        for row in rows:
-            source = sources.get(uuid.UUID(str(row["source_id"])))
-            name = source.name if source else "Quelle"
-            specific = row.get("external_url") or row.get("url")
-            found.setdefault((name, specific or (source.base_url if source else None)), bool(specific))
-        # A record URL makes the bare homepage fallback of the same source redundant.
-        named = {name for (name, _), specific in found.items() if specific}
-        return [{"name": name, "url": url} for (name, url), specific in found.items() if specific or name not in named]
-
     def state_rows(state: dict | None) -> list[dict]:
-        return [*(state or {}).get("sources", []), *(state or {}).get("source_records", [])]
+        records = (state or {}).get("source_records", [])
+        rows = [*(state or {}).get("sources", []), *records]
+        if case.entity_type != EntityType.TEXT:
+            return rows
+        direct = {row["source_id"] for row in rows if row.get("external_url")}
+        # A Theapolis work observation records which production supplied it, even after text deduplication.
+        prefix = "work:production:"
+        keys = {
+            (uuid.UUID(row["source_id"]), f"id:{row['record_key'].removeprefix(prefix)}")
+            for row in records
+            if row["record_key"].startswith(prefix) and row["source_id"] not in direct
+        }
+        if keys:
+            rows.extend(
+                {"source_id": str(source_id), "external_url": url, "production": True}
+                for source_id, url in session.exec(
+                    select(SourceRecord.source_id, SourceRecord.external_url)
+                    .where(
+                        SourceRecord.entity_type == EntityType.PRODUCTION,
+                        tuple_(col(SourceRecord.source_id), col(SourceRecord.record_key)).in_(keys),
+                        col(SourceRecord.external_url).is_not(None),
+                    )
+                    .order_by(col(SourceRecord.record_key))
+                )
+            )
+        return rows
 
     incoming = list(case.context.get("publisher_observations", []))
     if case.source_id and not any(row.get("source_id") == str(case.source_id) for row in incoming):
@@ -1188,8 +1221,8 @@ def _review_sources(
             )
         )
     return {
-        "left": links(state_rows(target)),
-        "right": links(state_rows(duplicate) if duplicate else incoming),
+        "left": _review_source_links(state_rows(target), sources),
+        "right": _review_source_links(state_rows(duplicate) if duplicate else incoming, sources),
     }
 
 
