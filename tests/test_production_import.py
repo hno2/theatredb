@@ -1,11 +1,14 @@
 import datetime as dt
 import json
 from collections.abc import Iterator
+from importlib import import_module
 from pathlib import Path
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from sqlalchemy import ColumnElement, Engine, event
-from sqlmodel import Session, SQLModel, create_engine, select, update
+from sqlmodel import Session, SQLModel, col, create_engine, select, update
 from streamlit.testing.v1 import AppTest
 
 from backend import user_management
@@ -38,6 +41,7 @@ from backend.production_import import (
     scrape_scope,
     title_similarity,
 )
+from backend.reconciliation import ensure_credit
 from backend.scd2 import SCD2History
 from backend.texts import add_title, resolve_staged_text
 from frontend.management import reconciliation as review_ui
@@ -644,6 +648,92 @@ def test_singer_character_is_preserved_in_upload_and_cast_coverage(db, theatre) 
     membership = rows(db, ProductionMembership)[0]
     assert (membership.role_name, membership.character_name) == ("sopran", "Sophie")
     assert theatre_status(theatre.id)["fields"]["cast"] == 1
+
+
+@pytest.mark.parametrize(
+    "character",
+    [
+        " Spiel ",
+        "ENSEMBLE",
+        "diverse Rollen",
+        "verschiedene",
+        "verschiedene Rollen",
+        "Hauptrolle",
+        "Diverse",
+        "Schauspiel",
+    ],
+)
+def test_generic_characters_are_cleared_before_import_deduplication(db, theatre, character) -> None:
+    record = {
+        "title": "Cast",
+        "url": "https://theatre.example/cast",
+        "memberships": [{"name": "Actor", "role_name": "actor", "character_name": character}],
+    }
+    upload(theatre, record)
+    membership = rows(db, ProductionMembership)[0]
+    assert membership.role_name == "actor"
+    assert membership.character_name is None
+    with Session(db) as session:
+        production = session.get(Production, membership.production_id)
+        assert production is not None
+        assert not ensure_credit(session, production, membership.person_id, "actor", character, None)
+    assert len(rows(db, ProductionMembership)) == 1
+
+
+@pytest.mark.parametrize(
+    "character",
+    [
+        " Spiel ",
+        "ENSEMBLE",
+        "diverse Rollen",
+        "verschiedene",
+        "verschiedene Rollen",
+        "Hauptrolle",
+        "Diverse",
+        "Schauspiel",
+    ],
+)
+def test_character_write_gate_and_existing_data_backfill(db, theatre, character) -> None:
+    person, production = save(db, Person(name="Actor"), Production(name="Cast", organization_id=theatre.id))
+    with Session(db) as session:
+        membership = ProductionMembership(
+            person_id=person.id, production_id=production.id, role_name="Spiel", character_name=" Ensemble "
+        )
+        session.add(membership)
+        session.commit()
+        session.refresh(membership)
+        assert membership.character_name is None
+        assert membership.role_name == "Spiel"
+        membership.character_name = character
+        session.commit()
+        session.refresh(membership)
+        assert membership.character_name is None
+        membership.character_name = "Hamlet"
+        session.commit()
+        session.refresh(membership)
+        assert membership.character_name == "Hamlet"
+        preserved = ProductionMembership(
+            person_id=person.id, production_id=production.id, role_name="actor", character_name="Ophelia"
+        )
+        session.add(preserved)
+        session.commit()
+        preserved_id = preserved.id
+    # Bypass the ORM gate to represent existing imported data.
+    with db.begin() as connection:
+        connection.execute(
+            update(ProductionMembership)
+            .where(col(ProductionMembership.id) != preserved_id)
+            .values(character_name=character)
+        )
+        with Operations.context(MigrationContext.configure(connection)):
+            for name in ("0021_generic_character_names", "0022_more_generic_character_names"):
+                migration = import_module(f"backend.migrations.versions.{name}")
+                migration.upgrade()
+                migration.upgrade()
+    membership = rows(db, ProductionMembership, ProductionMembership.id != preserved_id)[0]
+    assert membership.character_name is None
+    assert membership.role_name == "Spiel"
+    assert rows(db, ProductionMembership, ProductionMembership.id == preserved_id)[0].character_name == "Ophelia"
 
 
 @pytest.mark.parametrize(

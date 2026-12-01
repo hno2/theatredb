@@ -50,6 +50,7 @@ from backend.models import (
     SourceRecord,
     Text,
     TextContribution,
+    normalize_character_name,
 )
 from backend.reconciliation import (
     EMPTY,
@@ -128,7 +129,7 @@ def _credit(member: dict) -> dict:
     return {
         "name": member["name"].strip(),
         "role": role,
-        "character": (
+        "character": normalize_character_name(
             _clean(member.get("character_name"))
             or (
                 raw_role

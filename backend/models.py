@@ -941,6 +941,26 @@ class ProductionTag(SQLModel, table=True):
     __table_args__ = (UniqueConstraint("production_id", "tag_code"),)
 
 
+def normalize_character_name(value: str | None) -> str | None:
+    """Discard generic cast labels, preserving actual character names."""
+    if value is None or value.strip().casefold() in {
+        "",
+        "spiel",
+        "ensemble",
+        "diverse rollen",
+        "verschiedene",
+        "verschiedene rollen",
+        "hauptrolle",
+        "diverse",
+        "schauspiel",
+        "div. rollen",
+        "mehrere rollen",
+        "alle rollen",
+    }:
+        return None
+    return value
+
+
 class ProductionMembership(SQLModel, table=True):
     """Represents the involvement of a person in a production with a specific role."""
 
@@ -1026,6 +1046,8 @@ def _validate_text_changes(session: SASession, _context: object, _instances: obj
             raise ValueError("Source authors must be credited on a based_on source text")
         elif isinstance(row, TextLineage):
             lineage.append(row)
+        elif isinstance(row, ProductionMembership):
+            row.character_name = normalize_character_name(row.character_name)
     if texts:
         _sync_display_titles(session, texts)
     if any(isinstance(row, Production) for row in changed):

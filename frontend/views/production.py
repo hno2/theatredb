@@ -64,22 +64,22 @@ def _render_cast(memberships: list[dict], text: dict) -> None:
             people[person_id] = person["name"]
             # Production memberships use ORIF's role_name; text contributions keep role.
             role = role_label(credit.get("role_name") or credit.get("role")) or fallback
-            characters = roles.setdefault(person_id, {}).setdefault(role, {})
+            characters = roles.setdefault(role, {}).setdefault(person_id, {})
             if character := credit.get("character_name"):
                 characters[character] = None
     if not roles:
         return
     st.subheader("Besetzung")
     lines = []
-    for person_id in sorted(roles, key=lambda pid: (min(map(_role_order, roles[pid])), people[pid].casefold())):
-        labels = []
-        for role, characters in sorted(roles[person_id].items(), key=lambda item: _role_order(item[0])):
-            label = escape(role)
-            if characters:
-                label += f" ({', '.join(map(escape, characters))})"
-            labels.append(label)
-        name = entity_anchor(people[person_id], "person", person_id)
-        lines.append(f"<p><strong>{', '.join(labels)}</strong>: {name}</p>")
+    for role, cast in sorted(roles.items(), key=lambda item: _role_order(item[0])):
+        same_characters = len(cast) > 1 and len({frozenset(characters) for characters in cast.values()}) == 1
+        names = []
+        for person_id in sorted(cast, key=lambda pid: (people[pid].casefold(), pid)):
+            name = entity_anchor(people[person_id], "person", person_id)
+            if (characters := cast[person_id]) and not same_characters:
+                name += f" ({', '.join(map(escape, characters))})"
+            names.append(name)
+        lines.append(f"<p><strong>{escape(role)}</strong>: {', '.join(names)}</p>")
     st.markdown("\n".join(lines), unsafe_allow_html=True)
 
 

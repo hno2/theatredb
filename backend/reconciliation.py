@@ -44,6 +44,7 @@ from backend.models import (
     TextContribution,
     TextLineage,
     TextTitle,
+    normalize_character_name,
 )
 from backend.taxonomy import prepare_production_merge
 from backend.user_management import get_session
@@ -2218,6 +2219,8 @@ def apply_credit(
     """Apply a credit as part of a compound write command."""
     session = writes.session
     role = credit_role(role)
+    if isinstance(entity, Production):
+        character = normalize_character_name(character)
     rows = _credit_rows(session, entity, person_id)
     if role == "actor" and character:
         legacy = next(

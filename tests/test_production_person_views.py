@@ -148,7 +148,8 @@ def test_production_profile_shows_theatre_navigation_facts_and_cast_without_tabs
     assert "?kind=organization&amp;id=theatre&amp;verified_only=0" in back
     html = "\n".join(element.value for element in app.markdown)
     assert "Premiere: 03.01.2026 · 90 Minuten · Ab 0 Jahren" in html
-    assert "<strong>Regie, Schauspiel (Hamlet)</strong>" in html
+    assert "<strong>Regie</strong>:" in html
+    assert "<strong>Schauspiel</strong>:" in html and ">Alex</a> (Hamlet)" in html
     assert "Eine Produktion" in html
     assert "Gleiche Textgrundlage" not in html
     assert "?kind=production&amp;id=current" not in html
@@ -477,7 +478,7 @@ def test_production_text_credit_links_to_personal_text_page(credits) -> None:
     assert "?kind=text&amp;id=text-id" in credit
 
 
-def test_production_combines_text_and_cast_credits_by_person(credits) -> None:
+def test_production_combines_text_and_cast_credits_by_task(credits) -> None:
     current, *_ = credits
     alice = current["memberships"][0]["person"]
     current["memberships"].append({"person": alice, "role_name": "Regie"})
@@ -492,13 +493,48 @@ def test_production_combines_text_and_cast_credits_by_person(credits) -> None:
     app.session_state.profile = current
     app.run()
     assert not app.exception
-    cast = next(element.value for element in app.markdown if "<strong>Text, Regie" in element.value)
-    assert "<strong>Text, Regie, Schauspiel (Hamlet)</strong>:" in cast
-    assert cast.count("id=alice") == 1
+    cast = next(element.value for element in app.markdown if "<strong>Text</strong>" in element.value)
+    assert all(f"<strong>{role}</strong>:" in cast for role in ("Text", "Regie", "Schauspiel"))
+    assert cast.count("id=alice") == 3
     assert "<strong>Musik</strong>:" in cast and "id=bob" in cast
     assert "Nach „Die Vorlage“" in app.caption[0].value
     assert "id=alice" not in app.caption[0].value
     assert "id=translator" in app.caption[0].value
+
+
+@pytest.mark.parametrize(
+    ("characters", "expected"),
+    [
+        (("Hamlet", "Ophelia"), ("(Hamlet)", "(Ophelia)")),
+        (("Spiel", "Spiel"), ()),
+        (("Hamlet", None), ("(Hamlet)",)),
+        (("<Hamlet>", "Ophelia & more"), ("(&lt;Hamlet&gt;)", "(Ophelia &amp; more)")),
+    ],
+)
+def test_cast_groups_people_by_task_and_omits_shared_characters(monkeypatch, characters, expected) -> None:
+    markdown = Mock()
+    monkeypatch.setattr(production.st, "markdown", markdown)
+    monkeypatch.setattr(production.st, "subheader", Mock())
+    memberships = [
+        {"person": {"id": "simon", "name": "Simon Klug"}, "role_name": "actor", "character_name": characters[0]},
+        {
+            "person": {"id": "annabel", "name": "Annabel Lauter"},
+            "role_name": "Schauspiel",
+            "character_name": characters[1],
+        },
+        {"person": {"id": "simon", "name": "Simon Klug"}, "role_name": "Musik"},
+        {"person": {"id": "annabel", "name": "Annabel Lauter"}, "role_name": "Musik"},
+    ]
+    production._render_cast([*memberships, memberships[0]], {})
+    html = markdown.call_args.args[0]
+    assert html.count("<p>") == 2
+    assert html.count("<strong>Schauspiel</strong>:") == 1
+    assert html.count("<strong>Musik</strong>:") == 1
+    assert html.count("id=simon") == html.count("id=annabel") == 2
+    for character in expected:
+        assert html.count(character) == 1
+    if not expected:
+        assert "(" not in html
 
 
 def test_production_graph_includes_text_contributor_names(monkeypatch) -> None:
