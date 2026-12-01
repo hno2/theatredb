@@ -23,7 +23,7 @@ from backend.models import (
     TextContribution,
 )
 from backend.reconciliation import canonical_url, normalize, resolve_id, stable_digest
-from backend.texts import CreditPeople, family_roots, fill_text_metadata, resolve_staged_text
+from backend.texts import TRANSLATION_SOURCE_REVIEW, CreditPeople, family_roots, fill_text_metadata, resolve_staged_text
 
 PUBLISHERS = {
     "theatertexte.de": "https://www.theatertexte.de/",
@@ -289,6 +289,21 @@ def _fill_known_text(session: Session, text: Text, metadata: dict, people: Credi
         people.add_credits(target, metadata.get(f"{role}s", []), role)
 
 
+def _recheck_translation(session: Session, case: ReconciliationCase) -> Text | ReconciliationCase:
+    if case.reason != TRANSLATION_SOURCE_REVIEW:
+        return case
+    from backend.reconciliation_recheck import recheck_text_case  # ruff: ignore[import-outside-top-level]
+
+    if case.status != "approved" and not recheck_text_case(session, case.id):
+        return case
+    if case.target_id is None:
+        raise ValueError("Automatically resolved text has no target")
+    target = session.get(Text, case.target_id)
+    if target is None:
+        raise ValueError("Automatically resolved text no longer exists")
+    return target
+
+
 def ingest_text_metadata(
     session: Session, source_name: str, records: Sequence[Mapping[str, object]], *, progress: tqdm | None = None
 ) -> list[Text | ReconciliationCase]:
@@ -303,6 +318,7 @@ def ingest_text_metadata(
         session.add(source)
         session.flush()
     results = []
+    recheck = []
     people = CreditPeople(session, review_nonexact=True)
     for record in validated:
         people.review_cases.clear()
@@ -316,7 +332,6 @@ def ingest_text_metadata(
             if stored is not None
             else resolve_staged_text(session, metadata, people=people)
         )
-        results.append(result)
         if isinstance(result, ReconciliationCase):
             result.source_id = result.source_id or source.id
             observations = result.context.get("publisher_observations", [])
@@ -326,8 +341,11 @@ def ingest_text_metadata(
                 "publisher_observations": observations if observation in observations else [*observations, observation],
             }
             session.add(result)
+            if not people.review_cases:
+                recheck.append((len(results), result))
         else:
             _save_publisher_observation(session, result, source.id, record, stored)
+        results.append(result)
         for credit_case in people.review_cases:
             credit_observation = {"source_id": str(source.id), **observation}
             observations = credit_case.context.get("publisher_observations", [])
@@ -340,6 +358,8 @@ def ingest_text_metadata(
             session.add(credit_case)
         if progress is not None:
             progress.update()
+    for index, case in recheck:
+        results[index] = _recheck_translation(session, case)
     session.add(
         IngestionRun(
             source_name=publisher,

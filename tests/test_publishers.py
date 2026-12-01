@@ -1,3 +1,5 @@
+import uuid
+
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import ValidationError
@@ -13,7 +15,9 @@ from backend.ingestion.publishers import (
 )
 from backend.ingestion.staging import staging_schema, validate_records
 from backend.models import (
+    EntityRedirect,
     EntitySource,
+    EntityType,
     IngestionRun,
     Person,
     ReconciliationCase,
@@ -21,7 +25,9 @@ from backend.models import (
     SourceRecord,
     Text,
     TextContribution,
+    TextLineage,
 )
+from backend.reconciliation_recheck import recheck_text_case
 from backend.texts import add_title, resolve_text, resolve_text_case
 
 
@@ -209,6 +215,214 @@ def test_publisher_exact_full_author_match_is_automatic_but_partial_and_similar_
     assert isinstance(similar, ReconciliationCase) and similar.context["candidate_ids"] == [str(exact.id)]
     assert isinstance(created, Text) and created.id != exact.id
     assert len(session.exec(select(Text)).all()) == 2
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["safe", "metadata_conflict", "multiple_titles", "different_translator", "ambiguous_translator", "partial_author"],
+)
+def test_publisher_links_unique_existing_translation_without_creating_duplicate(session, scenario) -> None:
+    source = resolve_text(session, "Original", ["Author"], genre="play")
+    target = resolve_text(session, "Translation", ["Author"])
+    assert isinstance(source, Text) and isinstance(target, Text)
+    if scenario == "metadata_conflict":
+        target.description = "Existing description"
+    elif scenario == "multiple_titles":
+        other = Text(title="Translation")
+        session.add(other)
+        session.flush()
+        add_title(session, other, "Translation")
+    elif scenario == "different_translator":
+        other = Person(name="Other translator")
+        session.add(other)
+        session.flush()
+        session.add(TextContribution(text_id=target.id, person_id=other.id, role="translator"))
+    elif scenario == "ambiguous_translator":
+        session.add_all([Person(name="Translator"), Person(name="TRANSLATOR")])
+    elif scenario == "partial_author":
+        other = Person(name="Coauthor")
+        session.add(other)
+        session.flush()
+        session.add(TextContribution(text_id=target.id, person_id=other.id, role="author"))
+    record = {
+        "title": "Translation",
+        "original_title": "Original",
+        "authors": ["Author"],
+        "translators": ["Translator"],
+        "language": "de",
+        "genre": "play",
+        "description": "New description",
+        "url": "https://example.org/translation",
+    }
+    result = ingest_text_metadata(session, "Rowohlt", [record])[0]
+    if scenario != "safe":
+        assert isinstance(result, ReconciliationCase) and result.status == "pending"
+        assert not session.exec(select(TextLineage)).all()
+        return
+    assert isinstance(result, Text) and result.id == target.id
+    assert len(session.exec(select(Text)).all()) == 2
+    edge = session.exec(select(TextLineage)).one()
+    assert (edge.source_text_id, edge.derived_text_id, edge.relation) == (source.id, target.id, "translation")
+    translator = session.exec(
+        select(Person)
+        .join(TextContribution, TextContribution.person_id == Person.id)
+        .where(TextContribution.text_id == target.id, TextContribution.role == "translator")
+    ).one()
+    assert translator.name == "Translator"
+    assert target.description == "New description" and target.languages == ["de"]
+    assert session.exec(select(SourceRecord)).one().entity_id == target.id
+    assert ingest_text_metadata(session, "Rowohlt", [record])[0].id == target.id
+    assert len(session.exec(select(TextLineage)).all()) == 1
+
+
+def test_existing_translation_review_can_be_rechecked_and_remains_atomic(session, monkeypatch) -> None:
+    source = resolve_text(session, "Original", ["Author"], genre="play")
+    target = resolve_text(session, "Translation", ["Author"])
+    assert isinstance(source, Text) and isinstance(target, Text)
+    record = {
+        "title": "Translation",
+        "original_title": "Original",
+        "authors": ["Author"],
+        "translators": ["Translator"],
+        "language": "de",
+        "url": "https://example.org/translation",
+    }
+    with monkeypatch.context() as patch:
+        patch.setattr("backend.reconciliation_recheck.recheck_text_case", lambda *_: False)
+        case = ingest_text_metadata(session, "Rowohlt", [record])[0]
+    assert isinstance(case, ReconciliationCase) and case.status == "pending"
+    session.flush()
+    with session.begin_nested() as probe:
+        assert recheck_text_case(session, case.id)
+        assert session.get(Text, target.id) is not None
+        assert case.status == "approved" and case.target_id == target.id
+        probe.rollback()
+    session.refresh(case)
+    assert case.status == "pending"
+    assert not session.exec(select(TextLineage)).all()
+    assert not session.exec(select(SourceRecord)).all()
+    assert recheck_text_case(session, case.id)
+    assert case.status == "approved" and case.target_id == target.id
+    assert not recheck_text_case(session, case.id)
+    assert session.exec(select(TextLineage)).one().derived_text_id == target.id
+
+
+def test_manual_translation_review_enriches_selected_record(session, monkeypatch) -> None:
+    source = resolve_text(session, "Original", ["Author"])
+    target = resolve_text(session, "Translation", ["Author"])
+    assert isinstance(source, Text) and isinstance(target, Text)
+    with monkeypatch.context() as patch:
+        patch.setattr("backend.reconciliation_recheck.recheck_text_case", lambda *_: False)
+        case = ingest_text_metadata(
+            session,
+            "Rowohlt",
+            [
+                {
+                    "title": "Translation",
+                    "original_title": "Original",
+                    "authors": ["Author"],
+                    "translators": ["Translator"],
+                    "url": "https://example.org/translation",
+                }
+            ],
+        )[0]
+    assert isinstance(case, ReconciliationCase)
+    result = resolve_text_case(session, case.id, target_id=target.id, actor_id="test")
+    assert result.id == target.id
+    assert len(session.exec(select(Text)).all()) == 2
+    assert session.exec(select(TextLineage)).one().derived_text_id == target.id
+
+
+def test_translation_automerge_refreshes_person_lookup_for_later_records(session) -> None:
+    for title in ("One", "Two"):
+        assert isinstance(resolve_text(session, f"Original {title}", ["Author"]), Text)
+        assert isinstance(resolve_text(session, f"Translation {title}", ["Author"]), Text)
+    records = [
+        {
+            "title": f"Translation {title}",
+            "original_title": f"Original {title}",
+            "authors": ["Author"],
+            "translators": ["Translator"],
+            "url": f"https://example.org/{title}",
+        }
+        for title in ("One", "Two")
+    ]
+    results = ingest_text_metadata(session, "Rowohlt", records)
+    assert all(isinstance(result, Text) for result in results)
+    assert len(session.exec(select(Person).where(Person.name == "Translator")).all()) == 1
+    assert len(session.exec(select(Text)).all()) == 4
+    assert len(session.exec(select(TextLineage)).all()) == 2
+
+
+def test_repeated_translation_observation_in_batch_returns_same_text(session) -> None:
+    source = resolve_text(session, "Original", ["Author"])
+    target = resolve_text(session, "Translation", ["Author"])
+    assert isinstance(source, Text) and isinstance(target, Text)
+    record = {
+        "title": "Translation",
+        "original_title": "Original",
+        "authors": ["Author"],
+        "translators": ["Translator"],
+        "url": "https://example.org/translation",
+    }
+    results = ingest_text_metadata(session, "Rowohlt", [record, record])
+    assert all(isinstance(result, Text) and result.id == target.id for result in results)
+    assert len(session.exec(select(SourceRecord)).all()) == 1
+    assert len(session.exec(select(TextLineage)).all()) == 1
+
+
+def test_competing_translations_in_same_batch_stay_open(session) -> None:
+    source = resolve_text(session, "Original", ["Author"])
+    target = resolve_text(session, "Translation", ["Author"])
+    assert isinstance(source, Text) and isinstance(target, Text)
+    records = [
+        {
+            "title": "Translation",
+            "original_title": "Original",
+            "authors": ["Author"],
+            "translators": [translator],
+            "url": f"https://example.org/{translator}",
+        }
+        for translator in ("First", "Second")
+    ]
+    results = ingest_text_metadata(session, "Rowohlt", records)
+    assert all(isinstance(result, ReconciliationCase) and result.status == "pending" for result in results)
+    assert not session.exec(select(TextLineage)).all()
+    assert not session.exec(select(SourceRecord)).all()
+    assert len(session.exec(select(Text)).all()) == 2
+
+
+def test_competing_translation_with_redirected_candidate_stays_open(session) -> None:
+    source = resolve_text(session, "Original", ["Author"])
+    target = resolve_text(session, "Translation", ["Author"])
+    assert isinstance(source, Text) and isinstance(target, Text)
+    old_id = uuid.uuid4()
+    session.add(EntityRedirect(entity_type=EntityType.TEXT, old_id=old_id, target_id=target.id))
+    session.add(
+        ReconciliationCase(
+            key="competing-translation",
+            entity_type=EntityType.TEXT,
+            operation="link_text",
+            reason="Another proposed translation",
+            incoming={"title": "Alternative title", "authors": ["Author"], "translators": ["Other"]},
+            context={"candidate_ids": [str(old_id)]},
+        )
+    )
+    result = ingest_text_metadata(
+        session,
+        "Rowohlt",
+        [
+            {
+                "title": "Translation",
+                "original_title": "Original",
+                "authors": ["Author"],
+                "translators": ["Translator"],
+                "url": "https://example.org/translation",
+            }
+        ],
+    )[0]
+    assert isinstance(result, ReconciliationCase) and result.status == "pending"
+    assert not session.exec(select(TextLineage)).all()
 
 
 @pytest.mark.parametrize("title", ["Hamllet", "Damlet"])

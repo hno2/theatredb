@@ -141,9 +141,11 @@ administrative tools for imports, review, and data maintenance.
   `foreign_rights_note`; these records do not grant performance permission.
   Rowohlt's explicit `originalTitle` creates a translation edge to the original
   work even if translator credit is absent; the source language remains unknown
-  unless stated. A same-title collision not already linked to that source waits
-  for review. Available-translation and premiere text is stored as Markdown
-  notes, never mistaken for a specific translated edition.
+  unless stated. A previously unlinked version may be linked automatically
+  when the title, complete author set, original, translator identities, and
+  metadata are unambiguous. Competing translations or conflicts wait for
+  review. Available-translation and premiere text is stored as Markdown notes,
+  never mistaken for a specific translated edition.
 
 ## Production taxonomy
 

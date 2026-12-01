@@ -76,6 +76,17 @@ to that theatre. Re-uploading is idempotent; unresolved
 conflicts go to **Produktionskonflikte**. Missing credits are not treated as
 deletions.
 
+To recheck stale text identity and translation-source cases once, run:
+
+```bash
+uv run python -c "from backend.reconciliation_recheck import recheck_pending_text_cases; print(recheck_pending_text_cases())"
+```
+
+This commits only unique, conflict-free matches. Publisher imports also resolve
+unlinked translations automatically when title, complete author set, source,
+translator identity and metadata are unambiguous. Partial author matches,
+other dependent lineage cases, and conflicting metadata remain open for review.
+
 Optional `performance_dates` are local ISO dates (`2026-03-01`) or
 minute-precision date-times (`2026-03-01T19:30`). Reuploads add dates without
 deleting existing dates. ORIF exports omit date-only performances because ORIF

@@ -38,6 +38,7 @@ from backend.reconciliation import (
 FAMILY_RELATIONS = frozenset({LineageRelation.TRANSLATION, LineageRelation.ADAPTATION})
 LABEL_ROLES = ("author", "translator", "adapter")
 CREDIT_ROLES = ("composer", "author", "lyricist", "translator", "adapter")
+TRANSLATION_SOURCE_REVIEW = "Confirm the source work for this translation."
 
 
 @dataclass(slots=True)
@@ -589,7 +590,7 @@ def _source_title_matches(
     linked = [match for match in matches if match.id in linked_ids]
     if not linked and matches:
         reason = (
-            "Confirm the source work for this translation."
+            TRANSLATION_SOURCE_REVIEW
             if relation == LineageRelation.TRANSLATION
             else ("Confirm the source work for this adaptation.")
         )
@@ -869,39 +870,43 @@ def save_text_credit(
     return _apply_text_credit(session, result, parsed, source_id, production_id, relink, actor_id)
 
 
+TEXT_METADATA_FIELDS = (
+    "genre",
+    "description",
+    "description_en",
+    "published",
+    "published_precision",
+    "subtitle",
+    "subtitle_en",
+    "keywords",
+    "genre_labels",
+    "women_min",
+    "women_max",
+    "men_min",
+    "men_max",
+    "total_cast_min",
+    "total_cast_max",
+    "cast_note",
+    "cast_note_en",
+    "suggested_min_age",
+    "is_free_for_school_amateur_play",
+    "is_novel_or_film_material",
+    "released_for_udse",
+    "has_role_book",
+    "foreign_rights",
+    "school_amateur_note",
+    "foreign_rights_note",
+    "translations_note",
+    "translations_note_en",
+)
+
+
 def fill_text_metadata(session: Session, text: Text, data: dict) -> None:
     """Fill unknown text fields and add attested title variants without overwriting edits."""
-    fields = (
-        "genre",
-        "description",
-        "description_en",
-        "published",
-        "published_precision",
-        "subtitle",
-        "subtitle_en",
-        "keywords",
-        "genre_labels",
-        "women_min",
-        "women_max",
-        "men_min",
-        "men_max",
-        "total_cast_min",
-        "total_cast_max",
-        "cast_note",
-        "cast_note_en",
-        "suggested_min_age",
-        "is_free_for_school_amateur_play",
-        "is_novel_or_film_material",
-        "released_for_udse",
-        "has_role_book",
-        "foreign_rights",
-        "school_amateur_note",
-        "foreign_rights_note",
-        "translations_note",
-        "translations_note_en",
-    )
     updates = {
-        key: data[key] for key in fields if getattr(text, key) in (None, "", []) and data.get(key) not in (None, "", [])
+        key: data[key]
+        for key in TEXT_METADATA_FIELDS
+        if getattr(text, key) in (None, "", []) and data.get(key) not in (None, "", [])
     }
     if "published" in updates:
         updates["published_precision"] = data.get("published_precision")
@@ -1088,7 +1093,12 @@ def _reviewed_text(session: Session, case: ReconciliationCase, text: Text, actor
         return _complete_derived(session, case, text, actor_id)
     translators = case.incoming.get("translators", [])
     people = CreditPeople(session)
-    if translators and not {normalize(name) for name in translators} <= _names(session, [text], "translator"):
+    known_translators = _names(session, [text], "translator")
+    if (
+        translators
+        and not {normalize(name) for name in translators} <= known_translators
+        and (case.reason != TRANSLATION_SOURCE_REVIEW or known_translators)
+    ):
         result = _resolve_translation(
             session,
             work_family(session, text.id),
@@ -1146,4 +1156,13 @@ def _apply_reviewed_sources(session: Session, case: ReconciliationCase, text: Te
         if len(roots) != 1:
             raise ValueError("Select one family root before linking source works")
         for source_id, relation in sources.items():
-            add_lineage(session, resolve_id(session, EntityType.TEXT, source_id), roots[0].id, relation)
+            source_uuid = resolve_id(session, EntityType.TEXT, source_id)
+            existing = session.exec(
+                select(TextLineage).where(
+                    TextLineage.source_text_id == source_uuid,
+                    TextLineage.derived_text_id == text.id,
+                    TextLineage.relation == relation,
+                )
+            ).first()
+            if existing is None:
+                add_lineage(session, source_uuid, roots[0].id, relation)
