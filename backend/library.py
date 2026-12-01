@@ -277,12 +277,12 @@ def stagings(session: Session, text_id: uuid.UUID, *, today: dt.date | None = No
     today = today or dt.datetime.now(dt.UTC).date()
     family = [text.id for text in work_family(session, text_id)]
     rows = session.exec(
-        select(Production, Organization.name, Organization.address_locality)
+        select(Production, Organization)
         .outerjoin(Organization, col(Organization.id) == Production.organization_id)
         .where(col(Production.text_id).in_(family))
     ).all()
     result = []
-    for production, theatre, city in rows:
+    for production, organization in rows:
         status, label, start = "unknown", "Datum unbekannt", None
         if production.premiere and production.premiere_precision:
             start, end = date_interval(production.premiere, production.premiere_precision)
@@ -297,8 +297,12 @@ def stagings(session: Session, text_id: uuid.UUID, *, today: dt.date | None = No
             {
                 "id": production.id,
                 "name": production.name,
-                "theatre": theatre,
-                "city": city,
+                "theatre": organization.name if organization else None,
+                "city": organization.address_locality if organization else None,
+                "organization_id": organization.id if organization else None,
+                "country": organization.address_country if organization else None,
+                "latitude": organization.latitude if organization else None,
+                "longitude": organization.longitude if organization else None,
                 "premiere": label,
                 "status": status,
                 "start": start,

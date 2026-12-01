@@ -40,7 +40,7 @@ def organization_data(organizations: list[Organization]) -> pd.DataFrame:
     )
 
 
-def theater_map(data: pd.DataFrame) -> pdk.Deck:
+def theater_map(data: pd.DataFrame, *, selection_hint: bool = True) -> pdk.Deck:
     """Build a selectable map with a stable layer ID for Streamlit selections."""
     view = compute_view(data[["lon", "lat"]])
     view.zoom = min(cast(float, view.zoom) - 1, 11)
@@ -51,20 +51,27 @@ def theater_map(data: pd.DataFrame) -> pdk.Deck:
             pdk.Layer(
                 "ScatterplotLayer",
                 id="theaters",
-                data=data.drop(columns="detail").sort_values(["name", "id"], kind="stable").to_dict("records"),
+                data=data.drop(columns="detail")
+                .sort_values((["draw_order"] if "draw_order" in data.columns else []) + ["name", "id"], kind="stable")
+                .to_dict("records"),
                 get_position="[lon, lat]",
-                get_fill_color=[29, 92, 74, 210],
+                get_fill_color="color" if "color" in data.columns else [29, 92, 74, 210],
                 get_line_color=[255, 255, 255],
-                get_radius=650,
+                get_radius="radius" if "radius" in data.columns else 650,
+                # Pydeck treats unquoted strings as JavaScript expressions, not unit names.
+                radius_units='"pixels"' if "radius" in data.columns else '"meters"',
                 radius_min_pixels=5,
                 radius_max_pixels=14,
+                get_line_width=1,
+                line_width_units='"pixels"',
                 line_width_min_pixels=1,
                 stroked=True,
                 pickable=True,
                 auto_highlight=True,
+                parameters={"depthCompare": "always"},
             ),
         ],
-        tooltip={"text": "{name}\n{city}\n" + _("Click to show the detail link.")},
+        tooltip={"text": "{name}\n{city}" + ("\n" + _("Click to show the detail link.") if selection_hint else "")},
     )
 
 

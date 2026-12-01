@@ -1,3 +1,4 @@
+import json
 import re
 from datetime import datetime, timedelta
 from html import unescape
@@ -16,6 +17,7 @@ from backend.user_management import get_session
 from frontend.management import filters
 from frontend.management.filters import field_value_options
 from frontend.views import catalog
+from frontend.views import text as text_view
 from frontend.views.helpers import theatre_label
 
 VIEWS = Path(__file__).resolve().parents[1] / "frontend" / "views"
@@ -32,6 +34,18 @@ def _production_titles(app: AppTest) -> list[str]:
 def _production_cards(app: AppTest) -> list[str]:
     """Each card body plus its separately rendered tag row."""
     return "".join(element.proto.body for element in app.get("html")).split('<article class="production-card">')[1:]
+
+
+def _staging_titles(app: AppTest) -> list[str]:
+    return [
+        unescape(
+            (
+                re.findall(r'<p class="production-card-meta">(.*?)</p>', card)
+                or re.findall(r"<h4><a\b[^>]*>(.*?)</a></h4>", card)
+            )[0]
+        )
+        for card in _production_cards(app)
+    ]
 
 
 @pytest.fixture
@@ -116,6 +130,8 @@ def test_text_detail_keeps_catalog_metadata_and_personal_actions(catalog_db):
     assert "Variante" in [element.value for element in app.text]
     assert any("Anmelden, damit" in element.value for element in app.caption)
     assert any(f"detail?kind=person&amp;id={person_id}" in element.value for element in app.markdown)
+    assert not app.get("deck_gl_json_chart")
+    assert any("Noch keine Theaterkoordinaten" in element.value for element in app.caption)
 
 
 def test_upcoming_is_nearest_first_and_excludes_imprecise_dates(catalog_db):
@@ -212,10 +228,309 @@ def test_catalog_search_resets_pagination(catalog_db, monkeypatch):
         ("Thalia Theater", "Hamburg", "Thalia Theater · Hamburg"),
         ("Schauspielhaus Zürich", "Zu\u0308rich", "Schauspielhaus Zürich"),
         ("Burgtheater", None, "Burgtheater"),
+        ("Münchner Kammerspiele", "München", "Münchner Kammerspiele"),
+        ("Dresdner Staatsschauspiel", "Dresden", "Dresdner Staatsschauspiel"),
+        ("Bremer Theater", "Bremen", "Bremer Theater"),
+        ("Stadttheater Bremerhaven", "Bremen", "Stadttheater Bremerhaven · Bremen"),
     ],
 )
 def test_theatre_label_only_adds_missing_city(name, city, label):
     assert theatre_label(name, city) == label
+
+
+def test_text_detail_shows_cast_rights_authors_and_unique_theatre_locations(catalog_db):
+    with get_session() as session:
+        text = session.exec(select(Text).where(Text.title == "Z Text")).one()
+        person = session.exec(select(Person).where(Person.name == "Z Person")).one()
+        theatre = session.exec(select(Organization).where(Organization.name == "Z Bühne")).one()
+        theatre.name, theatre.address_locality = "Münchner Kammerspiele", "München"
+        theatre.latitude, theatre.longitude = 48.14, 11.58
+        text.total_cast_min, text.total_cast_max = 4, 6
+        text.women_min, text.women_max = 0, 0
+        text.men_max = 3
+        text.cast_note = "Doppelbesetzungen möglich."
+        text.suggested_min_age = 12
+        text.has_role_book = False
+        text.school_amateur_note = "Beim Verlag anfragen."
+        text.translations_note_en = "Translation available."
+        session.add_all([text, theatre, TextContribution(text_id=text.id, person_id=person.id, role="author")])
+        session.add(Production(name="Undated", text_id=text.id))
+        session.commit()
+        text_id = str(text.id)
+
+    app = AppTest.from_file(VIEWS / "detail.py")
+    app.query_params.update(kind="text", id=text_id)
+    app.run()
+    assert not app.exception
+    assert "<h3>" in app.markdown[1].value and "Z Person" in app.markdown[1].value
+    assert {metric.label: metric.value for metric in app.metric} == {
+        "Rollen gesamt": "4-6",
+        "Frauen": "0",
+        "Männer": "bis 3",
+    }
+    assert any("Ab 12 Jahren" in item.value for item in app.markdown)
+    assert "Doppelbesetzungen möglich." in [item.value for item in app.markdown]
+    assert "Rollenbuch vorhanden: Nein" in [item.value for item in app.text]
+    assert "Auslandsrechte: Nein" not in [item.value for item in app.text]
+    assert "Beim Verlag anfragen." in [item.value for item in app.markdown]
+    cards = _production_cards(app)
+    assert any('<span class="production-card-premiere gray">01.06.2011</span>' in card for card in cards)
+    assert "01.06.2011" not in [item.value for item in app.caption]
+    assert not any(item.proto.help for item in app.markdown)
+    assert not any(":material/help:" in item.value for item in app.markdown)
+    assert sum(">Münchner Kammerspiele</a>" in card for card in cards) == 3
+    layer = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
+    assert layer["radiusUnits"] == "pixels"
+    assert layer["lineWidthUnits"] == "pixels"
+    assert layer["radiusMinPixels"] <= layer["data"][0]["radius"] < 11 <= layer["radiusMaxPixels"]
+    assert layer["getLineWidth"] == 1
+    assert len(layer["data"]) == 1
+    assert not layer["data"][0]["city"]
+
+    app.session_state["_language_english"] = True
+    app.run()
+    assert not app.exception
+    assert "Translation available." in [item.value for item in app.markdown]
+    assert "Role book available: No" in [item.value for item in app.text]
+
+
+@pytest.mark.parametrize("only_current", [False, True])
+def test_staging_groups_do_not_repeat_status_or_help_icons(only_current):
+    def script(current: bool) -> None:
+        from frontend.views.text import render_stagings  # ruff: ignore[import-outside-top-level]
+
+        rows = [
+            {"id": "a", "name": "First", "status": "recent", "theatre": "Bühne", "city": None, "premiere": "2026"},
+            {"id": "b", "name": "Second", "status": "recent", "theatre": "Bühne", "city": None, "premiere": "2026"},
+            {"id": "c", "name": "Archive", "status": "unknown", "theatre": None, "city": None, "premiere": ""},
+        ]
+        render_stagings(rows, only_current=current)
+
+    app = AppTest.from_function(script, args=(only_current,)).run()
+    assert not app.exception
+    body = "\n".join(item.value for item in app.markdown)
+    assert body.count("Kürzlich Premiere") == 1
+    assert _staging_titles(app) == (["First", "Second"] if only_current else ["First", "Second", "Archive"])
+    assert ":material/help:" not in body
+    assert not any(item.proto.help for item in app.markdown)
+
+
+def test_staging_browser_loads_ten_resets_on_filter_sort_and_keeps_all_map_locations(catalog_db, monkeypatch):
+    with get_session() as session:
+        text_id = str(session.exec(select(Text).where(Text.title == "Z Text")).one().id)
+    rows = []
+    for index in range(25):
+        start = datetime(2026, 1, 1) + timedelta(days=index)
+        status = ["upcoming", "recent", "past", "unknown"][index % 4]
+        rows.append(
+            {
+                "id": f"production-{index}",
+                "name": f"Staging {index:02}",
+                "status": status,
+                "start": start if status != "unknown" else None,
+                "premiere": start.strftime("%d.%m.%Y"),
+                "organization_id": f"theatre-{index}",
+                "theatre": f"Theatre {index:02}",
+                "city": "Berlin" if index < 20 else "Wien",
+                "latitude": 48 + index / 10,
+                "longitude": 11,
+            }
+        )
+    monkeypatch.setattr(text_view, "stagings", lambda _: rows)
+    app = AppTest.from_file(VIEWS / "detail.py")
+    app.query_params.update(kind="text", id=text_id)
+    app.run()
+    prefix = f"text_stagings_{text_id}"
+    assert not app.exception
+    assert len(_staging_titles(app)) == 10
+    assert _staging_titles(app)[0] == "Staging 24"
+    assert len(json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]["data"]) == 25
+    app.button(key=f"{prefix}_more").click().run()
+    assert len(_staging_titles(app)) == 20
+    app.button(key=f"{prefix}_more").click().run()
+    assert len(_staging_titles(app)) == 25
+    assert f"{prefix}_more" not in [button.key for button in app.button]
+
+    app.multiselect(key=f"{prefix}_city").set_value(["Berlin"]).run()
+    assert not app.exception
+    assert len(_staging_titles(app)) == 10
+    assert len(json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]["data"]) == 25
+    app.selectbox(key=f"{prefix}_sort").select("name").run()
+    assert _staging_titles(app) == [f"Staging {index:02}" for index in range(10)]
+    app.button(key=f"{prefix}_more").click().run()
+    assert len(_staging_titles(app)) == 20
+    app.button(key=f"{prefix}_sort_direction").click().run()
+    assert _staging_titles(app) == [f"Staging {index:02}" for index in range(19, 9, -1)]
+    app.multiselect(key=f"{prefix}_status").set_value(["recent"]).run()
+    assert _staging_titles(app) == ["Staging 17", "Staging 13", "Staging 09", "Staging 05", "Staging 01"]
+    app.button(key=f"{prefix}_reset").click().run()
+    assert len(_staging_titles(app)) == 10
+    assert not app.multiselect(key=f"{prefix}_city").value
+    app.multiselect(key=f"{prefix}_theatres").set_value(["theatre-0"]).run()
+    assert _staging_titles(app) == ["Staging 00"]
+    app.multiselect(key=f"{prefix}_status").set_value(["unknown"]).run()
+    assert not _staging_titles(app)
+    assert len(json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]["data"]) == 25
+    app.button(key=f"{prefix}_reset").click().run()
+    app.selectbox(key=f"{prefix}_sort").select("premiere").run()
+    app.button(key=f"{prefix}_sort_direction").click().run()
+    app.button(key=f"{prefix}_more").click().run()
+    app.button(key=f"{prefix}_more").click().run()
+    assert not app.exception
+    assert _staging_titles(app)[0] == "Staging 00"
+    assert _staging_titles(app)[-1] == "Staging 23"
+
+
+def test_staging_map_colors_prioritize_upcoming_and_recent_at_shared_theatres(catalog_db, monkeypatch):
+    with get_session() as session:
+        text_id = str(session.exec(select(Text).where(Text.title == "Z Text")).one().id)
+    rows = []
+    for index, (theatre, status, start) in enumerate(
+        [
+            ("Soon", "upcoming", datetime(2027, 1, 1)),
+            ("Soon", "past", datetime(2024, 1, 1)),
+            ("Current", "recent", datetime(2024, 6, 1)),
+            ("Current", "unknown", None),
+            ("Past", "past", datetime(2025, 1, 1)),
+            ("Past", "past", datetime(2023, 1, 1)),
+            ("Undated", "unknown", None),
+            ("Missing coordinates", "upcoming", datetime(2027, 1, 1)),
+        ]
+    ):
+        rows.append(
+            {
+                "id": str(index),
+                "name": f"Staging {index}",
+                "status": status,
+                "start": start,
+                "premiere": "2026",
+                "organization_id": theatre,
+                "theatre": theatre,
+                "city": None,
+                "latitude": 0 if theatre != "Missing coordinates" else None,
+                "longitude": 0,
+            }
+        )
+    monkeypatch.setattr(text_view, "stagings", lambda _: rows)
+    app = AppTest.from_file(VIEWS / "detail.py")
+    app.query_params.update(kind="text", id=text_id)
+    app.run()
+    assert not app.exception
+    layer = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
+    colors = {point["name"]: point["color"] for point in layer["data"]}
+    assert layer["getFillColor"] == "@@=color"
+    assert layer["parameters"]["depthCompare"] == "always"
+    assert [point["name"] for point in layer["data"]] == ["Undated", "Current", "Past", "Soon"]
+    assert set(colors) == {"Soon", "Current", "Past", "Undated"}
+    assert colors["Past"] == colors["Undated"]
+    assert colors["Soon"] != colors["Current"] != colors["Past"]
+    assert len(_staging_titles(app)) == 8
+    app.session_state[f"text_stagings_{text_id}_hover_location"] = "Current"
+    app.run()
+    highlighted = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
+    points = {point["id"]: point for point in highlighted["data"]}
+    assert [point["name"] for point in highlighted["data"]] == ["Undated", "Past", "Soon", "Current"]
+    assert points["Current"]["color"] != colors["Current"]
+    assert points["Current"]["radius"] > points["Soon"]["radius"]
+    assert highlighted["getLineWidth"] == layer["getLineWidth"]
+    assert points["Soon"]["color"] == colors["Soon"]
+    app.session_state[f"text_stagings_{text_id}_hover_location"] = "Undated"
+    app.run()
+    assert json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]["data"][-1]["id"] == "Undated"
+    app.session_state[f"text_stagings_{text_id}_hover_location"] = "hidden-or-removed"
+    app.run()
+    restored = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
+    assert [point["name"] for point in restored["data"]] == ["Undated", "Current", "Past", "Soon"]
+    assert {point["name"]: point["color"] for point in restored["data"]} == colors
+
+
+def test_staging_cards_reuse_chevron_and_actions_hide_only_matching_title(catalog_db, monkeypatch):
+    with get_session() as session:
+        text_id = str(session.exec(select(Text).where(Text.title == "Z Text")).one().id)
+    rows: list[dict] = [
+        {"id": "same", "name": "  z TEXT ", "theatre": "Münchner Kammerspiele", "city": "München"},
+        {"id": "different", "name": "<Other & title>", "theatre": "Thalia Theater", "city": "Hamburg"},
+        {"id": "no-theatre", "name": "Z Text", "theatre": None, "city": None},
+    ]
+    for row in rows:
+        row.update(status="past", premiere="2026", start=None)
+    monkeypatch.setattr(text_view, "stagings", lambda _: rows)
+    actions = []
+    monkeypatch.setattr("frontend.views.organization.render_card_actions", actions.append)
+    app = AppTest.from_file(VIEWS / "detail.py")
+    app.query_params.update(kind="text", id=text_id)
+    app.run()
+    assert not app.exception
+    cards = _production_cards(app)
+    assert len(cards) == 3 and set(actions) == {"same", "different", "no-theatre"}
+    same = next(card for card in cards if "id=same" in card)
+    assert ">Münchner Kammerspiele</a>" in same
+    assert "z TEXT" not in same
+    different = next(card for card in cards if "id=different" in card)
+    assert ">Thalia Theater · Hamburg</a>" in different
+    assert '<p class="production-card-meta">&lt;Other &amp; title&gt;</p>' in different
+    assert all('class="production-card-chevron"' in card for card in cards)
+    no_theatre = next(card for card in cards if "id=no-theatre" in card)
+    assert ">Z Text</a>" in no_theatre
+
+
+@pytest.mark.parametrize(
+    ("bounds", "expected"),
+    [
+        ({"total_cast_from": "5", "total_cast_to": "5"}, {"Flexible", "Open high", "Open low"}),
+        ({"total_cast_to": "0"}, {"Zero", "Open low"}),
+        ({"total_cast_from": "9"}, {"Open high"}),
+        ({"women_from": "0", "women_to": "0"}, {"Zero"}),
+        ({"total_cast_from": "7", "total_cast_to": "2"}, set()),
+    ],
+)
+def test_text_cast_filters_overlap_ranges_and_reset_url_bounds(catalog_db, bounds, expected):
+    with get_session() as session:
+        session.add_all(
+            [
+                Text(title="Flexible", total_cast_min=4, total_cast_max=6),
+                Text(title="Open high", total_cast_min=4),
+                Text(title="Open low", total_cast_max=6),
+                Text(title="Zero", total_cast_min=0, total_cast_max=0, women_min=0, women_max=0),
+            ]
+        )
+        session.commit()
+    app = AppTest.from_file(VIEWS / "catalog_texts.py")
+    app.query_params.update(bounds)
+    app.run()
+    assert not app.exception
+    names = {match for item in app.markdown for match in re.findall(r"^#### <a\b[^>]*>(.*?)</a>", item.value)}
+    assert names == expected
+    if not expected:
+        assert any("Untergrenze" in item.value for item in app.error)
+    app.button(key="filter_text__reset").click().run()
+    assert not app.exception
+    assert not set(bounds).intersection(app.query_params)
+
+
+def test_text_catalog_combines_age_keywords_and_false_rights_with_author_cards(catalog_db):
+    with get_session() as session:
+        text = session.exec(select(Text).where(Text.title == "Z Text")).one()
+        person = session.exec(select(Person).where(Person.name == "Z Person")).one()
+        text.suggested_min_age, text.total_cast_min, text.total_cast_max = 12, 4, 6
+        text.keywords, text.has_role_book = ["Freundschaft"], False
+        session.add_all([text, TextContribution(text_id=text.id, person_id=person.id, role="author")])
+        session.add(Text(title="Too old", suggested_min_age=18, keywords=text.keywords, has_role_book=False))
+        session.add(Text(title="No rights info", suggested_min_age=10, keywords=text.keywords))
+        session.commit()
+    app = AppTest.from_file(VIEWS / "catalog_texts.py")
+    app.query_params.update(suggested_min_age_to="12", keywords=["Freundschaft"], has_role_book="Nein")
+    app.run()
+    assert not app.exception
+    assert app.selectbox(key="has_role_book").value is False
+    body = "\n".join(item.value for item in app.markdown)
+    assert "Z Text</a>" in body and "Too old</a>" not in body and "No rights info</a>" not in body
+    assert "<strong><a " in body and "Z Person</a>" in body
+    assert ":gray-badge[3 Produktionen]" in body
+    assert "4-6 Rollen" in body and "Ab 12 Jahren" in body
+    app.button(key="filter_text__reset").click().run()
+    assert not app.exception
+    assert not {"suggested_min_age_to", "keywords", "has_role_book"}.intersection(app.query_params)
 
 
 @pytest.mark.parametrize("kind", ["organization", "production"])

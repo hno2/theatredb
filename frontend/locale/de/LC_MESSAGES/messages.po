@@ -10,6 +10,102 @@ msgstr ""
 "Language: de\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
+msgid "at least {count}"
+msgstr "ab {count}"
+
+msgid "up to {count}"
+msgstr "bis {count}"
+
+msgid "{count} roles"
+msgstr "{count} Rollen"
+
+msgid "Ages {age}+"
+msgstr "Ab {age} Jahren"
+
+msgid "Locations"
+msgstr "Standorte"
+
+msgid "Highlighted theatre: {name}"
+msgstr "Hervorgehobenes Theater: {name}"
+
+msgid "Hover or focus a card to highlight its theatre."
+msgstr "Karte mit Maus oder Tastatur fokussieren, um das Theater hervorzuheben."
+
+msgid "Premiere status"
+msgstr "Premierenstatus"
+
+msgid "Past / undated"
+msgstr "Früher / undatiert"
+
+msgid "All recorded theatres, independent of list filters."
+msgstr "Alle erfassten Theater, unabhängig von den Listenfiltern."
+
+msgid "Reset filters"
+msgstr "Filter zurücksetzen"
+
+msgid "Load more"
+msgstr "Mehr laden"
+
+msgid "Showing {shown} of {total} productions"
+msgstr "{shown} von {total} Produktionen"
+
+msgid "No productions for these filters."
+msgstr "Keine Produktionen für diese Filter."
+
+msgid "Theatres with recorded productions of this work"
+msgstr "Theater mit erfassten Inszenierungen dieses Werks"
+
+msgid "{mapped} of {total} theatres located. Includes past productions, not a current schedule."
+msgstr "{mapped} von {total} Theatern auf der Karte. Auch frühere Produktionen, kein aktueller Spielplan."
+
+msgid "No theatre coordinates recorded yet."
+msgstr "Noch keine Theaterkoordinaten hinterlegt."
+
+msgid "Theatre locations, not confirmed performance venues."
+msgstr "Theaterstandorte, keine bestätigten Aufführungsorte."
+
+msgid "Total roles"
+msgstr "Rollen gesamt"
+
+msgid "Women"
+msgstr "Frauen"
+
+msgid "Men"
+msgstr "Männer"
+
+msgid "Cast requirements"
+msgstr "Besetzung"
+
+msgid "Rights & material"
+msgstr "Rechte & Material"
+
+msgid "Available for school / amateur theatre"
+msgstr "Für Schul- / Amateurtheater verfügbar"
+
+msgid "Novel / film material"
+msgstr "Roman- / Filmstoff"
+
+msgid "Released for UDSE"
+msgstr "Für UDSE freigegeben"
+
+msgid "Role book available"
+msgstr "Rollenbuch vorhanden"
+
+msgid "Foreign rights"
+msgstr "Auslandsrechte"
+
+msgid "School / amateur theatre"
+msgstr "Schul- / Amateurtheater"
+
+msgid "Translations"
+msgstr "Übersetzungen"
+
+msgid "Yes"
+msgstr "Ja"
+
+msgid "No"
+msgstr "Nein"
+
 msgid "Keep your watchlist, stars and lists?"
 msgstr "Merkliste, Sterne und Listen behalten?"
 

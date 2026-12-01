@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo
 
 import streamlit as st
-from sqlalchemy import JSON, String, cast, or_
+from sqlalchemy import JSON, String, cast, false, or_
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import SQLModel, col, select
@@ -26,7 +26,7 @@ CATEGORY_FIELDS: dict[type[SQLModel], set[str]] = {
     Person: {"type", "nationality"},
     Organization: {"type", "tags", "address_locality", "address_country", "region"},
     Production: {"tags"},
-    Text: {"genre", "languages"},
+    Text: {"genre", "languages", "keywords", "genre_labels"},
     Award: {"country"},
 }
 MAX_FILTER_OPTIONS = 200
@@ -76,13 +76,13 @@ def _number_range(column: Any, low: float | None, high: float | None) -> list[Sq
 
 def _render_range(field: _FieldUI, key: str, *, years: bool, shareable: bool) -> tuple[Any, Any]:
     low, high = st.columns(2)
-    step = 1 if years or field.kind == "int" else 0.1
+    step = 1 if years or field.kind in {"int", "cast_range"} else 0.1
     suffix = " (Jahr)" if years else ""
     bind = "query-params" if shareable else None
     return (
         low.number_input(
             f"{field.label} von{suffix}",
-            min_value=1 if years else None,
+            min_value=1 if years else 0 if field.kind == "cast_range" else None,
             max_value=9998 if years else None,
             value=None,
             step=step,
@@ -91,7 +91,7 @@ def _render_range(field: _FieldUI, key: str, *, years: bool, shareable: bool) ->
         ),
         high.number_input(
             f"{field.label} bis{suffix}",
-            min_value=1 if years else None,
+            min_value=1 if years else 0 if field.kind == "cast_range" else None,
             max_value=9998 if years else None,
             value=None,
             step=step,
@@ -115,10 +115,29 @@ def _render_facet_filter(field: _FieldUI, key: str, bind: Any) -> tuple[list[Sql
     return facet_filters({field.name: selected}), [labels.get(code, code) for code in selected] or None
 
 
+def _render_cast_filter(field: _FieldUI, key: str, *, shareable: bool) -> tuple[list[SqlFilter], Any]:
+    low, high = _render_range(field, key, years=False, shareable=shareable)
+    if low is None and high is None:
+        return [], None
+    lower = col(getattr(Text, f"{field.name}_min"))
+    upper = col(getattr(Text, f"{field.name}_max"))
+    clauses = [or_(lower.is_not(None), upper.is_not(None))]
+    if low is not None:
+        clauses.append(or_(upper.is_(None), upper >= low))
+    if high is not None:
+        clauses.append(or_(lower.is_(None), lower <= high))
+    if low is not None and high is not None and low > high:
+        st.error("Die Untergrenze darf nicht über der Obergrenze liegen.")
+        clauses.append(false())
+    return clauses, [low, high]
+
+
 def _render_field_filter(
     model_cls: type[SQLModel], field: _FieldUI, key: str, *, shareable: bool
 ) -> tuple[list[SqlFilter], Any]:
     bind = "query-params" if shareable else None
+    if model_cls is Text and field.kind == "cast_range":
+        return _render_cast_filter(field, key, shareable=shareable)
     column = getattr(model_cls, field.name, None)
     if column is None or not hasattr(column, "type") or field.kind == "uuid":
         return [], None
@@ -297,10 +316,14 @@ def render_filter_section(
             clauses.extend(field_clauses)
             if value is not None:
                 values[field.label] = value
-                if isinstance(value, list) and field.kind in {"domain_date", "datetime", "int", "float"}:
+                if isinstance(value, list) and field.kind in {"domain_date", "datetime", "int", "float", "cast_range"}:
                     defaults.update({f"{field_key}_from": None, f"{field_key}_to": None})
                 else:
                     defaults[field_key] = [] if isinstance(value, list) else "" if isinstance(value, str) else None
+        if any(field.kind == "cast_range" for field in fields):
+            st.caption(
+                "Besetzung: zeigt überlappende Rollenbereiche. Stücke ohne Besetzungsangabe bleiben ausgeblendet."
+            )
         if shareable and model_cls is Production:
             exclude_planned = st.toggle(
                 "Geplante Premieren ausblenden",

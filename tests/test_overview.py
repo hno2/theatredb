@@ -60,6 +60,10 @@ def test_map_supports_single_shared_and_multiple_locations(positions: list[tuple
     layer = deck["layers"][0]
     assert layer["id"] == "theaters"
     assert layer["pickable"] is True
+    assert layer["radiusUnits"] == "meters"
+    assert layer["lineWidthUnits"] == "pixels"
+    assert layer["radiusMinPixels"] == 5
+    assert layer["radiusMaxPixels"] == 14
     assert {row["id"] for row in layer["data"]} == set(data["id"])
     assert len(layer["data"]) == len(positions)
 

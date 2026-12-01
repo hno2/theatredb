@@ -63,6 +63,12 @@ _PRODUCTION_CARD_CSS = """
     padding: .1rem .35rem; font-size: .8rem;
     background: color-mix(in srgb, currentColor 8%, transparent);
 }
+.production-card-premiere {
+    display: inline-block; padding: .1rem .5rem; border-radius: 999px; font-size: .85rem;
+    background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.production-card-premiere.blue { color: #2464be; background: #2464be20; }
+.production-card-premiere.green { color: #1d5c4a; background: #1d5c4a20; }
 </style>
 """
 
@@ -273,15 +279,33 @@ def render_location(data: dict) -> None:
         st.write(data["description"])
 
 
+def production_card_heading(label: str, production_id: str) -> str:
+    """Reuse the stretched production link and chevron in compact staging cards."""
+    title = entity_anchor(label, "production", production_id, path="detail")
+    return (
+        f'<div class="production-card-title"><h4>{title}</h4>'
+        '<span class="production-card-chevron" aria-hidden="true">&#8250;</span></div>'
+    )
+
+
+def render_production_card_content(production_id: str, content: str, tags: list[str] | None = None) -> None:
+    """Share card styling and personal controls across production previews."""
+    with st.container(key=f"production-card-{production_id}"):
+        st.html(_PRODUCTION_CARD_CSS + content)
+        with st.container(
+            horizontal=True, vertical_alignment="center", horizontal_alignment="left" if tags else "right"
+        ):
+            if tags:
+                badges = "".join(f"<span>{escape(tag)}</span>" for tag in dict.fromkeys(tags))
+                st.html(f'<div class="production-card-tags">{badges}</div>')
+            render_card_actions(production_id)
+
+
 def render_production_card(production: dict, *, compact: bool = False, show_organization: bool = True) -> None:
     """Make the card a detail link while keeping theatre links independently usable."""
-    title = entity_anchor(production["name"], "production", str(production["id"]), path="detail")
     parts = [
         '<article class="production-card">',
-        (
-            f'<div class="production-card-title"><h4>{title}</h4>'
-            '<span class="production-card-chevron" aria-hidden="true">&#8250;</span></div>'
-        ),
+        production_card_heading(production["name"], str(production["id"])),
     ]
     organization = production.get("organization") or {}
     if organization and show_organization:
@@ -296,16 +320,7 @@ def render_production_card(production: dict, *, compact: bool = False, show_orga
         reviews = "".join(f'<p class="production-card-copy">{escape(critic)}</p>' for critic in critics)
         parts.append(f"<details><summary>Kritiken</summary>{reviews}</details>")
     parts.append("</article>")
-    with st.container(key=f"production-card-{production['id']}"):
-        st.html(_PRODUCTION_CARD_CSS + "".join(parts))
-        tags = production.get("tags")
-        with st.container(
-            horizontal=True, vertical_alignment="center", horizontal_alignment="left" if tags else "right"
-        ):
-            if tags:
-                badges = "".join(f"<span>{escape(tag)}</span>" for tag in dict.fromkeys(tags))
-                st.html(f'<div class="production-card-tags">{badges}</div>')
-            render_card_actions(production["id"])
+    render_production_card_content(str(production["id"]), "".join(parts), production.get("tags"))
 
 
 def _production_summary_html(production: dict) -> list[str]:

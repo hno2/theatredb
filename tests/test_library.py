@@ -153,7 +153,7 @@ def test_stagings_cover_family_and_label_premieres(session):
     original = Text(title="Original")
     translation = Text(title="Übersetzung")
     based_on = Text(title="Nach Motiven")
-    theatre = Organization(name="Schauspiel", address_locality="Köln")
+    theatre = Organization(name="Schauspiel", address_locality="Köln", latitude=0, longitude=0)
     session.add_all([original, translation, based_on, theatre])
     session.flush()
     session.add_all(
@@ -180,6 +180,10 @@ def test_stagings_cover_family_and_label_premieres(session):
         ("Undated", "unknown"),
     ]
     assert rows[0]["theatre"] == "Schauspiel"
+    assert rows[0]["organization_id"] == theatre.id
+    assert (rows[0]["latitude"], rows[0]["longitude"]) == (0, 0)
+    assert rows[-1]["organization_id"] is None
+    assert rows[-1]["latitude"] is None
 
 
 def test_merge_target_coalesces_without_losing_private_data(session):

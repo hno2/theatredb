@@ -335,9 +335,7 @@ def get_production_taxonomy(production_id: str) -> list[dict[str, Any]]:
         return production_tags(session, UUID(production_id))
 
 
-def _text_snapshot(text: Text | None) -> dict[str, Any] | None:
-    if text is None:
-        return None
+def _text_snapshot(text: Text) -> dict[str, Any]:
     contributions = [
         {**_snapshot(contribution), "person": _snapshot(contribution.person)} for contribution in text.contributions
     ]
@@ -373,7 +371,7 @@ def get_people_productions(person_ids: list[str]) -> list[dict[str, Any]]:
                     {**_snapshot(membership), "person": _snapshot(membership.person)}
                     for membership in production.memberships
                 ],
-                "text": _text_snapshot(production.text),
+                "text": _text_snapshot(production.text) if production.text else None,
             }
             for production in productions
         ]
@@ -416,7 +414,7 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False) -> 
                     {**_snapshot(membership), "person": _snapshot(membership.person)}
                     for membership in production.memberships
                 ],
-                "text": _text_snapshot(production.text),
+                "text": _text_snapshot(production.text) if production.text else None,
             }
             for production in organization.productions
         ]
@@ -508,15 +506,25 @@ def catalog_page(
     )
     with get_session() as session:
         total = session.exec(select(func.count()).select_from(matches)).one()
-        rows = session.exec(
+        page = (
             select(model, production_count)
             .join(matches, entity_id == matches.c.id)
             .outerjoin(counts, entity_id == counts.c.owner)
             .order_by(*ordering)
             .limit(limit)
             .offset(offset)
-        ).all()
-        return [_public_snapshot(row) | {"production_count": count} for row, count in rows], total
+        )
+        if model is Text:
+            page = page.options(
+                selectinload(cast(InstrumentedAttribute, Text.contributions)).selectinload(
+                    cast(InstrumentedAttribute, TextContribution.person)
+                )
+            )
+        rows = session.exec(page).all()
+        return [
+            (_text_snapshot(row) if isinstance(row, Text) else _public_snapshot(row)) | {"production_count": count}
+            for row, count in rows
+        ], total
 
 
 def catalog_summary(model: CatalogModel, search: str, filters: Sequence[ColumnElement[bool]]) -> list[tuple[str, int]]:

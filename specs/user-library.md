@@ -48,6 +48,44 @@ is still playing a production. The first release must not say otherwise.
 Section 6 defines the separate, evidence-backed performance extension needed
 before promising actual future show dates.
 
+### Public text browsing
+
+Text details put linked authors below the title and show the recorded cast
+ranges, age recommendation, notes, keywords, and rights/material information.
+Missing bounds stay open; unknown rights flags are not rendered as “No”.
+Production rows show the premiere date as an inline, status-colored pill.
+Staging cards reuse production-overview card styling, chevrons, and personal
+controls (including “seen” for signed-in users). Theatre/city is the heading;
+the production title appears only when it differs from the text title, or when
+no theatre is recorded. The premiere pill sits beneath it.
+The list initially shows 10 productions; “Load more” adds 10. Shared compact
+filters cover premiere status, theatre, and city; shared sorting supports title
+and premiere date, with undated entries last. Changing filters or sorting resets
+the list to 10.
+The adjacent map deduplicates theatres across the work family and reports
+coordinate coverage, independent of list filters and pagination. Upcoming
+premieres are blue, recent premieres green, and older/undated productions gray.
+Recent uses the existing 180-day premiere window, not a confirmed current run.
+For theatres with several productions, upcoming takes precedence over recent,
+then archive. These are organization locations, not verified performance
+venues or evidence of current runs; productions without coordinates stay listed.
+Hovering or keyboard-focusing a card temporarily highlights its theatre in gold
+with a larger marker (7 → 11 pixel radius); leaving shrinks it back. Markers
+keep a constant on-screen size and a thin one-pixel border.
+Newer premieres draw above older or undated ones; the highlighted theatre
+always draws on top. Shared theatre markers use the newest premiere within
+their highest-priority status.
+Leaving restores the premiere-status color. A small CCv2
+event bridge targets app-owned card keys and reruns only the staging fragment;
+list filters and pagination still do not restrict the map.
+
+Text catalogue cards include authors, cast/age badges, and an inline production
+count. Shareable filters cover cast ranges (total, women, men), minimum age,
+keywords, genre labels, and nullable rights/material flags. Cast filters match
+overlapping recorded ranges, include known open-ended ranges, and exclude wholly
+unknown cast counts. Reset clears both bounds. Production counts still refer to
+the exact text version, while the detail page includes its work family.
+
 ## 2. Existing code and required reach
 
 | Existing resource | Reuse or necessary change |

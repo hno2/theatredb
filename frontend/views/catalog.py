@@ -26,6 +26,7 @@ from frontend.management.uifactory import _FieldUI
 from frontend.views.helpers import entity_anchor, entity_link, render_tags, theatre_city
 from frontend.views.organization import parse_date, render_production_card
 from frontend.views.settings import verified_only
+from frontend.views.text import author_links, text_badges
 
 PAGE_SIZE = 12
 UPCOMING_PAGE_SIZE = 6
@@ -85,6 +86,17 @@ CATALOGS: dict[str, tuple[CatalogModel, str, str, str, list[_FieldUI]]] = {
             _FieldUI("genre", "Gattung", "str", True, options=list(TEXT_GENRES), option_labels=TEXT_GENRES),
             _FieldUI("languages", "Sprachcode (z. B. de)", "str", True),
             _FieldUI("published", "Veröffentlichung", "domain_date", True),
+            _FieldUI("total_cast", "Besetzung gesamt", "cast_range", True),
+            _FieldUI("women", "Frauenrollen", "cast_range", True),
+            _FieldUI("men", "Männerrollen", "cast_range", True),
+            _FieldUI("suggested_min_age", "Mindestalter", "int", True),
+            _FieldUI("keywords", "Schlagworte", "tags", True),
+            _FieldUI("genre_labels", "Gattungsdetails", "tags", True),
+            _FieldUI("is_free_for_school_amateur_play", "Für Schul- / Amateurtheater verfügbar", "bool", True),
+            _FieldUI("is_novel_or_film_material", "Roman- / Filmstoff", "bool", True),
+            _FieldUI("released_for_udse", "Für UDSE freigegeben", "bool", True),
+            _FieldUI("has_role_book", "Rollenbuch vorhanden", "bool", True),
+            _FieldUI("foreign_rights", "Auslandsrechte", "bool", True),
         ],
     ),
 }
@@ -126,7 +138,25 @@ def _render_entry(kind: str, entry: dict) -> None:
     if kind == "production":
         render_production_card(entry, compact=True)
         return
-    title = entry["title"] if kind == "text" else entry["name"]
+    if kind == "text":
+        with st.container(border=True, gap="small"):
+            with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+                st.markdown(
+                    f"#### {entity_anchor(entry['title'], kind, entry['id'], path='detail')}",
+                    unsafe_allow_html=True,
+                )
+                count = entry["production_count"]
+                st.badge(f"{count} {'Produktion' if count == 1 else 'Produktionen'}", color="gray")
+            if authors := author_links(entry):
+                st.markdown(f"<strong>{' · '.join(authors)}</strong>", unsafe_allow_html=True)
+            genre = entry.get("genre") or ""
+            if metadata := " · ".join(
+                filter(None, (TEXT_GENRES.get(genre, genre), ", ".join(entry.get("languages") or [])))
+            ):
+                st.caption(metadata)
+            render_tags(text_badges(entry))
+        return
+    title = entry["name"]
     st.markdown(entity_anchor(title, kind, entry["id"], path="detail"), unsafe_allow_html=True)
     meta: list[str | None]
     count = entry["production_count"]
@@ -135,9 +165,6 @@ def _render_entry(kind: str, entry: dict) -> None:
         meta.extend((theatre_city(title, entry.get("address_locality")), entry.get("address_country")))
     elif kind == "person":
         meta.extend((entry.get("nationality"), ", ".join(entry.get("type") or [])))
-    else:
-        genre = entry.get("genre") or ""
-        meta.extend((TEXT_GENRES.get(genre, genre), ", ".join(entry.get("languages") or [])))
     st.text(" · ".join(filter(None, meta)), width="stretch")
     if kind == "organization":
         render_tags(entry.get("tags") or [])

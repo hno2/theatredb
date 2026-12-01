@@ -34,7 +34,12 @@ def theatre_city(name: str, city: str | None) -> str:
     city = (city or "").strip()
     normalized_city = normalize("NFC", " ".join(city.split())).casefold()
     normalized_name = normalize("NFC", " ".join(name.split())).casefold()
-    return "" if normalized_city in normalized_name else city
+    adjective = {"münchen": "münchner", "bremen": "bremer", "dresden": "dresdner"}.get(normalized_city)
+    return (
+        ""
+        if normalized_city in normalized_name or (adjective and re.search(rf"\b{adjective}\b", normalized_name))
+        else city
+    )
 
 
 def theatre_label(name: str, city: str | None) -> str:
