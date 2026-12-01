@@ -5,8 +5,9 @@ import asyncio
 import logging
 import uuid
 
-from backend.crawling.queue import TASK_NAME, worker_app
+from backend.crawling.queue import REVIEW_TASK_NAME, TASK_NAME, worker_app
 from backend.crawling.runner import execute
+from backend.reconciliation_jobs import execute_keep_both
 from backend.user_management import init_db
 
 
@@ -14,6 +15,12 @@ from backend.user_management import init_db
 async def crawl(run_id: str) -> None:
     """Execute one source-owned crawl; retries happen at the HTTP layer."""
     await execute(uuid.UUID(run_id))
+
+
+@worker_app().task(name=REVIEW_TASK_NAME)
+async def review_keep_both(case_id: str, revision: str, actor_id: str) -> None:
+    """Apply a queued reconciliation decision without blocking the crawler."""
+    await asyncio.to_thread(execute_keep_both, case_id, revision, actor_id)
 
 
 async def _worker() -> None:

@@ -15,6 +15,7 @@ import procrastinate
 import psycopg
 import pytest
 from aiohttp import web
+from procrastinate.exceptions import ConnectorException
 from psycopg import sql
 from sqlalchemy import Engine, event
 from sqlmodel import Session, SQLModel, create_engine, select
@@ -30,11 +31,14 @@ from backend.models import (
     CrawlRun,
     ImportRun,
     Organization,
+    Person,
     Production,
     ReconciliationCase,
     Source,
     SourceCrawl,
 )
+from backend.reconciliation import preview_case, propose_record, queue_duplicate
+from backend.reconciliation_jobs import enqueue_keep_both, execute_keep_both
 
 
 @pytest.fixture
@@ -576,6 +580,62 @@ def test_postgres_queue_transaction_and_real_worker(postgres, monkeypatch) -> No
     asyncio.run(scenario())
 
 
+def test_postgres_keep_both_queue_and_worker(postgres, monkeypatch) -> None:
+    db, app = postgres
+    with Session(db) as session:
+        left, right = Person(name="Left"), Person(name="Right")
+        session.add_all([left, right])
+        session.commit()
+        left_id, right_id = left.id, right.id
+    case = queue_duplicate("person", left_id, right_id, reason="Different people")
+    revision = preview_case(case.id)["revision"]
+    source, _ = setup_source(db)
+    proposal = propose_record("person", {"name": "Left"}, source_id=source.id, external_id="new")
+    proposal_revision = preview_case(proposal.id)["revision"]
+
+    @app.task(name=queue.REVIEW_TASK_NAME)
+    async def review(case_id: str, revision: str, actor_id: str) -> None:
+        await asyncio.to_thread(execute_keep_both, case_id, revision, actor_id)
+
+    original = queue.enqueue_review
+
+    def fail_after_enqueue(session: Session, case_id: str, revision: str, actor_id: str) -> int:
+        original(session, case_id, revision, actor_id)
+        raise ValueError("rollback queue transaction")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "enqueue_review", fail_after_enqueue)
+        with pytest.raises(ValueError, match="rollback queue"):
+            enqueue_keep_both(str(case.id), revision, "test")
+    with Session(db) as session:
+        stored = session.get(ReconciliationCase, case.id)
+        assert stored is not None and stored.status == "pending"
+    with db.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM procrastinate_jobs").scalar_one() == 0
+    enqueue_keep_both(str(case.id), revision, "test")
+    enqueue_keep_both(str(proposal.id), proposal_revision, "test")
+    with pytest.raises(ValueError, match="nicht mehr offen"):
+        enqueue_keep_both(str(case.id), revision, "test")
+    with Session(db) as session:
+        stored = session.get(ReconciliationCase, case.id)
+        assert stored is not None and stored.status == "processing"
+
+    async def run() -> None:
+        async with app.open_async():
+            await app.run_worker_async(wait=False, install_signal_handlers=False)
+
+    asyncio.run(run())
+    with Session(db) as session:
+        stored = session.get(ReconciliationCase, case.id)
+        assert stored is not None and stored.status == "rejected"
+        assert session.get(Person, left_id) is not None
+        assert session.get(Person, right_id) is not None
+        created = session.get(ReconciliationCase, proposal.id)
+        assert created is not None and created.status == "approved"
+        assert created.target_id not in {left_id, right_id}
+        assert len(session.exec(select(Person)).all()) == 3
+
+
 def test_postgres_concurrent_start_has_exactly_one_job(postgres) -> None:
     db, _ = postgres
     source, _ = setup_source(db)
@@ -658,3 +718,30 @@ def test_existing_queue_missing_worker_function_requires_migration(postgres) -> 
         ensure_queue_schema(db)
     with db.connect() as connection:
         assert connection.exec_driver_sql("SELECT count(*) FROM procrastinate_jobs").scalar_one() == 0
+
+
+def test_existing_queue_missing_defer_function_requires_migration(postgres) -> None:
+    db, _ = postgres
+    with db.begin() as connection:
+        connection.exec_driver_sql("DROP FUNCTION procrastinate_defer_jobs_v2(procrastinate_job_to_defer_v2[])")
+    with pytest.raises(RuntimeError, match="existing queue data was not modified"):
+        ensure_queue_schema(db)
+    with db.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM procrastinate_jobs").scalar_one() == 0
+
+
+def test_outdated_queue_error_is_actionable(db, monkeypatch) -> None:
+    class Deferrer:
+        def defer(self, **kwargs: object) -> None:
+            raise ConnectorException from psycopg.errors.UndefinedObject(
+                'type "procrastinate_job_to_defer_v2[]" does not exist'
+            )
+
+    class QueueApp:
+        def configure_task(self, *args: object, **kwargs: object) -> Deferrer:
+            return Deferrer()
+
+    monkeypatch.setattr(queue, "app", QueueApp)
+    monkeypatch.setattr(queue, "_connection", lambda session: None)
+    with Session(db) as session, pytest.raises(ValueError, match="Queue-Schema veraltet"):
+        queue.enqueue_review(session, str(uuid.uuid4()), "revision", "editor")

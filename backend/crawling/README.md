@@ -27,6 +27,12 @@ View worker logs with `docker compose logs -f crawl-worker`. App and worker
 initialize the PostgreSQL queue schema automatically. SQLite is supported for
 tests only.
 
+Existing queue schemas are not automatically upgraded. When upgrading to
+Procrastinate 3.12, apply its packaged `03.12.00` pre-migrations in order;
+the index migration must run outside a transaction. The post-migrations remove
+older APIs and must wait until all old workers and clients have stopped.
+Restart the worker after upgrading. Existing queued jobs must be preserved.
+
 ## Configure
 
 - **Theater (YAML):** use a bundled scraper config and select an existing theatre.

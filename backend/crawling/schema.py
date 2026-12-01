@@ -18,13 +18,18 @@ def ensure_queue_schema(engine: Engine) -> None:
         connection.execute(
             text("SELECT pg_advisory_xact_lock(hashtext(current_database()), hashtext('theaterdb.queue-schema'))")
         )
-        jobs, workers, prune = connection.execute(
+        jobs, workers, prune, defer_type, defer_function, lock_mode = connection.execute(
             text(
                 "SELECT to_regclass('procrastinate_jobs'), to_regclass('procrastinate_workers'), "
-                "to_regprocedure('procrastinate_prune_stalled_workers_v1(double precision)')"
+                "to_regprocedure('procrastinate_prune_stalled_workers_v1(double precision)'), "
+                "to_regtype('procrastinate_job_to_defer_v2'), "
+                "EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = current_schema()::regnamespace "
+                "AND proname = 'procrastinate_defer_jobs_v2'), "
+                "EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+                "AND table_name = 'procrastinate_jobs' AND column_name = 'lock_mode')"
             )
         ).one()
-        if jobs and workers and prune:
+        if jobs and workers and prune and defer_type and defer_function and lock_mode:
             return
         existing = connection.execute(
             text(

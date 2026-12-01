@@ -4,12 +4,14 @@ from functools import lru_cache
 
 import procrastinate
 import psycopg
+from procrastinate.exceptions import ConnectorException
 from sqlmodel import Session
 
 from backend.models import CrawlRun
 from backend.user_management import DATABASE_URL
 
 TASK_NAME = "theaterdb.crawl"
+REVIEW_TASK_NAME = "theaterdb.review_keep_both"
 
 
 @lru_cache(maxsize=1)
@@ -44,6 +46,24 @@ def enqueue(session: Session, run: CrawlRun) -> int:
         )
         .defer(run_id=str(run.id))
     )
+
+
+def enqueue_review(session: Session, case_id: str, revision: str, actor_id: str) -> int:
+    """Queue a review decision in the same transaction as its processing status."""
+    try:
+        return (
+            app()
+            .configure_task(REVIEW_TASK_NAME, connection=_connection(session), queueing_lock=f"review:{case_id}")
+            .defer(case_id=case_id, revision=revision, actor_id=actor_id)
+        )
+    except ConnectorException as exc:
+        if isinstance(exc.__cause__, psycopg.errors.UndefinedObject) and "procrastinate_job_to_defer_v2" in str(
+            exc.__cause__
+        ):
+            raise ValueError(
+                "Queue-Schema veraltet: Procrastinate-3.12-Migrationen ausführen und Worker neu starten."
+            ) from exc
+        raise
 
 
 def cancel(session: Session, job_id: int) -> None:
