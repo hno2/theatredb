@@ -7,11 +7,99 @@ ambiguous matches wait for review. See the [crawler guide](../crawling/README.md
 for managed background crawls. Import behavior and data guarantees are in the
 [product specification](../../specs/specification.md).
 
-All downloaders (DTVer, Theapolis, Rowohlt, configurable theatres) and
+All downloaders (BNN, DTVer, Theapolis, Rowohlt, configurable theatres) and
 managed crawls share one HTTP transport, `backend.crawling.http.Fetcher`:
 same-origin checks on every redirect, request spacing, 5 MiB bodies,
 Content-Type checks and 429/5xx/timeout retries honoring `Retry-After`.
 `parallel()` there is the shared ordered worker pool. Parsers stay per site.
+
+## BNN articles (authorized local use only)
+
+Use this downloader only with BNN's permission to download and retain article
+texts. It makes no AI calls and does not publish articles in the frontend.
+Search hits include announcements, interviews and unrelated news: imported
+`Critique` rows have `is_review = NULL` until a later review/classification step.
+The decision model is deliberately deferred.
+
+### Export login cookies
+
+The Python downloader cannot automatically use your main browser's login.
+Do not paste passwords, tokens or cookies into chat.
+
+1. In Chrome/Chromium or Firefox, sign in at `https://bnn.de` and verify that
+   an article opens in full. If using Safari, sign in with one of those browsers
+   for this export.
+2. Use a cookie exporter you trust that operates locally and supports
+   **Netscape cookies.txt** format, including **HttpOnly** and session cookies.
+   Grant access only to BNN; export the current site's cookies, not all sites.
+   JavaScript `document.cookie` is insufficient because it omits HttpOnly cookies.
+3. Save the export as `data/private/bnn/cookies.txt`, inside the gitignored
+   `data/` directory, then restrict access:
+
+   ```bash
+   chmod 600 data/private/bnn/cookies.txt
+   ```
+
+Treat this file like a password. Do not commit, upload or share it. The downloader
+loads only cookies for `bnn.de`/`.bnn.de`, sends requests only to `https://bnn.de`,
+and refuses redirects elsewhere. Export fresh cookies if access expires.
+It never copies cookies into snapshots, logs, the database or crawler config.
+
+### Download and import
+
+Start with a bounded check, then run without `--limit`:
+
+```bash
+uv run python -m backend.ingestion.bnn download \
+  --cookies data/private/bnn/cookies.txt --limit 3
+uv run python -m backend.ingestion.bnn download \
+  --cookies data/private/bnn/cookies.txt
+uv run python -m backend.ingestion.bnn import
+```
+
+Default queries: `theater`, `konzert`, `oper`, `musical`, `ballett`, `tanz`,
+`rezension`, `kritik`. They cover all dates exposed by search. Repeat `--query`
+to replace that set, for example `--query schauspiel --query operette`.
+Listing pages and articles are fetched concurrently (`--concurrency`, default 4)
+with requests at least 0.25 s apart. Saved articles are found by filename and
+not re-read. Pagination follows BNN's
+reported result count, including offsets beyond its visible 500-result pager.
+Repeated/missing pages, changing totals, HTTP errors and paywalls stop the run
+explicitly after shared transport retries; teasers are never accepted as complete articles. Like the other
+downloaders, BNN uses `download`, `parse_listing`, `parse_detail` and a private
+`_Fetcher`; download shows one tqdm bar per query, import one for all articles.
+
+Articles are atomically saved per BNN ID in `data/staged/bnn/articles/`.
+Rerunning reuses validated existing snapshots and deduplicates overlapping
+queries. Existing files are not refreshed; remove a specific article snapshot
+if it must be downloaded again. `--directory` overrides the staging directory
+for every command. `manifest.json` records completed queries; `complete` stays
+false for bounded or interrupted runs. Picture galleries have no article text;
+they are skipped and listed under `skipped`. Even a complete run means **complete for
+those search queries**, not a guarantee of every relevant article in BNN's
+archive. Search omissions and content changes during a long run remain possible.
+
+Download never writes domain records. Explicit `import` validates all article
+files first, applies the normal database migrations, then imports in one
+transaction using existing audited writes.
+Reimports update by BNN article ID without duplicates, preserving classification.
+The critique model retains source, canonical URL, title/subtitle, lead, full body
+(Markdown: headings, emphasis, lists, quotes; no links or images),
+author names, publication/modification/download timestamps (UTC), section,
+keywords and source metadata. Critiques are separate from dramatic works and
+user-written library reviews; no production/person links are guessed.
+
+For an unlocked article saved as HTML, extraction works offline:
+
+```bash
+uv run python -m backend.ingestion.bnn page --html "/path/to/saved-article.html"
+```
+
+Only article paragraphs, intermediate headings and text lists/quotes are kept;
+photos/captions, embedded media, ads, related stories and BNN AI summaries are
+excluded. The introduction is retained separately as `description`. Cookie-based
+HTTP access must still be verified with a fresh local export; a saved browser
+page alone cannot verify authentication transport.
 
 ## Scrape a theatre
 

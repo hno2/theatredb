@@ -122,6 +122,32 @@ class Source(SQLModel, table=True):
     )
 
 
+class Critique(SQLModel, table=True):
+    """Locally licensed press articles; NULL is_review means not yet classified."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    source_id: uuid.UUID = Field(foreign_key="source.id", index=True)
+    external_id: str
+    url: str
+    title: str
+    subtitle: str | None = None
+    description: str | None = Field(default=None, sa_type=SQLText)
+    authors: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    published_at: dt.datetime = Field(sa_type=DateTime(timezone=True), index=True)
+    modified_at: dt.datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+    downloaded_at: dt.datetime = Field(sa_type=DateTime(timezone=True))
+    body: str = Field(sa_type=SQLText)
+    section: str | None = None
+    keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    source_metadata: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    is_review: bool | None = None
+
+    __table_args__ = (
+        UniqueConstraint("source_id", "external_id"),
+        UniqueConstraint("source_id", "url"),
+    )
+
+
 class SourceCrawl(SQLModel, table=True):
     """One validated, source-owned crawler definition; absent for non-web sources."""
 

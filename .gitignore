@@ -251,3 +251,4 @@ Temporary Items
 # iCloud generated files
 *.icloud
 data/
+/example-bnn/
