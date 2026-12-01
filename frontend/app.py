@@ -41,6 +41,12 @@ pages = {
         ),
         st.Page("views/catalog_people.py", title=_("People"), icon=":material/person:", url_path="personen"),
         st.Page("views/catalog_texts.py", title=_("Texts"), icon=":material/menu_book:", url_path="texte"),
+        st.Page(
+            "views/statistics.py",
+            title=_("Statistics"),
+            icon=":material/bar_chart:",
+            url_path="statistiken",
+        ),
         st.Page("views/collection.py", title=_("My collection"), icon=":material/bookmarks:", url_path="sammlung"),
         st.Page("views/detail.py", title=_("Details"), url_path="detail", visibility="hidden"),
     ],

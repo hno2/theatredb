@@ -28,6 +28,13 @@ Short record of current design choices and constraints.
 
 ## Performance and UI
 
+- Put catalogue search and direct-to-detail suggestions before borderless filters.
+  Keep entity IDs in suggestions, including alternative text titles and duplicate names.
+- Show productions as bordered, fully clickable cards with linked headings and a
+  right chevron. Keep theatre links independent and append missing cities inline.
+  Group upcoming premieres by Berlin calendar date in responsive three-column grids;
+  load six more at a time without repeating previewed entries in the main catalogue.
+- Keep catalogue charts on the public statistics page, independent of catalogue filters.
 - Batch text-family roots and joined credits; build graphs per request rather
   than keeping a stale global ORM cache.
 - Use `jsonschema` Draft 2020-12 for AI JSON, local references only, and reject

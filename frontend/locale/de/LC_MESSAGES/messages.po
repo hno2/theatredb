@@ -37,6 +37,9 @@ msgstr "Personen"
 msgid "Texts"
 msgstr "Texte"
 
+msgid "Statistics"
+msgstr "Statistiken"
+
 msgid "My collection"
 msgstr "Meine Sammlung"
 
