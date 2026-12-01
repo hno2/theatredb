@@ -21,6 +21,7 @@ from backend.models import (
     SourceRecord,
     Text,
     TextContribution,
+    TextTitle,
 )
 from backend.reconciliation import canonical_url, normalize, resolve_id, stable_digest
 from backend.texts import TRANSLATION_SOURCE_REVIEW, CreditPeople, family_roots, fill_text_metadata, resolve_staged_text
@@ -32,8 +33,9 @@ PUBLISHERS = {
     "Felix Bloch Erben": "https://www.felix-bloch-erben.de/",
     "Henschel": "https://www.henschel-schauspiel.de/",
     "Verlag der Autoren": "https://www.verlagderautoren.de/",
+    "Deutscher Theaterverlag": "https://www.dtver.de/",
 }
-_PUBLISHER_ALIASES = {"sfischer": "S. Fischer", "vda": "Verlag der Autoren"}
+_PUBLISHER_ALIASES = {"sfischer": "S. Fischer", "vda": "Verlag der Autoren", "dtver": "Deutscher Theaterverlag"}
 _FIELD_ALIASES = {
     "titel": "title",
     "originaltitel": "original_title",
@@ -58,6 +60,7 @@ class PublisherText(StagedText):
     url: HttpURL
     external_id: NonEmptyText | None = None
     world_premiere: NonEmptyText | None = None
+    review_reason: NonEmptyText | None = None
     source_metadata: dict = Field(default_factory=dict)
 
 
@@ -304,6 +307,41 @@ def _recheck_translation(session: Session, case: ReconciliationCase) -> Text | R
     return target
 
 
+def _requested_review(
+    session: Session, source: Source, record: PublisherText, metadata: dict, stored: SourceRecord | None
+) -> Text | ReconciliationCase:
+    if record.review_reason is None:
+        raise ValueError("Publisher review requires a reason")
+    key = "publisher_text:" + stable_digest(
+        [str(source.id), record.external_id or record.url, metadata, record.review_reason]
+    )
+    case = session.exec(select(ReconciliationCase).where(ReconciliationCase.key == key)).first()
+    if case is None:
+        candidate_ids = (
+            [resolve_id(session, EntityType.TEXT, stored.entity_id)]
+            if stored is not None
+            else session.exec(select(TextTitle.text_id).where(TextTitle.normalized == normalize(record.title))).all()
+        )
+        case = ReconciliationCase(
+            key=key,
+            entity_type=EntityType.TEXT,
+            operation="link_text",
+            source_id=source.id,
+            record_key=record.external_id or canonical_url(record.url),
+            incoming=metadata,
+            context={"candidate_ids": sorted({str(identifier) for identifier in candidate_ids})},
+            reason=record.review_reason,
+        )
+        session.add(case)
+        session.flush()
+    if case.status == "approved" and case.target_id is not None:
+        target = session.get(Text, resolve_id(session, EntityType.TEXT, case.target_id))
+        if target is None:
+            raise ValueError("Approved publisher review points to a missing text")
+        return target
+    return case
+
+
 def ingest_text_metadata(
     session: Session, source_name: str, records: Sequence[Mapping[str, object]], *, progress: tqdm | None = None
 ) -> list[Text | ReconciliationCase]:
@@ -324,14 +362,19 @@ def ingest_text_metadata(
         people.review_cases.clear()
         observation = record.model_dump(mode="json", exclude_none=True)
         metadata = record.model_dump(
-            mode="json", exclude={"url", "external_id", "world_premiere", "source_metadata"}, exclude_none=True
+            mode="json",
+            exclude={"url", "external_id", "world_premiere", "source_metadata", "review_reason"},
+            exclude_none=True,
         )
         stored = _source_record(session, source.id, record)
-        result = (
-            _replay(session, source, stored, metadata, people)
-            if stored is not None
-            else resolve_staged_text(session, metadata, people=people)
-        )
+        if record.review_reason:
+            result = _requested_review(session, source, record, metadata, stored)
+        else:
+            result = (
+                _replay(session, source, stored, metadata, people)
+                if stored is not None
+                else resolve_staged_text(session, metadata, people=people)
+            )
         if isinstance(result, ReconciliationCase):
             result.source_id = result.source_id or source.id
             observations = result.context.get("publisher_observations", [])

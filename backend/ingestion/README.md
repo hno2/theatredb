@@ -7,7 +7,7 @@ ambiguous matches wait for review. See the [crawler guide](../crawling/README.md
 for managed background crawls. Import behavior and data guarantees are in the
 [product specification](../../specs/specification.md).
 
-All downloaders (Theapolis, Rowohlt, configurable theatres) and
+All downloaders (DTVer, Theapolis, Rowohlt, configurable theatres) and
 managed crawls share one HTTP transport, `backend.crawling.http.Fetcher`:
 same-origin checks on every redirect, request spacing, 5 MiB bodies,
 Content-Type checks and 429/5xx/timeout retries honoring `Retry-After`.
@@ -135,7 +135,8 @@ imports a list of normalized text metadata dictionaries with a required `url`
 and optional publisher `external_id`. The caller commits the transaction, including
 the import-history record used by the admin overview.
 The source registry covers **theatertexte.de**, **Rowohlt**, **S. Fischer**,
-**Felix Bloch Erben**, **Henschel**, and **Verlag der Autoren** (`VdA`).
+**Felix Bloch Erben**, **Henschel**, **Verlag der Autoren** (`VdA`), and
+**Deutscher Theaterverlag** (`dtver`).
 Source URLs are retained in `EntitySource`; full observations, including `UA`,
 are retained in `SourceRecord`. Ambiguous observations are retained on the
 text-link review case instead.
@@ -146,6 +147,9 @@ contains `source_id`. The single-observation helper is
 Reimports resolve publisher identity before matching titles. Changed nonempty text
 metadata queues review without creating a duplicate or overwriting canonical text
 fields; known identities only fill missing fields and credits automatically.
+An optional `review_reason` explicitly holds an observation for text-link review
+before matching or creating texts, including on reimport. Its complete source
+metadata stays on the review case; an approved decision remains idempotent.
 
 New publisher observations reuse exactly one normalized title (including title
 variants) and complete author-set match automatically. Partial author matches,
@@ -274,6 +278,94 @@ films can match); novel/film material catalogue entries without an explicit
 adaptation are source texts, not invented stage versions. Other editor labels
 stay editor credits. Unstructured “nach” mentions remain in the observation
 rather than creating speculative lineage.
+
+### Deutscher Theaterverlag (DTVer) downloader
+
+```bash
+uv run python -m backend.ingestion.dtver download \
+  --url https://www.dtver.de/de/theater/helges-leben-2830
+uv run python -m backend.ingestion.dtver download --limit 10
+uv run python -m backend.ingestion.dtver download
+uv run python -m backend.ingestion.dtver import
+```
+
+Default output: `data/staged/dtver/catalogue.json`. Override with `download
+--output` / `import --json`. The snapshot contains `texts` (validated
+`PublisherText` observations), `authors`, `categories`, and explicitly
+`unavailable` play/profile URLs. Downloading never
+writes to the database. Import validates the complete snapshot before database
+initialization, then uses the shared publisher resolver in one transaction.
+
+API investigation found no public catalogue/detail API: conventional API routes
+return 404, and the site's JavaScript only advertises an autocomplete endpoint
+disallowed by robots.txt. The downloader therefore reads the public sitemap,
+all theatre categories and their pagination, every author-directory letter,
+play details, and author profiles. Sitemap entries also cover plays outside
+the current category listings. Unique numeric URL suffixes identify plays;
+title slugs and order numbers such as `RO 330` are not identities. Listing
+and sitemap duplicates are fetched once per discovered play ID.
+
+Requests use eight concurrent slots by default (`--concurrency`), a shared
+100 ms minimum start interval (or a longer robots crawl delay), timeouts,
+same-origin redirect validation, and bounded responses. Temporary failures
+and HTTP 429/5xx are retried with logged backoff and `Retry-After` support.
+Category totals must agree with the unique downloaded listing entries.
+Failures leave the previous snapshot untouched; a successful snapshot is
+written atomically with the existing snapshot helper. `--limit` intentionally
+skips complete pagination/directory traversal and downloads only selected plays'
+linked profiles. `--url` fetches one play and its linked profiles, whose work
+lists supply role-labelled credits without a full catalogue crawl.
+Stale play/profile URLs that explicitly return the theatre catalogue or author
+directory are logged and retained under `unavailable`, with their entity types,
+IDs and any listing evidence. They are reported separately and never imported
+as fabricated texts or biographies.
+HTTP failures, unexpected pages and redirects to a different play ID still fail
+the download.
+
+Descriptions and biographies use the existing Markdown extraction; cast
+ranges, explicit zeros, contributors and explicit original titles use the
+existing staged text fields. Do not equate player age groups with recommended
+audience age. Unknown counts and languages stay unknown. Source observations
+retain structured JSON-LD, category/listing summaries and credit lines,
+duration, age groups, SKU, ordering details, rights notes, public links and
+preview-PDF URLs. PDFs and full scripts are **not downloaded**. Biographies,
+profile IDs, links and images are preserved in the snapshot and per-text source
+metadata, not automatically merged into canonical person records. Publisher-
+specific fields need no new database columns.
+
+DTVer distributes works licensed from other publishers. Every observation
+therefore belongs to the **DTVer source**, without inferring an original
+publisher from SKU prefixes or the generic JSON-LD brand (prefix analysis:
+[specs/dtver-order-prefixes.md](../../specs/dtver-order-prefixes.md)). Existing Rowohlt and
+other publisher imports can match through the shared title/complete-author-set/
+translation-credit resolver; DTVer source IDs remain independent.
+
+Detail pages group authors, translators and adapters under the same “Autor”
+heading. Role-labelled listing cards and author work lists disambiguate these
+credits. Explicit original-title fields establish translations; a parenthetical
+`(Original: ...)` in a description is used only with an explicit translator or
+adapter credit, not as evidence that any renamed play is a translation. Explicitly identified
+source titles and source authors establish `based_on` lineage. As in the
+Rowohlt importer, “Von <original>. Bearbeitung von <adapter>” credits the
+original author with the same work, so the adaptation's own title becomes the
+`based_on` title (e.g. Shakespeare's *Hamlet*) and links an existing canonical
+text. A bare “nach <author>” without a source title, unclassified roles and
+inconsistent credits explicitly queue review. Category titles become
+`genre_labels`; “Alter” is player age, not audience age. Raw
+evidence remains available for review, especially for “Theater der Welt”.
+Linked author IDs supply the profile's canonical name while retaining the
+display credit. Initials and shared-surname shorthand are expanded only against
+an unambiguous linked profile; unresolved fragments and unsupported inline role
+annotations require review rather than creating incomplete person names.
+
+No separate language editions were advertised by the inspected live pages or
+sitemap. The downloader retains advertised language links and can enrich
+English descriptions/title variants from an explicitly linked English page
+with the same numeric play ID. Such a localized page is not proof of a separate
+translated text. Only explicit text-language labels/translation credits set
+text language; the HTML interface language and English-looking titles do not.
+Dialect labels remain in category/source metadata rather than being coerced
+to unsupported ISO codes.
 
 ## Theapolis
 
