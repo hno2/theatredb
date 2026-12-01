@@ -224,9 +224,9 @@ def _move_scoped_sources(session: Session, links: list, mappings: list, by_key: 
             row.entity_id = target_id
             surviving_links.add(target_id)
     with session.no_autoflush:
-        session.execute(
+        session.exec(
             update(SourceRecord),
-            [
+            params=[
                 {"id": row.id, "entity_id": redirects[row.entity_id], "payload": payloads.get(row.id, row.payload)}
                 for row in mappings
                 if row.entity_id in redirects
@@ -275,14 +275,14 @@ def _record_merges(session: Session, kind: EntityType, redirects: dict, decision
         else:
             inserted.append(case.model_dump())
     if inserted:
-        session.execute(insert(ReconciliationCase), inserted)
+        session.exec(insert(ReconciliationCase), params=inserted)
     redirect_rows = [
         EntityRedirect(entity_type=kind, old_id=identity, target_id=target).model_dump()
         for identity, target in redirects.items()
         if identity != target
     ]
     if redirect_rows:
-        session.execute(insert(EntityRedirect), redirect_rows)
+        session.exec(insert(EntityRedirect), params=redirect_rows)
 
 
 def _scoped_unsupported(
@@ -382,7 +382,7 @@ def merge_scoped_entities(
     add_scd2_events(
         session, inserted=[], updated=[*updated, *changed_links], deleted=[*deleted, *deleted_links], actor_id=actor_id
     )
-    session.execute(delete(model).where(col(model.id).in_(removed)))
+    session.exec(delete(model).where(col(model.id).in_(removed)))
     return redirects, deferred, conflicting
 
 
@@ -731,7 +731,7 @@ def accept_records(
     for table, rows in ((model, inserted.values()), (SourceRecord, by_key.values()), (EntitySource, sources.values())):
         values = [row.model_dump() for row in rows if row not in session]
         if values:
-            session.execute(insert(table), values)
+            session.exec(insert(table), params=values)
     session.flush()
     add_scd2_events(session, inserted=list(inserted.values()), updated=list(updated.values()), actor_id=actor_id)
     return result, changed
@@ -772,7 +772,7 @@ def add_credits_batch(
             inserted.append(model.model_validate(payload))
             existing.add(key)
     if inserted:
-        session.execute(insert(model), [row.model_dump() for row in inserted])
+        session.exec(insert(model), params=[row.model_dump() for row in inserted])
     session.flush()
     add_scd2_events(session, inserted=inserted, updated=[], actor_id=actor_id)
 

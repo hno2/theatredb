@@ -101,10 +101,11 @@ def complete_json(prompt: str, schema: dict) -> dict:
         content = envelope["choices"][0]["message"]["content"]
         result = json.loads(content, parse_constant=_finite_number, parse_float=_finite_number)
     except HTTPError as exc:
+        exc.close()
         raise AIError(f"AI HTTP error {exc.code}") from exc
     except (URLError, TimeoutError) as exc:
         raise AIError(f"AI request failed: {exc.reason if isinstance(exc, URLError) else 'timeout'}") from exc
-    except (KeyError, IndexError, TypeError, ValueError, UnicodeError) as exc:
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise AIError("AI returned invalid JSON completion") from exc
     if not isinstance(result, dict):
         raise AIError("AI completion must be a JSON object")

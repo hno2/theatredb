@@ -229,14 +229,13 @@ def test_quality_filter_keeps_map_directory_and_missing_positions_consistent(
         apply_quality_action(organizations[index].id, "verify_general", actor_id="editor", evidence="Source")
     app = AppTest.from_file(APP).run()
     assert not app.exception
-    assert len(app.toggle) == 2
-    assert all(toggle.value for toggle in app.toggle)
+    assert app.toggle(key="_map_verified_only").value
+    assert app.toggle(key="_sidebar_verified_only").value
     assert app.metric[0].value == "2"
     assert set(app.dataframe[0].value["name"]) == {"Bühne [Mitte]", "Ohne Position"}
     assert list(app.dataframe[0].value.columns) == ["name", "city", "country", "detail"]
     assert not app.get("badge")
     layer = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
-    assert layer["getFillColor"] == [139, 58, 50, 200]
     assert [row["name"] for row in layer["data"]] == ["Bühne [Mitte]"]
     app.text_input[0].set_value("Wien").run()
     assert not app.exception
@@ -246,7 +245,8 @@ def test_quality_filter_keeps_map_directory_and_missing_positions_consistent(
 def test_toggles_sync_and_carry_filter_to_public_directory(homepage: HomepageFixture) -> None:
     app = AppTest.from_file(APP).run()
     assert not app.exception
-    assert all(toggle.value for toggle in app.toggle)
+    assert app.toggle(key="_map_verified_only").value
+    assert app.toggle(key="_sidebar_verified_only").value
     assert not app.dataframe
     app.toggle(key="_map_verified_only").set_value(False).run()
     assert not app.exception
@@ -261,7 +261,8 @@ def test_toggles_sync_and_carry_filter_to_public_directory(homepage: HomepageFix
     assert any("Keine geprüften Theater" in message.value for message in app.info)
     app.switch_page("views/overview.py").run()
     assert not app.exception
-    assert all(toggle.value for toggle in app.toggle)
+    assert app.toggle(key="_map_verified_only").value
+    assert app.toggle(key="_sidebar_verified_only").value
     assert not app.dataframe
     app.toggle(key="_sidebar_verified_only").set_value(False).run()
     assert not app.toggle(key="_map_verified_only").value

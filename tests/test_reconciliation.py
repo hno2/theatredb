@@ -143,7 +143,10 @@ def test_recheck_text_identity_requires_unique_conflict_free_match(db, source, s
         "description": "New",
         "genre_labels": ["Drama"],
     }
-    context = {"candidate_ids": [str(target.id), str(other.id)], "publisher_observations": [observation]}
+    context: dict[str, object] = {
+        "candidate_ids": [str(target.id), str(other.id)],
+        "publisher_observations": [observation],
+    }
     if scenario == "dependent":
         context["pending_derived"] = {"title": "Translation"}
     case = save(
@@ -920,17 +923,18 @@ def test_text_review_shows_equal_identity_and_other_candidate_authors(db, source
     assert target_expander.selectbox[0].key == f"target_{case.id}"
     assert any("Links · Vergleich mit:" in caption.value and author.name in caption.value for caption in app.caption)
     assert any("Mehrere Werke" in warning.value for warning in app.warning)
-    frame = app.dataframe[0].value.set_index("Feld")
-    assert frame.loc["Titel", ["Links", "Rechts"]].tolist() == ["Work", "Work"]
-    assert frame.loc["Autor:innen", ["Links", "Rechts"]].tolist() == [author.name, author.name]
-    assert frame.loc["Genreangaben (Quelle 1, nur bei Lücke)", ["Links", "Rechts"]].tolist() == ["—", "Drama"]
-    assert frame.loc["Genreangaben (Quelle 2, nur bei Lücke)", ["Links", "Rechts"]].tolist() == ["—", "Tragedy"]
-    assert frame.loc["Beschreibung (Quelle 1, nur bei Lücke)", ["Links", "Rechts"]].tolist() == [
+    rows = app.dataframe[0].value.set_index("Feld")[["Links", "Rechts"]].to_dict("split")
+    comparison = dict(zip(rows["index"], rows["data"], strict=True))
+    assert comparison["Titel"] == ["Work", "Work"]
+    assert comparison["Autor:innen"] == [author.name, author.name]
+    assert comparison["Genreangaben (Quelle 1, nur bei Lücke)"] == ["—", "Drama"]
+    assert comparison["Genreangaben (Quelle 2, nur bei Lücke)"] == ["—", "Tragedy"]
+    assert comparison["Beschreibung (Quelle 1, nur bei Lücke)"] == [
         "Existing",
         "Publisher text",
     ]
-    assert frame.loc["Veröffentlicht (Quelle 1, nur bei Lücke)", "Rechts"] == "2020"
-    assert frame.loc["Titelvarianten (Quelle 1, werden ergänzt)", "Rechts"] == "Alternative (de)"
+    assert comparison["Veröffentlicht (Quelle 1, nur bei Lücke)"][1] == "2020"
+    assert comparison["Titelvarianten (Quelle 1, werden ergänzt)"][1] == "Alternative (de)"
     assert any("← links · → rechts · ↑ beide behalten" in caption.value for caption in app.caption)
     app.button(key=f"right_{case.id}").click().run()
     assert not app.exception
@@ -939,7 +943,7 @@ def test_text_review_shows_equal_identity_and_other_candidate_authors(db, source
         assert text is not None
         assert text.description == "Existing"
         assert text.genre_labels == ["Drama"]
-        assert text.published.year == 2020 and text.published_precision == "year"
+        assert text.published == dt.datetime(2020, 1, 1) and text.published_precision == "year"
         assert "Alternative" in [title.title for title in text.titles]
 
 
@@ -1430,9 +1434,11 @@ def test_people_merge_table_limits_queries_and_parameters_for_large_pages(db, li
         TextContribution(person_id=last.id, text_id=text.id, role="author"),
     )
     with Session(db) as session:
-        session.execute(
+        session.exec(
             insert(Person),
-            [{"id": uuid.UUID(int=index), "name": f"Middle {index:05}", "alt_names": []} for index in range(1, 32767)],
+            params=[
+                {"id": uuid.UUID(int=index), "name": f"Middle {index:05}", "alt_names": []} for index in range(1, 32767)
+            ],
         )
         session.commit()
     parameter_counts = []

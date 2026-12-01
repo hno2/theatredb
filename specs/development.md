@@ -106,7 +106,7 @@ which the production Compose override sets.
 
 ```bash
 uv run --all-groups pytest
-uv run --all-groups prek run
+uv run --all-groups prek --all-files
 ```
 
 For responsive UI checks, use viewport widths of 390, 640, 768 and 1280 pixels.

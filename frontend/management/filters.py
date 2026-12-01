@@ -59,9 +59,9 @@ def _json_contains(column: Any, value: str) -> SqlFilter:  # ruff: ignore[any-ty
 def _year_range(column: Any, start: int | None, end: int | None) -> list[SqlFilter]:  # ruff: ignore[any-type]
     clauses = []
     if start is not None:
-        clauses.append(col(column) >= dt.datetime(int(start), 1, 1))
+        clauses.append(col(column) >= dt.datetime(start, 1, 1))
     if end is not None:
-        clauses.append(col(column) < dt.datetime(int(end) + 1, 1, 1))
+        clauses.append(col(column) < dt.datetime(end + 1, 1, 1))
     return clauses
 
 

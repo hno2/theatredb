@@ -199,7 +199,7 @@ def public_summary(
     )
     freshness_label = f"{season_status} ({season_label(target_season)}{season_date}{latest_suffix})"
     evidence = [
-        str(value).strip()
+        value.strip()
         for value in (
             _value(organization_or_mapping, "general_verification_evidence"),
             _value(organization_or_mapping, "history_verification_evidence"),
@@ -221,7 +221,7 @@ def public_summary(
         if current_check is not None
         else latest_date,
         "season_checked_season_start_year": target_season if current_check is not None else latest_year,
-        "update_reason": cast(str, update_reason) if update_active and isinstance(update_reason, str) else "",
+        "update_reason": update_reason if update_active and isinstance(update_reason, str) else "",
         "evidence": evidence,
     }
 

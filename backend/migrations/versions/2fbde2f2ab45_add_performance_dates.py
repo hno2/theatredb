@@ -20,7 +20,8 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     """Add empty performance dates to existing productions."""
     op.add_column("production", sa.Column("performance_dates", sa.JSON(), nullable=False, server_default="[]"))
-    op.alter_column("production", "performance_dates", server_default=None)
+    with op.batch_alter_table("production") as batch:
+        batch.alter_column("performance_dates", server_default=None)
 
 
 def downgrade() -> None:

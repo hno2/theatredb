@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 import pandas as pd
 import pydeck as pdk
 import streamlit as st
+from pydeck.data_utils import compute_view
 
 from backend.entity_management import (
     count_entities_many,
@@ -41,7 +42,7 @@ def organization_data(organizations: list[Organization]) -> pd.DataFrame:
 
 def theater_map(data: pd.DataFrame) -> pdk.Deck:
     """Build a selectable map with a stable layer ID for Streamlit selections."""
-    view = pdk.data_utils.compute_view(data[["lon", "lat"]])
+    view = compute_view(data[["lon", "lat"]])
     view.zoom = min(cast(float, view.zoom) - 1, 11)
     return pdk.Deck(
         map_style=None,
@@ -69,7 +70,7 @@ def theater_map(data: pd.DataFrame) -> pdk.Deck:
 
 def render_location_links(data: pd.DataFrame, entity_id: str) -> None:
     """Show every theatre at the selected point, ignoring stale selections."""
-    selected_data = cast(pd.DataFrame, data[data["id"] == entity_id])
+    selected_data = data[data["id"] == entity_id]
     if not selected_data.empty:
         position = selected_data.iloc[0]
         at_location = cast(pd.DataFrame, data[(data["lat"] == position["lat"]) & (data["lon"] == position["lon"])])

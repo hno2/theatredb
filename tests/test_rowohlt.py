@@ -142,10 +142,11 @@ def test_english_enrichment_keeps_german_description_and_missing_flags_unknown(s
             isFreeForSchoolAmateurPlay=False,
         )
     ).model_dump(mode="json")
-    assert ingest_text_metadata(session, "Rowohlt", [enriched])[0].id == imported.id
-    assert imported.description == "German summary."
-    assert imported.description_en == "English *summary*."
-    assert imported.is_free_for_school_amateur_play is False
+    updated = ingest_text_metadata(session, "Rowohlt", [enriched])[0]
+    assert isinstance(updated, Text) and updated.id == imported.id
+    assert updated.description == "German summary."
+    assert updated.description_en == "English *summary*."
+    assert updated.is_free_for_school_amateur_play is False
     assert not session.exec(select(ReconciliationCase)).all()
 
 

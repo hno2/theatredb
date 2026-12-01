@@ -582,7 +582,8 @@ def test_profile_batches_productions_and_credits_without_recursive_queries(monke
     event.listen(engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
     try:
         data = entity_management.get_organization_profile(theatre_id)
-        assert len(statements) <= 8, statements
+        # Two bounded queries load season people and productions in addition to the base profile.
+        assert len(statements) <= 10, statements
         assert len(data["productions"]) == count
         assert data["venues"] == {"Studio": 100}
         assert len(data["sources"]) == 1

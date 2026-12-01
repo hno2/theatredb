@@ -4,7 +4,7 @@ import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import ValidationError
 from sqlalchemy import event
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, SQLModel, col, create_engine, select
 
 from backend.ingestion.publishers import (
     PUBLISHERS,
@@ -265,7 +265,7 @@ def test_publisher_links_unique_existing_translation_without_creating_duplicate(
     assert (edge.source_text_id, edge.derived_text_id, edge.relation) == (source.id, target.id, "translation")
     translator = session.exec(
         select(Person)
-        .join(TextContribution, TextContribution.person_id == Person.id)
+        .join(TextContribution, col(TextContribution.person_id) == col(Person.id))
         .where(TextContribution.text_id == target.id, TextContribution.role == "translator")
     ).one()
     assert translator.name == "Translator"

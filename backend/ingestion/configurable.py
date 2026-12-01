@@ -245,6 +245,8 @@ def _convert(text: str | None, rule: FieldRule, base_url: str) -> str | int | No
                 result = extract_author_info(text)[0]
             case "url":
                 result = urldefrag(urljoin(base_url, text))[0]
+            case "text" | "markdown":
+                pass
     if text and result is None:
         raise ValueError(f"Cannot parse {rule.format} from {rule.selector!r}: {text!r}")
     return result

@@ -11,7 +11,7 @@ from sqlalchemy.orm import InstrumentedAttribute, Mapper, raiseload, selectinloa
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import TableValuedAlias
 from sqlmodel import Session, SQLModel, col, func, or_, select
-from sqlmodel.sql.expression import SelectOfScalar
+from sqlmodel.sql.expression import Select, SelectOfScalar
 
 from backend.config import RECLASSIFIED_ROLE_ALIASES, canonical_role
 from backend.data_quality import QUALITY_FIELDS
@@ -712,7 +712,7 @@ def delete_entity[ModelT: SQLModel](
     if model_cls is OrganizationSeasonCheck:
         raise ValueError("Season checks must use apply_quality_action")
     with get_session() as session:
-        entity = session.get(model_cls, UUID(str(entity_id)))
+        entity = session.get(model_cls, UUID(entity_id))
         if entity is None:
             raise ValueError(f"{model_cls.__name__} not found")
 
@@ -779,7 +779,7 @@ def count_entities_many(*model_classes: type[SQLModel]) -> dict[type[SQLModel], 
     """Count multiple entity types in one database round trip."""
     if not model_classes:
         return {}
-    stmt = select(*(select(func.count()).select_from(model_cls).scalar_subquery() for model_cls in model_classes))
+    stmt = Select(*(select(func.count()).select_from(model_cls).scalar_subquery() for model_cls in model_classes))
     with get_session() as session:
-        values = session.execute(stmt).one()
+        values = session.exec(stmt).one()
     return dict(zip(model_classes, values, strict=True))

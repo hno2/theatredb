@@ -39,7 +39,7 @@ def login_provider() -> str | bool | None:
     """Provider name for `st.login`, None for a single unnamed provider, False if login is not configured."""
     try:
         auth = st.secrets.get("auth")
-    except FileNotFoundError, st.errors.StreamlitSecretNotFoundError:
+    except FileNotFoundError:
         return False
     if not auth:
         return False
@@ -60,7 +60,7 @@ def current_user() -> Principal | None:
     else:
         return None
     with get_session() as session:
-        user = find_or_create_user(session, str(key), str(name or "") or None, is_admin=admin)
+        user = find_or_create_user(session, key, str(name or "") or None, is_admin=admin)
         if not user.is_active:
             return None
         return Principal(user.id, user.display_name or _("Me"), user.is_admin, dev)

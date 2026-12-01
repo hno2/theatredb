@@ -7,7 +7,7 @@ Revises: 2fbde2f2ab45
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-import sqlmodel
+import sqlmodel.sql.sqltypes
 from alembic import op
 
 revision: str = "0018"

@@ -23,4 +23,6 @@ def test_count_entities_many_uses_one_query(monkeypatch) -> None:
         Source: 1,
     }
     assert len(queries) == 1
+    assert entity_management.count_entities_many(Person) == {Person: 2}
+    assert len(queries) == 2
     engine.dispose()

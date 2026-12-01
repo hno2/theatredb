@@ -80,15 +80,17 @@ def test_search_returns_unapproved_dictionaries_and_checks_qids(monkeypatch, ses
 
 def test_wikidata_timeout_and_http_error_are_explicit(monkeypatch):
     requests = []
+    response = io.BytesIO()
 
     def fail(request, *, timeout):
         requests.append((request, timeout))
-        raise HTTPError(request.full_url, 503, "unavailable", Message(), None)
+        raise HTTPError(request.full_url, 503, "unavailable", Message(), response)
 
     monkeypatch.setattr(wikidata, "urlopen", fail)
     with pytest.raises(wikidata.WikidataError, match="503"):
         wikidata.search_texts("Hamlet")
     assert requests[0][1] == wikidata.TIMEOUT
+    assert response.closed
 
 
 def test_selected_stub_uses_qid_not_same_title_and_reuses_identity(session):
@@ -277,13 +279,15 @@ def test_ai_rejects_non_json_numbers(monkeypatch, number):
 
 def test_ai_http_errors_are_explicit(monkeypatch):
     configure_ai(monkeypatch)
+    response = io.BytesIO()
 
     def fail(request, **kwargs: object):
-        raise HTTPError(request.full_url, 401, "unauthorized", Message(), None)
+        raise HTTPError(request.full_url, 401, "unauthorized", Message(), response)
 
     monkeypatch.setattr(ai, "urlopen", fail)
     with pytest.raises(ai.AIError, match="AI HTTP error 401"):
         ai.complete_json("choose", {"type": "object"})
+    assert response.closed
 
 
 def credits(**values: object):

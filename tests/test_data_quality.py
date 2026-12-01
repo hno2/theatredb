@@ -1,6 +1,5 @@
 import datetime as dt
 from collections.abc import Iterator
-from typing import cast
 from uuid import uuid4
 
 import pytest
@@ -77,7 +76,7 @@ def test_summary_quality_precedence_and_rollover(monkeypatch) -> None:
         org.model_dump(exclude={"general_verified_at", "general_verified_by", "general_verification_evidence"})
     )
     assert public_summary(history_only, checks)["quality"] == "unverified"
-    assert cast(str, public_summary(history_only, checks)["history_label"]).endswith("1990/91\u20132025/26")
+    assert public_summary(history_only, checks)["history_label"].endswith("1990/91\u20132025/26")
     assert public_summary(org, checks)["quality"] == "history"
     org.update_scope = "productions"
     org.update_reason = "Current programme missing"
@@ -92,11 +91,11 @@ def test_summary_quality_precedence_and_rollover(monkeypatch) -> None:
     }
     summary = public_summary(org, [check])
     assert summary["season_current"] is True
-    assert "Aktuelle Spielzeit geprüft" in cast(str, summary["season_label"])
+    assert "Aktuelle Spielzeit geprüft" in summary["season_label"]
     assert "private-reviewer" not in repr(summary)
     monkeypatch.setattr(config, "CURRENT_SEASON_START_YEAR", 2027)
     assert public_summary(org, [check])["season_current"] is False
-    assert cast(str, public_summary(org, [check])["season_label"]).startswith("Nur frühere Spielzeiten geprüft")
+    assert public_summary(org, [check])["season_label"].startswith("Nur frühere Spielzeiten geprüft")
 
 
 def test_nested_public_productions_do_not_expose_organization_reviewers(db: Engine) -> None:

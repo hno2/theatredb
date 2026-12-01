@@ -230,7 +230,7 @@ def test_catalog_does_not_repeat_city_in_results(monkeypatch, kind):
     monkeypatch.setattr(catalog, "catalog_page", lambda *args, **kwargs: (rows, len(rows)))
     monkeypatch.setattr(catalog, "catalog_suggestions", lambda *args: [])
     monkeypatch.setattr(catalog, "_summary", lambda *args: [])
-    monkeypatch.setattr(filters, "field_value_options", lambda *args: [])
+    monkeypatch.setattr(filters, "get_unique_field_values", lambda *args, **kwargs: [])
     monkeypatch.setattr(catalog, "_facet_fields", list)
     file = "catalog_productions.py" if kind == "production" else "catalog_theater.py"
     app = AppTest.from_file(VIEWS / file)

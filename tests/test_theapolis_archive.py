@@ -161,9 +161,10 @@ def test_api_credits_backfill_resumes_and_skips_fresh_productions(tmp_path, monk
         rows = list(archive.items(run))
         assert len(rows) == 2
         assert rows[0]["theapolis_detail"]["credits"][0]["person_id"] == "profile:888"
-        _, people, productions, _ = theapolis._prepare_import({"items": rows})
+        _, people, productions, _ = theapolis._prepare_import({"items": rows}, archived=True)
         assert "detail:profile:888" in people
-        assert ("detail:profile:888", "actor", "Lady Macbeth") in productions[0][3]
+        _, _, _, _, credits = productions[0]
+        assert ("detail:profile:888", "actor", "Lady Macbeth") in credits
     newer = asyncio.run(theapolis.download_credits(path, concurrency=1))
     assert requested == ["1", "2", "2"]
     with open_archive(path) as archive:

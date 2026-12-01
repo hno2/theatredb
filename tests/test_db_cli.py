@@ -10,29 +10,46 @@ from alembic import command
 from alembic.config import CommandLine
 from alembic.script import ScriptDirectory
 from psycopg import sql
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, inspect, text
+from sqlalchemy.pool import NullPool
 from sqlmodel import create_engine
 
 from backend import db, user_management
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_alembic_config_uses_pyproject_outside_project(monkeypatch, tmp_path) -> None:
     monkeypatch.chdir(tmp_path)
     config = user_management.alembic_config()
-    assert ScriptDirectory.from_config(config).get_current_head() == "0017"
-    with create_engine("sqlite://").connect() as connection:
+    assert Path(ScriptDirectory.from_config(config).dir) == PROJECT_ROOT / "backend" / "migrations"
+    with create_engine("sqlite://", poolclass=NullPool).connect() as connection:
         assert user_management.alembic_config(connection).attributes["connection"] is connection
 
 
 def test_alembic_cli_discovers_pyproject(monkeypatch) -> None:
-    monkeypatch.chdir(Path(__file__).resolve().parents[1])
+    monkeypatch.chdir(PROJECT_ROOT)
     monkeypatch.delenv("ALEMBIC_CONFIG", raising=False)
     cli = CommandLine()
     run_cmd = Mock()
     monkeypatch.setattr(cli, "run_cmd", run_cmd)
     cli.main(["heads"])
     config = run_cmd.call_args.args[0]
-    assert ScriptDirectory.from_config(config).get_current_head() == "0017"
+    assert Path(ScriptDirectory.from_config(config).dir) == PROJECT_ROOT / "backend" / "migrations"
+
+
+def test_performance_dates_migration_round_trip_sqlite() -> None:
+    with create_engine("sqlite://", poolclass=NullPool).begin() as connection:
+        config = user_management.alembic_config(connection)
+        command.upgrade(config, "0017")
+        connection.execute(text("INSERT INTO production (id, name) VALUES (:id, 'Existing')"), {"id": uuid.uuid4().hex})
+        command.upgrade(config, "2fbde2f2ab45")
+        assert connection.execute(text("SELECT name, performance_dates FROM production")).one() == ("Existing", "[]")
+        columns = {column["name"]: column for column in inspect(connection).get_columns("production")}
+        assert not columns["performance_dates"]["nullable"]
+        assert columns["performance_dates"]["default"] is None
+        command.downgrade(config, "0017")
+        assert connection.execute(text("SELECT name FROM production")).scalar_one() == "Existing"
 
 
 @pytest.fixture

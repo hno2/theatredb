@@ -436,13 +436,13 @@ def test_lineage_inbox_accepts_proposed_target(db):
         incoming={"source_text_id": str(source.id), "relation": "adaptation"},
         reason="Review suggested lineage",
     )
+    case_id = case.id
     with Session(db) as session:
         session.add_all([source, target, case])
         session.commit()
     app = AppTest.from_file(str(TEXT_APP)).run()
     assert not app.exception
-    next(button for button in app.button if button.label == "Rechts übernehmen").click()
-    app.run()
+    app.button(key=f"right_{case_id}").click().run()
     assert not app.exception
     with Session(db) as session:
         assert session.exec(select(ReconciliationCase)).one().status == "approved"

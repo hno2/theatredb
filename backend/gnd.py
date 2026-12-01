@@ -97,7 +97,9 @@ def _request_json(url: str) -> dict:
         if len(body) > MAX_RESPONSE_BYTES:
             raise GndError("GND response exceeds size limit")
         result = json.loads(body)
-    except (HTTPError, URLError, TimeoutError, UnicodeError, ValueError) as exc:
+    except (URLError, TimeoutError, ValueError) as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
         raise GndError(f"GND request failed: {exc}") from exc
     if not isinstance(result, dict):
         raise GndError("Invalid GND response")

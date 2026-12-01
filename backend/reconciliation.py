@@ -1567,7 +1567,7 @@ def _carry_organization_blocks(
                 setattr(target, field, value)
             changed = True
         if block in conflicts:
-            selected = str(choices[block])
+            selected = choices[block]
             if selected not in {str(target.id), str(duplicate.id)}:
                 raise ValueError(f"Invalid source for assessment conflict {block}")
             if selected == str(duplicate.id):

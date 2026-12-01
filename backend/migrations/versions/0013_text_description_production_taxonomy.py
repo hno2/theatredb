@@ -1,7 +1,7 @@
 """Add text descriptions and the two-layer controlled production taxonomy."""
 
 import sqlalchemy as sa
-import sqlmodel
+import sqlmodel.sql.sqltypes
 from alembic import op
 
 revision = "0013"

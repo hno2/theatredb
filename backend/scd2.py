@@ -50,7 +50,7 @@ def add_scd2_events(
                 )
             }
         )
-        session.execute(
+        session.exec(
             update(SCD2History)
             .where(identity.in_(batch), col(SCD2History.is_current))
             .values(is_current=False, valid_to=now),
@@ -74,7 +74,7 @@ def add_scd2_events(
                 }
             )
     if events:
-        session.execute(insert(SCD2History), events)
+        session.exec(insert(SCD2History), params=events)
 
 
 def add_scd2_event(

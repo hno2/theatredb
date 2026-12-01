@@ -87,7 +87,7 @@ def main() -> None:
     provider_name = cols[1].selectbox("Normdatei", [p.name for p in PROVIDERS])
     limit = cols[2].number_input("Einträge pro Durchlauf", min_value=5, max_value=200, value=25, step=5)
     if st.button("Sichere Treffer suchen"):
-        _scan(provider_name, kind_label, int(limit))
+        _scan(provider_name, kind_label, limit)
     _review()
 
 

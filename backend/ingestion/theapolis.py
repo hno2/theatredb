@@ -1717,7 +1717,7 @@ def _import_lock() -> Generator[None]:
     # Keep one transaction alive for the lock while the importer commits separate batches.
     with get_session() as session:
         if session.get_bind().dialect.name == "postgresql":
-            session.execute(
+            session.connection().execute(
                 text("select pg_advisory_xact_lock(hashtext(current_database()), hashtext('theaterdb.theapolis'))")
             )
         yield

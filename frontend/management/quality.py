@@ -71,15 +71,13 @@ def _season(data: dict, organization_id: UUID, key: str) -> None:
         "Ein Klick bestätigt: Das verfügbare Programm wurde mit der Quelle abgeglichen. "
         "Spätere Ankündigungen können fehlen; auch ein leeres Programm kann geprüft werden."
     )
-    season = int(
-        st.number_input(
-            "Spielzeit beginnt im Jahr",
-            min_value=1000,
-            max_value=current,
-            value=current,
-            key=f"{key}_season",
-            help=f"Standard: aktuelle Spielzeit {season_label(current)}.",
-        )
+    season = st.number_input(
+        "Spielzeit beginnt im Jahr",
+        min_value=1000,
+        max_value=current,
+        value=current,
+        key=f"{key}_season",
+        help=f"Standard: aktuelle Spielzeit {season_label(current)}.",
     )
     existing = next((check for check in data["season_checks"] if check["season_start_year"] == season), None)
     if existing:

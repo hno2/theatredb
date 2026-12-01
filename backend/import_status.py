@@ -139,9 +139,9 @@ def _own_website_counts(session: Session, own_hosts: dict[uuid.UUID, set[str]]) 
             .where(in_theatres, model.entity_type == EntityType.PRODUCTION, col(model.external_url).is_not(None))
             for model in (SourceRecord, EntitySource)
         ),
-    )
+    ).subquery()
     matching: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
-    for org_id, production_id, url in session.execute(urls):
+    for org_id, production_id, url in session.exec(select(urls.c.organization_id, urls.c.id, urls.c.url)):
         if url_host(url) in own_hosts[org_id]:
             matching[org_id].add(production_id)
     return {org_id: len(ids) for org_id, ids in matching.items()}

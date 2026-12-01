@@ -13,6 +13,7 @@ dependencies = [
 	"sqlalchemy>=2.0.51",
 	"streamlit[auth]>=1.66.1",
 	"authlib>=1.7.2",
+	"httpx2>=2.0.0",
 	"psycopg[binary]>=3.3.4",
 	"python-dotenv>=1.2.1",
 	"procrastinate>=3.10,<4",
@@ -34,7 +35,6 @@ dev = [
     "types-pyyaml>=6.0.12.20261111",
     "types-jsonschema>=4.26.0.20261006",
     "types-tqdm>=4.70.0.20261106",
-    "httpx>=0.28.1",
     "watchfiles>=1.1",
 ]
 ingest=[
@@ -108,3 +108,7 @@ include = ["backend*", "frontend*", "old_do_not_use*"]
 project-includes = [
     "**/*.py*",
 ]
+
+[tool.pytest.ini_options]
+# Async tests use asyncio.run, not AnyIO's pytest plugin.
+addopts = ["-p", "no:anyio"]

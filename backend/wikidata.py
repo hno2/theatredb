@@ -86,7 +86,9 @@ def _request_json(params: dict) -> dict:
         if len(body) > MAX_RESPONSE_BYTES:
             raise WikidataError("Wikidata response exceeds size limit")
         result = json.loads(body)
-    except (HTTPError, URLError, TimeoutError, UnicodeError, ValueError) as exc:
+    except (URLError, TimeoutError, ValueError) as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
         raise WikidataError(f"Wikidata request failed: {exc}") from exc
     if not isinstance(result, dict) or result.get("error"):
         raise WikidataError(f"Invalid Wikidata response: {result!r}")

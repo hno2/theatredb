@@ -205,6 +205,10 @@ def test_database_creation_permission_error_is_not_swallowed(database_setup) -> 
 
 def test_sqlite_initialization(load_config) -> None:
     config = load_config("DATABASE_URL=sqlite://\n")
-    config["init_db"]()
-    with config["_get_engine"]().connect() as connection:
-        assert connection.exec_driver_sql("SELECT COUNT(*) FROM person").scalar() == 0
+    engine = config["_get_engine"]()
+    try:
+        config["init_db"]()
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT COUNT(*) FROM person").scalar() == 0
+    finally:
+        engine.dispose()

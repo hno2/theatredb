@@ -221,11 +221,9 @@ def test_overview_not_registered_for_non_admins(admin_app, monkeypatch, user):
 
 def test_ingestion_history_migration_matches_models(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'migration.db'}")
-    tables = [table for table in SQLModel.metadata.sorted_tables if table.name != "ingestionrun"]
-    SQLModel.metadata.create_all(engine, tables=tables)
     with engine.begin() as connection:
         config = user_management.alembic_config(connection)
-        command.stamp(config, "2fbde2f2ab45")
+        command.upgrade(config, "2fbde2f2ab45")
         command.upgrade(config, "head")
         assert "ingestionrun" in inspect(connection).get_table_names()
         command.check(config)
