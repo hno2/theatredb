@@ -167,6 +167,10 @@ administrative tools for imports, review, and data maintenance.
   mapping; source rows follow the legacy tags; model rows are suggestions until
   reviewed. Merges keep the manual row when both productions have the code.
 - Public filters and badges only use `published` rows.
+- The production catalog's legacy keyword filter excludes aliases already
+  covered by controlled facets and is hidden when empty. Source tags are retained
+  for provenance and card pills. Profiles retain unmapped keyword pills alongside
+  published taxonomy badges without resurfacing rejected controlled aliases.
 - Codes whose meaning matches a GND subject heading carry its URI in `Tag.uri`
   (`GND_CONCEPTS`); codes without an exact equivalent stay local.
 

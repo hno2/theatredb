@@ -21,7 +21,7 @@ from backend.models import Organization, Person, Production, Text
 from backend.taxonomy import FACETS, LAYER_LABELS, facet_options
 from backend.user_management import get_session
 from frontend.i18n import gettext_text
-from frontend.management.filters import render_filter_section, render_sort
+from frontend.management.filters import field_value_options, render_filter_section, render_sort
 from frontend.management.uifactory import _FieldUI
 from frontend.views.helpers import entity_anchor, entity_link, render_tags, theatre_city
 from frontend.views.organization import parse_date, render_production_card
@@ -116,7 +116,10 @@ def _extra_filter_fields(kind: str) -> list[_FieldUI]:
     if kind not in {"organization", "production"}:
         return []
     tags = _FieldUI("tags", "Schlagworte", "tags", True)
-    return [tags, *_facet_fields()] if kind == "production" else [tags]
+    if kind == "production":
+        facets = _facet_fields()
+        return facets if field_value_options(Production, "tags") == [] else [tags, *facets]
+    return [tags]
 
 
 def _render_entry(kind: str, entry: dict) -> None:

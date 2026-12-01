@@ -1,13 +1,15 @@
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, SQLModel, create_engine, delete, select
 
 from backend.models import Production, ProductionTag, TagOrigin, TagStatus, Text
 from backend.taxonomy import (
+    backfill_source_tags,
     decide_suggestion,
     facet_filters,
     prepare_production_merge,
     set_production_tags,
     sync_vocabulary,
+    unmapped_source_tags,
 )
 from backend.texts import resolve_staged_text
 
@@ -48,6 +50,46 @@ def test_legacy_tags_follow_source_but_manual_decisions_win(session):
         "premiere.ua": (TagStatus.REJECTED, TagOrigin.MANUAL),
         "form.schauspiel": published,
     }
+
+
+def test_backfill_is_repeatable_preserves_source_tags_and_manual_decisions(session):
+    production = Production(name="Alt", tags=[" Tanz ", "ua", "Unbekannt"])
+    manual = Production(name="Redigiert", tags=["Schauspiel", "UA"])
+    session.add_all([production, manual])
+    session.commit()
+    session.exec(delete(ProductionTag))
+    set_production_tags(session, manual.id, {"form.schauspiel", "premiere.ua"}, "editor")
+    set_production_tags(session, manual.id, {"form.schauspiel"}, "editor")
+    session.commit()
+    production_id, manual_id = production.id, manual.id
+    for _ in range(2):
+        assert backfill_source_tags(session, batch_size=1) == 2
+        production = session.get(Production, production_id)
+        manual = session.get(Production, manual_id)
+        assert production is not None and manual is not None
+        assert _assignments(session, production) == {
+            "form.tanz": (TagStatus.PUBLISHED, TagOrigin.SOURCE),
+            "premiere.ua": (TagStatus.PUBLISHED, TagOrigin.SOURCE),
+        }
+        assert _assignments(session, manual) == {
+            "form.schauspiel": (TagStatus.PUBLISHED, TagOrigin.MANUAL),
+            "premiere.ua": (TagStatus.REJECTED, TagOrigin.MANUAL),
+        }
+        assert production.tags == [" Tanz ", "ua", "Unbekannt"]
+
+
+def test_keywords_exclude_all_controlled_facets_with_source_normalization():
+    assert unmapped_source_tags(
+        [
+            " SCHAUSPIEL ",
+            "ua",
+            "Kinder- und   Jugendtheater",
+            "Freie Darstellende Künste",
+            "österreichische erstaufführung",
+            "Schweizerische Erstaufführung",
+            "Drama",
+        ]
+    ) == ["Drama"]
 
 
 def test_facets_or_within_and_across_published_only(session):

@@ -11,7 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from backend.entity_management import catalog_page, catalog_suggestions, catalog_summary, json_field_filter
 from backend.models import Organization, Person, Production, ProductionMembership, Text, TextContribution, TextTitle
-from backend.taxonomy import set_production_tags, sync_vocabulary
+from backend.taxonomy import backfill_source_tags, set_production_tags, sync_vocabulary
 from backend.user_management import get_session
 from frontend.management import filters
 from frontend.management.filters import field_value_options
@@ -263,7 +263,7 @@ def test_json_tag_filter_uses_own_tags_and_exact_values(catalog_db, kind):
     ("file", "selected", "options", "badge"),
     [
         ("catalog_theater.py", "Oper", ["Oper"], ":gray-badge[Oper]"),
-        ("catalog_productions.py", "Drama", ["Bühne", "Drama", "Schauspiel"], ":gray-badge[Drama]"),
+        ("catalog_productions.py", "Drama", ["Bühne", "Drama"], ":gray-badge[Drama]"),
     ],
 )
 def test_tag_multiselect_is_shareable_and_resettable(catalog_db, file, selected, options, badge):
@@ -282,6 +282,42 @@ def test_tag_multiselect_is_shareable_and_resettable(catalog_db, file, selected,
     app.button(key=f"filter_{'production' if 'productions' in file else 'organization'}__reset").click().run()
     assert not app.exception
     assert "tags" not in app.query_params
+
+
+def test_backfilled_facets_keep_source_pills_but_leave_keyword_filter(catalog_db):
+    with get_session() as session:
+        sync_vocabulary(session)
+        row = session.exec(select(Production).where(Production.name == "Hamlet später")).one()
+        row.tags = ["Schauspiel", "UA", "Drama", "Bühne"]
+        session.add(row)
+        session.commit()
+        backfill_source_tags(session)
+    field_value_options.clear()
+    catalog._facet_fields.clear()
+    try:
+        app = AppTest.from_file(VIEWS / "catalog_productions.py")
+        app.query_params.update(tag_form=["Schauspiel"], tag_premiere=["Uraufführung"], exclude_planned="false")
+        app.run()
+        assert not app.exception
+        assert app.multiselect(key="tags").options == ["Bühne", "Drama"]
+        assert _production_titles(app) == ["Hamlet später"]
+        card = _production_cards(app)[0]
+        assert "<span>Schauspiel</span>" in card
+        assert "<span>UA</span>" in card
+    finally:
+        catalog._facet_fields.clear()
+
+
+def test_production_catalog_omits_empty_keyword_filter(catalog_db):
+    with get_session() as session:
+        for row in session.exec(select(Production)):
+            row.tags = ["Schauspiel", "UA"]
+        session.commit()
+    field_value_options.clear()
+    app = AppTest.from_file(VIEWS / "catalog_productions.py").run()
+    assert not app.exception
+    assert "tags" not in [widget.key for widget in app.multiselect]
+    assert "<span>UA</span>" in _production_cards(app)[0]
 
 
 @pytest.mark.parametrize(

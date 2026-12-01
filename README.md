@@ -119,6 +119,11 @@ uv run python -m backend.taxonomy backfill
 
 Production management edits assignments per facet. Manual choices always win
 over source-mapped tags and survive re-imports and merges.
+Mapped source values appear under their controlled facets, not in the production
+catalog's **Schlagworte** filter; that filter is hidden when no unmapped keywords
+remain. Backfill retains the original source tags, including production-card
+pills. Production profiles show published taxonomy pills alongside unmapped
+keywords; rejected assignments do not reappear as legacy pills.
 
 ## Docs
 

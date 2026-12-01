@@ -8,7 +8,7 @@ from backend.config import canonical_role, role_label
 from backend.entity_management import get_people_productions
 from backend.models import TagLayer, TagStatus
 from backend.orif import orif_documents
-from backend.taxonomy import FACETS, LAYER_LABELS, ORIGIN_LABELS
+from backend.taxonomy import FACETS, LAYER_LABELS, ORIGIN_LABELS, unmapped_source_tags
 from frontend.views.helpers import entity_anchor, render_orif_download, render_tags, theatre_label
 from frontend.views.organization import (
     domain_date_interval,
@@ -290,8 +290,9 @@ def _render_heading(data: dict, organization: dict, memberships: list[dict]) -> 
 
 
 def _render_taxonomy(data: dict) -> None:
-    rows = [row for row in data.get("taxonomy") or [] if row["status"] == TagStatus.PUBLISHED]
-    if not rows:
+    assignments = data.get("taxonomy") or []
+    rows = [row for row in assignments if row["status"] == TagStatus.PUBLISHED]
+    if not assignments:
         # Before the legacy backfill ran, keep showing the source's free-text tags.
         render_tags(data.get("tags") or [])
         return
@@ -306,6 +307,7 @@ def _render_taxonomy(data: dict) -> None:
                         help=f"{FACETS[row['facet']][1]} · {ORIGIN_LABELS[row['origin']]}"
                         + (f" · {row['evidence']}" if row["evidence"] else ""),
                     )
+    render_tags(unmapped_source_tags(data.get("tags") or []))
 
 
 def _render_overview(data: dict, memberships: list[dict]) -> None:

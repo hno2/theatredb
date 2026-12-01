@@ -15,7 +15,7 @@ from sqlmodel import SQLModel, col, select
 
 from backend.entity_management import get_unique_field_values, json_field_filter
 from backend.models import Award, Organization, Person, Production, Text
-from backend.taxonomy import facet_filters
+from backend.taxonomy import facet_filters, unmapped_source_tags
 
 if TYPE_CHECKING:
     from frontend.management.uifactory import _FieldUI
@@ -39,7 +39,10 @@ def field_value_options(model_cls: type[SQLModel], field_name: str) -> list[str]
     """Cache bounded category choices; None means the field needs text search."""
     if (model_cls, field_name) in VOCABULARY_FIELDS:
         return get_unique_field_values(model_cls, field_name)
-    values = get_unique_field_values(model_cls, field_name, limit=MAX_FILTER_OPTIONS + 1)
+    if model_cls is Production and field_name == "tags":
+        values = unmapped_source_tags(get_unique_field_values(model_cls, field_name))
+    else:
+        values = get_unique_field_values(model_cls, field_name, limit=MAX_FILTER_OPTIONS + 1)
     return values if len(values) <= MAX_FILTER_OPTIONS else None
 
 

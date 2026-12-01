@@ -65,8 +65,18 @@ VOCABULARY: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         ("DEA", "DSE", "Deutschsprachige Erstaufführung"),
     ),
     ("premiere.de", "Deutsche Erstaufführung", "Erste Aufführung in Deutschland.", ("Deutsche Erstaufführung",)),
-    ("premiere.oea", "Österreichische Erstaufführung", "Erste Aufführung in Österreich.", ("ÖEA",)),
-    ("premiere.sea", "Schweizerische Erstaufführung", "Erste Aufführung in der Schweiz.", ("SEA",)),
+    (
+        "premiere.oea",
+        "Österreichische Erstaufführung",
+        "Erste Aufführung in Österreich.",
+        ("ÖEA", "Österreichische Erstaufführung"),
+    ),
+    (
+        "premiere.sea",
+        "Schweizerische Erstaufführung",
+        "Erste Aufführung in der Schweiz.",
+        ("SEA", "Schweizerische Erstaufführung"),
+    ),
     ("premiere.wa", "Wiederaufnahme", "Erneute Aufnahme einer früheren Inszenierung.", ("Wiederaufnahme",)),
     (
         "practice.dokumentarisch",
@@ -154,6 +164,12 @@ GND_CONCEPTS: dict[str, str] = {
 
 def _key(value: str) -> str:
     return " ".join(value.casefold().split())
+
+
+def unmapped_source_tags(tags: Iterable[str]) -> list[str]:
+    """Keep free-text keywords separate from source aliases covered by controlled facets."""
+    aliases = {_key(alias) for _, _, _, values in VOCABULARY for alias in values}
+    return [tag for tag in tags if _key(tag) not in aliases]
 
 
 def sync_vocabulary(session: Session) -> None:

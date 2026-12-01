@@ -221,6 +221,33 @@ def test_production_preserves_sources_tags_and_critics(credits) -> None:
     }
 
 
+@pytest.mark.parametrize("status", ["published", "rejected"])
+def test_migrated_production_keeps_keyword_pills_and_respects_taxonomy_decisions(credits, status) -> None:
+    current, *_ = credits
+    current.update(
+        tags=["UA", "Drama"],
+        taxonomy=[
+            {
+                "code": "premiere.ua",
+                "label": "Uraufführung",
+                "layer": "profile",
+                "facet": "premiere",
+                "status": status,
+                "origin": "manual",
+                "evidence": None,
+            }
+        ],
+    )
+    app = AppTest.from_string(PRODUCTION_SCRIPT)
+    app.session_state.profile = current
+    app.run()
+    assert not app.exception
+    badges = [element.value for element in app.markdown if "-badge[" in element.value]
+    assert ":gray-badge[Drama]" in badges
+    assert ":gray-badge[UA]" not in badges
+    assert (":blue-badge[Uraufführung]" in badges) == (status == "published")
+
+
 def test_related_production_previews_are_distinct_sorted_and_limited(credits) -> None:
     current, _, away, fetch = credits
     entries = [
