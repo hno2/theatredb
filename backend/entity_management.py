@@ -504,7 +504,7 @@ def catalog_page(
     ordering = (
         (label.desc() if descending else label.asc(), entity_id)
         if sort_by == "name"
-        else (production_count.desc(), label, entity_id)
+        else (production_count.desc() if descending else production_count.asc(), label, entity_id)
     )
     with get_session() as session:
         total = session.exec(select(func.count()).select_from(matches)).one()
@@ -536,16 +536,18 @@ def catalog_summary(model: CatalogModel, search: str, filters: Sequence[ColumnEl
         return [(str(label), count) for label, count in session.exec(stmt)]
 
 
-def catalog_suggestions(model: CatalogModel, search: str, filters: Sequence[ColumnElement[bool]]) -> list[str]:
-    """Return up to five distinct matching labels, preferring prefix matches."""
+def catalog_suggestions(
+    model: CatalogModel, search: str, filters: Sequence[ColumnElement[bool]]
+) -> list[tuple[str, str]]:
+    """Return up to five matching (label, entity ID) pairs, preferring prefix matches."""
     if len(search) < 2:
         return []
     stmt = _matching_entities(model, search, filters, production_context=True).order_by(None)
     matches = stmt.subquery()
     label = matches.c.title if model is Text else matches.c.name
-    labels = select(label.label("label")).where(func.lower(label) != search.lower()).distinct()
+    labels = select(label.label("label"), matches.c.id).where(func.lower(label) != search.lower()).distinct()
     if model is Text:
-        variants = select(col(TextTitle.title)).where(
+        variants = select(col(TextTitle.title).label("label"), col(TextTitle.text_id).label("id")).where(
             col(TextTitle.text_id).in_(select(matches.c.id)),
             col(TextTitle.title).icontains(search, autoescape=True),
             func.lower(col(TextTitle.title)) != search.lower(),
@@ -554,7 +556,12 @@ def catalog_suggestions(model: CatalogModel, search: str, filters: Sequence[Colu
     names = labels.subquery()
     prefix_rank = case((names.c.label.istartswith(search, autoescape=True), 0), else_=1)
     with get_session() as session:
-        return list(session.exec(select(names.c.label).order_by(prefix_rank, names.c.label).limit(5)))
+        return [
+            (label, str(entity_id))
+            for label, entity_id in session.exec(
+                select(names.c.label, names.c.id).order_by(prefix_rank, names.c.label, names.c.id).limit(5)
+            )
+        ]
 
 
 def create_entity[ModelT: SQLModel](

@@ -2,7 +2,9 @@
 
 import datetime as dt
 import json
-from typing import TYPE_CHECKING, Any
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo
 
 import streamlit as st
@@ -184,9 +186,81 @@ def _render_field_filter(
     return [_json_contains(column, value) if isinstance(column.type, JSON) else _contains(column, value)], value
 
 
-def _reset_filters(defaults: dict[str, Any]) -> None:
+def reset_filters(defaults: dict[str, Any]) -> None:
+    """Restore widget defaults from a button callback, before the widgets render again."""
     for key, value in defaults.items():
         st.session_state[key] = value
+
+
+@contextmanager
+def filter_panel(key: str, field_count: int, label: str = "Filter") -> Generator[Any]:
+    """Open the shared collapsed, borderless filter expander and yield its field grid (up to 3 columns)."""
+    with st.expander(label, expanded=False, icon=":material/filter_list:", type="compact", key=key):
+        yield st.grid(max(1, min(field_count, 3)), min_column_width=240)
+
+
+def _reset_sort_direction(key: str, shareable: bool) -> None:
+    if shareable:
+        st.query_params.pop("order", None)
+    else:
+        st.session_state.pop(f"{key}_desc", None)
+
+
+def _flip_sort_direction(key: str, default: bool, descending: bool, shareable: bool) -> None:
+    if not shareable:
+        st.session_state[f"{key}_desc"] = not descending
+    # Buttons cannot bind to the URL, so mirror the direction manually; omit it when it is the default.
+    elif descending != default:
+        st.query_params.pop("order", None)
+    else:
+        st.query_params["order"] = "asc" if descending else "desc"
+
+
+def render_sort[K: str](
+    options: dict[K, tuple[str, bool]],
+    *,
+    key: str = "sort",
+    shareable: bool = False,
+    label_visibility: Literal["visible", "collapsed"] = "visible",
+) -> tuple[K, bool]:
+    """Render the shared "Sortieren nach" select with a borderless direction toggle.
+
+    ``options`` maps a sort value to its label and default direction (True = descending).
+    """
+    with st.container(horizontal=True, vertical_alignment="bottom", gap="xsmall", width="content"):
+        sort = st.selectbox(
+            "Sortieren nach",
+            list(options),
+            key=key,
+            bind="query-params" if shareable else None,
+            format_func=lambda value: options[value][0],
+            on_change=_reset_sort_direction,
+            args=(key, shareable),
+            width=220,
+            label_visibility=label_visibility,
+        )
+        default = options[sort][1]
+        if shareable:
+            order = st.query_params.get("order")
+            descending = default if order not in {"asc", "desc"} else order == "desc"
+        else:
+            descending = st.session_state.get(f"{key}_desc", default)
+        st.button(
+            "",
+            key=f"{key}_direction",
+            type="tertiary",
+            icon=":material/arrow_downward:" if descending else ":material/arrow_upward:",
+            help="Absteigend sortiert" if descending else "Aufsteigend sortiert",
+            on_click=_flip_sort_direction,
+            args=(key, default, descending, shareable),
+        )
+    return sort, descending
+
+
+def render_active_filters(values: dict[str, Any]) -> None:
+    """Name the active filters below the collapsed panel."""
+    if values:
+        st.caption(f"{len(values)} Filter aktiv: {', '.join(values)}")
 
 
 def render_filter_section(
@@ -206,8 +280,7 @@ def render_filter_section(
     clauses: list[SqlFilter] = []
     values: dict[str, Any] = {}
     defaults: dict[str, Any] = {}
-    with st.expander(label, expanded=False, icon=":material/filter_list:", key=f"{prefix}__section"):
-        grid = st.grid(max(1, min(len(fields), 3)), min_column_width=240)
+    with filter_panel(f"{prefix}__section", len(fields), label) as grid:
         for field in fields:
             field_key = f"{prefix}_{field.name}"
             if shareable:
@@ -246,7 +319,7 @@ def render_filter_section(
                 key=f"{prefix}__reset",
                 disabled=not values,
                 icon=":material/clear:",
-                on_click=_reset_filters if shareable else None,
+                on_click=reset_filters if shareable else None,
                 args=(defaults,) if shareable else None,
             )
             and not shareable
@@ -254,6 +327,5 @@ def render_filter_section(
             for name in [name for name in st.session_state if isinstance(name, str) and name.startswith(f"{prefix}_")]:
                 del st.session_state[name]
             st.rerun()
-    if values:
-        st.caption(f"{len(values)} Filter aktiv: {', '.join(values)}")
+    render_active_filters(values)
     return clauses, values

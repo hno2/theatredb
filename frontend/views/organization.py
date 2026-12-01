@@ -20,9 +20,54 @@ from backend.date_precision import parse_date as parse_domain_date
 from backend.entity_management import entities_by_ids, get_organization_profile
 from backend.models import Source
 from backend.orif import orif_document
-from frontend.views.helpers import entity_link, has_coordinates, render_orif_download, render_tags, theatre_city
+from frontend.management.filters import filter_panel, render_active_filters, render_sort, reset_filters
+from frontend.views.helpers import (
+    entity_anchor,
+    entity_link,
+    has_coordinates,
+    render_orif_download,
+    render_tags,
+    theatre_city,
+    theatre_label,
+)
+from frontend.views.personal import render_card_actions
 
 LOG = logging.getLogger(__name__)
+
+_PRODUCTION_CARD_CSS = """
+<style>
+[class*="st-key-production-card-"] {
+    padding: 1rem; height: 100%; box-sizing: border-box; gap: .25rem; justify-content: space-between;
+    border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 2px;
+}
+[class*="st-key-production-card-"] button { min-height: 0; padding: 0; line-height: 1; }
+[class*="st-key-production-card-"]:has(.production-card-title a:hover),
+[class*="st-key-production-card-"]:has(.production-card-title a:focus-visible) {
+    border-color: currentColor;
+}
+.production-card { position: relative; }
+.production-card-title { display: flex; align-items: start; gap: 1rem; margin-bottom: .75rem; }
+.production-card-title h4 { margin: 0; padding: 0; font-size: 1.35rem; line-height: 1.35; }
+.production-card-title a { color: inherit; text-decoration: none; overflow-wrap: anywhere; }
+.production-card-title a::after { content: ""; position: absolute; inset: 0; z-index: 1; }
+.production-card-chevron { margin-left: auto; font-size: 1.75rem; line-height: 1; }
+.production-card p { margin: .5rem 0 0; }
+.production-card-meta { font-size: .9rem; opacity: .8; }
+.production-card-theatre a, .production-card details { position: relative; z-index: 2; }
+.production-card-theatre a { color: inherit; }
+.production-card details { margin-top: .75rem; }
+.production-card summary { cursor: pointer; }
+.production-card-copy { white-space: pre-line; }
+.production-card-tags { display: flex; flex-wrap: wrap; gap: .35rem; }
+.production-card-tags span {
+    padding: .1rem .35rem; font-size: .8rem;
+    background: color-mix(in srgb, currentColor 8%, transparent);
+}
+</style>
+"""
+
+
+THEATRE_PRODUCTION_SORTS = {"premiere": ("Premiere", True), "name": ("Titel", False)}
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -229,55 +274,71 @@ def render_location(data: dict) -> None:
 
 
 def render_production_card(production: dict, *, compact: bool = False, show_organization: bool = True) -> None:
-    """Keep production links and details available within the timeline."""
-    with st.container(border=True):
-        st.text(production["name"])
-        entity_link("Produktion ansehen", "production", str(production["id"]))
-        organization = production.get("organization") or {}
-        if organization and show_organization:
-            entity_link(organization["name"], "organization", organization["id"])
-            if city := theatre_city(organization["name"], organization.get("address_locality")):
-                st.caption(city)
-        render_production_summary(production)
-        if production.get("description"):
-            if compact:
-                with st.expander("Beschreibung"):
-                    st.write(production["description"])
-            else:
-                st.write(production["description"])
-        if production.get("critics"):
-            with st.expander("Kritiken"):
-                for critic in production["critics"]:
-                    st.write(critic)
+    """Make the card a detail link while keeping theatre links independently usable."""
+    title = entity_anchor(production["name"], "production", str(production["id"]), path="detail")
+    parts = [
+        '<article class="production-card">',
+        (
+            f'<div class="production-card-title"><h4>{title}</h4>'
+            '<span class="production-card-chevron" aria-hidden="true">&#8250;</span></div>'
+        ),
+    ]
+    organization = production.get("organization") or {}
+    if organization and show_organization:
+        label = theatre_label(organization["name"], organization.get("address_locality"))
+        theatre = entity_anchor(label, "organization", organization["id"], path="detail")
+        parts.append(f'<p class="production-card-theatre">{theatre}</p>')
+    parts.extend(_production_summary_html(production))
+    if description := production.get("description"):
+        copy = f'<p class="production-card-copy">{escape(description)}</p>'
+        parts.append(f"<details><summary>Beschreibung</summary>{copy}</details>" if compact else copy)
+    if critics := production.get("critics"):
+        reviews = "".join(f'<p class="production-card-copy">{escape(critic)}</p>' for critic in critics)
+        parts.append(f"<details><summary>Kritiken</summary>{reviews}</details>")
+    parts.append("</article>")
+    with st.container(key=f"production-card-{production['id']}"):
+        st.html(_PRODUCTION_CARD_CSS + "".join(parts))
+        tags = production.get("tags")
+        with st.container(
+            horizontal=True, vertical_alignment="center", horizontal_alignment="left" if tags else "right"
+        ):
+            if tags:
+                badges = "".join(f"<span>{escape(tag)}</span>" for tag in dict.fromkeys(tags))
+                st.html(f'<div class="production-card-tags">{badges}</div>')
+            render_card_actions(production["id"])
 
 
-def render_production_summary(production: dict) -> None:
-    """Make recorded dates, guidance and credits visible before opening a profile."""
+def _production_summary_html(production: dict) -> list[str]:
     premiere = parse_date(production.get("premiere"))
     if premiere or production.get("premiere_year"):
-        st.caption(f"Premiere: {premiere_label(production)}")
+        date_line = f'<p class="production-card-meta">Premiere: {escape(premiere_label(production))}</p>'
     elif production.get("premiere"):
-        st.warning(f"Ungültiges Premierendatum: {production['premiere']}")
+        date_line = f'<p role="alert">Ungültiges Premierendatum: {escape(production["premiere"])}</p>'
     else:
-        st.caption("Premiere nicht hinterlegt")
+        date_line = '<p class="production-card-meta">Premiere nicht hinterlegt</p>'
+    parts = [date_line]
     details = []
     if production.get("duration") is not None:
         details.append(f"{production['duration']} Minuten")
     if production.get("suggested_min_age") is not None:
         details.append(f"Ab {production['suggested_min_age']} Jahren")
     if details:
-        st.caption(" · ".join(details))
-    render_tags(production.get("tags") or [])
+        parts.append(f'<p class="production-card-meta">{escape(" · ".join(details))}</p>')
     text = production.get("text") or {}
     if text.get("title"):
-        st.caption(f"Textgrundlage: {text['title']}")
+        parts.append(f'<p class="production-card-meta">Textgrundlage: {escape(text["title"])}</p>')
     credits = dict.fromkeys(
         (role_label(membership.get("role_name")), membership["person"]["name"])
         for membership in production.get("memberships") or []
         if (membership.get("person") or {}).get("name") and membership.get("role_name")
     )
     if credits:
-        st.caption(" · ".join(f"{role}: {name}" for role, name in credits))
+        parts.append(
+            '<p class="production-card-meta">'
+            + escape(" · ".join(f"{role}: {name}" for role, name in credits))
+            + "</p>"
+        )
+    return parts
 
 
 def production_credit_line(production: dict) -> str:
@@ -395,18 +456,27 @@ def render_production_list(productions: list[dict], organization_id: str) -> Non
         type="search",
         live="500ms",
     ).strip()
-    with st.expander("Filter", expanded=False):
+    keys = {
+        "Altersempfehlung": f"production_ages_{organization_id}",
+        "Schlagworte": f"production_tags_{organization_id}",
+        "Premiere im Zeitraum": f"production_dates_{organization_id}",
+        "Person": f"production_person_{organization_id}",
+    }
+    toolbar = st.container(horizontal=True, vertical_alignment="top", gap="medium")
+    with toolbar, filter_panel(f"production_filters_{organization_id}", len(keys)) as grid:
         ratings = sorted({row["suggested_min_age"] for row in productions if row.get("suggested_min_age") is not None})
         age_options = [f"Ab {age} Jahren" for age in ratings]
         if any(row.get("suggested_min_age") is None for row in productions):
             age_options.append("Nicht hinterlegt")
-        ages = st.multiselect("Altersempfehlung", age_options, key=f"production_ages_{organization_id}")
-        tags = st.multiselect(
-            "Schlagworte",
-            sorted({tag for row in productions for tag in row.get("tags") or []}),
-            key=f"production_tags_{organization_id}",
-            help="Ein Treffer muss mindestens eines der gewählten Schlagworte haben.",
-        )
+        with grid.cell():
+            ages = st.multiselect("Altersempfehlung", age_options, key=keys["Altersempfehlung"])
+        with grid.cell():
+            tags = st.multiselect(
+                "Schlagworte",
+                sorted({tag for row in productions for tag in row.get("tags") or []}),
+                key=keys["Schlagworte"],
+                help="Ein Treffer muss mindestens eines der gewählten Schlagworte haben.",
+            )
         dated, _ = production_dates(productions)
         dates = [premiere for premiere, _ in dated]
         dates.extend(
@@ -419,41 +489,54 @@ def render_production_list(productions: list[dict], organization_id: str) -> Non
             for row in productions
             if row.get("premiere_year") and parse_date(row.get("premiere")) is None
         )
-        premiere_range = st.date_input(
-            "Premiere im Zeitraum",
-            value=[],
-            min_value=min(dates) if dates else None,
-            max_value=max(dates) if dates else None,
-            format="DD.MM.YYYY",
-            key=f"production_dates_{organization_id}",
-            disabled=not dates,
-            help="Start- und Enddatum einschließen. Ohne Auswahl bleiben auch undatierte Produktionen sichtbar.",
+        with grid.cell():
+            premiere_range = st.date_input(
+                "Premiere im Zeitraum",
+                value=[],
+                min_value=min(dates) if dates else None,
+                max_value=max(dates) if dates else None,
+                format="DD.MM.YYYY",
+                key=keys["Premiere im Zeitraum"],
+                disabled=not dates,
+                help="Start- und Enddatum einschließen. Ohne Auswahl bleiben auch undatierte Produktionen sichtbar.",
+            )
+        with grid.cell():
+            person = st.text_input(
+                "Person suchen",
+                placeholder="Name aus Besetzung, Team oder Textbeiträgen",
+                key=keys["Person"],
+                type="search",
+                live="500ms",
+            ).strip()
+        active = {
+            label: value for label, value in zip(keys, (ages, tags, premiere_range, person), strict=True) if value
+        }
+        st.button(
+            "Filter zurücksetzen",
+            key=f"production_filters_{organization_id}__reset",
+            disabled=not active,
+            icon=":material/clear:",
+            on_click=reset_filters,
+            args=({key: "" if label == "Person" else [] for label, key in keys.items()},),
         )
-        person = st.text_input(
-            "Person suchen",
-            placeholder="Name aus Besetzung, Team oder Textbeiträgen",
-            key=f"production_person_{organization_id}",
-            type="search",
-            live="500ms",
-        ).strip()
+    with toolbar:
+        sort_by, descending = render_sort(
+            THEATRE_PRODUCTION_SORTS, key=f"production_order_{organization_id}", label_visibility="collapsed"
+        )
+    render_active_filters(active)
     if len(premiere_range) == 1:
         st.info("Bitte auch das Enddatum wählen. Der Zeitraumfilter ist noch nicht aktiv.")
-    order = st.selectbox(
-        "Sortierung",
-        ["Neueste zuerst", "Älteste zuerst", "Titel A-Z"],
-        key=f"production_order_{organization_id}",
-    )
     matching = filter_productions(productions, search, person, ages, premiere_range, tags)
     dated, undated = production_dates(matching)
-    dated.sort(key=lambda item: (item[0], item[1]["name"].casefold()), reverse=order == "Neueste zuerst")
+    dated.sort(key=lambda item: (item[0], item[1]["name"].casefold()), reverse=descending)
     ordered = [row for _, row in dated] + sorted(undated, key=lambda row: row["name"].casefold())
-    if order == "Titel A-Z":
-        ordered.sort(key=lambda row: row["name"].casefold())
+    if sort_by == "name":
+        ordered.sort(key=lambda row: row["name"].casefold(), reverse=descending)
     st.caption(f"{len(matching)} von {len(productions)} Produktionen")
     if not matching:
         st.info("Keine Produktionen für diese Suche und Filter gefunden.")
         return
-    page_key = f"theatre_page_{organization_id}_{search}_{person}_{ages}_{premiere_range}_{tags}_{order}"
+    page_key = f"theatre_page_{organization_id}_{search}_{person}_{ages}_{premiere_range}_{tags}_{sort_by}_{descending}"
     page = st.pagination((len(ordered) + 11) // 12, key=page_key) if len(ordered) > 12 else 1
     with st.container(gap="medium"):
         for production in ordered[(page - 1) * 12 : page * 12]:

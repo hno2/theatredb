@@ -163,6 +163,19 @@ def test_theatre_production_tags_are_pills_and_filterable(profile: ProfileFixtur
     assert [call.args[2] for call in links.call_args_list] == ["new"]
 
 
+def test_theatre_filters_use_shared_panel_and_reset(profile: ProfileFixture) -> None:
+    app, _, _ = profile
+    app.run()
+    reset = app.button(key="production_filters_theater-1__reset")
+    assert reset.disabled
+    app.multiselect(key="production_tags_theater-1").set_value(["Drama"]).run()
+    assert "1 Filter aktiv: Schlagworte" in [element.value for element in app.caption]
+    app.button(key="production_filters_theater-1__reset").click().run()
+    assert not app.exception
+    assert app.multiselect(key="production_tags_theater-1").value == []
+    assert not any("Filter aktiv" in element.value for element in app.caption)
+
+
 def test_sources_render_with_source_favicon(profile: ProfileFixture, monkeypatch: pytest.MonkeyPatch) -> None:
     app, _, _ = profile
     image = Mock()
@@ -278,13 +291,16 @@ def test_list_order_and_undated_entries(profile: ProfileFixture) -> None:
     assert [call.args[2] for call in links.call_args_list] == ["new", "old", "invalid", "none"]
     assert any("Ungültiges Premierendatum" in element.value for element in app.warning)
     links.reset_mock()
-    app.selectbox[0].set_value("Älteste zuerst").run()
+    app.button(key="production_order_theater-1_direction").click().run()
     assert not app.exception
     assert [call.args[2] for call in links.call_args_list] == ["old", "new", "invalid", "none"]
     assert not [element.value for element in app.markdown if element.value.startswith("####")]
     links.reset_mock()
-    app.selectbox[0].set_value("Titel A-Z").run()
+    app.selectbox(key="production_order_theater-1").set_value("name").run()
     assert [call.args[2] for call in links.call_args_list] == ["invalid", "old", "new", "none"]
+    links.reset_mock()
+    app.button(key="production_order_theater-1_direction").click().run()
+    assert [call.args[2] for call in links.call_args_list] == ["none", "new", "old", "invalid"]
 
 
 def test_empty_profile_has_honest_missing_data_messages(profile: ProfileFixture) -> None:

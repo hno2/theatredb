@@ -88,10 +88,11 @@ def test_production_directory_has_direct_links_and_theatre_context(directory) ->
     app.run()
     assert not app.exception
     assert_page_call(directory, Production, "", 0)
-    html = "\n".join(element.value for element in app.markdown)
+    html = "\n".join(element.proto.body for element in app.get("html"))
     assert "?kind=production&amp;id=production" in html
     assert "?kind=organization&amp;id=theatre" in html
-    assert any(element.value == "Premiere: 04.03.2026" for element in app.caption)
+    assert ">Bühne · Wien</a>" in html
+    assert "Premiere: 04.03.2026" in html
 
 
 def test_directory_search_pagination_and_changed_search_reset(directory) -> None:
