@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Self
 
 import pytest
@@ -423,21 +423,25 @@ def test_changed_cast_requires_review_without_overwriting(session) -> None:
     assert case.context["publisher_observations"][0]["women_max"] == 3
 
 
+async def _chunks(data: bytes):
+    await asyncio.sleep(0)
+    yield data
+
+
 @pytest.fixture
 def http(monkeypatch):
     responses, requests = {}, []
 
     class Response:
         status = 200
+        charset = "utf-8"
 
         def __init__(self, payload) -> None:
-            self.payload = payload
+            self.headers = {"Content-Type": "application/json"}
+            self.content = SimpleNamespace(iter_chunked=lambda size: _chunks(json.dumps(payload).encode()))
 
         def raise_for_status(self) -> None:
             pass
-
-        async def json(self):
-            return copy.deepcopy(self.payload)
 
     class Client:
         async def __aenter__(self) -> Self:

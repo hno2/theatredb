@@ -6,10 +6,9 @@ import asyncio
 import datetime as dt
 import json
 import re
-import time
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import urldefrag, urljoin
 
 import aiohttp
 import yaml
@@ -24,6 +23,7 @@ from tqdm import tqdm
 from tqdm.asyncio import tqdm as async_tqdm
 
 from backend.config import TEXT_TRANSLATION
+from backend.crawling.http import Fetcher
 from backend.ingestion.scraper_utils import (
     extract_author_info,
     infer_person_type,
@@ -287,17 +287,13 @@ class ConfigurableScraper:
     def __init__(self, config: ScraperConfig) -> None:
         """Bind validated rules and validate listing origins before any requests."""
         self.config = config
-        self._last_request = 0.0
+        self._http = Fetcher(config.base_url, delay=config.request_delay)
         for url in config.listing.urls:
             self.check_url(url)
 
     def check_url(self, url: str) -> str:
         """Keep all requests and redirects on the configured HTTP(S) origin."""
-        url = urldefrag(url)[0]
-        parts, base = urlsplit(url), urlsplit(self.config.base_url)
-        if parts.scheme != base.scheme or parts.netloc != base.netloc or parts.username or parts.password:
-            raise ValueError(f"URL outside configured origin: {url}")
-        return url
+        return self._http.check_url(url)
 
     def _base(self, tree: HTMLParser, url: str) -> str:
         node = tree.css_first("base[href]")
@@ -378,23 +374,8 @@ class ConfigurableScraper:
         return group.default_type if inferred == "actor" else inferred
 
     async def fetch(self, session: aiohttp.ClientSession, url: str) -> str:
-        """Fetch one page with bounded redirects, a timeout and a delay between requests."""
-        url = self.check_url(url)
-        for _ in range(6):
-            await asyncio.sleep(max(0, self.config.request_delay - (time.monotonic() - self._last_request)))
-            self._last_request = time.monotonic()
-            async with session.get(url, allow_redirects=False) as response:
-                if response.status in {301, 302, 303, 307, 308}:
-                    location = response.headers.get("Location")
-                    if not location:
-                        raise ValueError(f"Redirect without Location: {url}")
-                    url = self.check_url(urljoin(url, location))
-                    continue
-                response.raise_for_status()
-                if "html" not in response.headers.get("Content-Type", "").casefold():
-                    raise ValueError(f"Expected HTML at {url}")
-                return await response.text()
-        raise ValueError(f"Too many redirects: {url}")
+        """Fetch one page with bounded redirects, retries, a timeout and a delay between requests."""
+        return await self._http.fetch(session, url)
 
     def session(self) -> aiohttp.ClientSession:
         """Create a session using this venue's timeout and user agent."""

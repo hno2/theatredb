@@ -58,7 +58,9 @@ Minimal generic-source config:
 }
 ```
 
-Listing URLs must stay on the configured origin. Selectors and fields are
+Listing URLs must stay on the configured origin. Crawls use the shared
+transport in `http.py` (also used by the CLI downloaders) plus a conditional
+`CrawlPage` cache and checkpoints. Selectors and fields are
 validated before a run; relationship fields need a dedicated adapter. Respect
 source permissions and robots policies. Artifacts are stored under
 `data/crawls/` locally and in the `crawl-data` Docker volume.

@@ -22,7 +22,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from streamlit.testing.v1 import AppTest
 
 from backend import user_management
-from backend.crawling import queue, runner, service
+from backend.crawling import http, queue, runner, service
 from backend.crawling.config import DEFINITION
 from backend.crawling.schema import ensure_queue_schema
 from backend.models import (
@@ -425,8 +425,8 @@ def test_parser_change_reprocesses_304_without_reimporting_everything(db: Engine
 
 def test_transient_http_retry_and_long_retry_after(db: Engine, monkeypatch) -> None:
     source, _ = setup_source(db)
-    original_delay = runner._retry_delay
-    monkeypatch.setattr(runner, "_retry_delay", lambda error, attempts: 0.001)
+    original_delay = http.retry_delay
+    monkeypatch.setattr(http, "retry_delay", lambda *args: 0.001)
 
     async def scenario() -> None:
         async with site() as (base, state):
@@ -437,7 +437,7 @@ def test_transient_http_retry_and_long_retry_after(db: Engine, monkeypatch) -> N
             assert run.status == "succeeded"
             assert run.stats["requests"] == 4
             assert run.stats["changed"] == 1
-            monkeypatch.setattr(runner, "_retry_delay", original_delay)
+            monkeypatch.setattr(http, "retry_delay", original_delay)
             state["status"]["/list"] = 429
             state["retry_after"] = "3600"
             state["requests"].clear()

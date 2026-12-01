@@ -9,9 +9,8 @@ import math
 import re
 import unicodedata
 import uuid
-from collections.abc import Awaitable, Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
-from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from itertools import batched, chain
 from pathlib import Path
@@ -28,6 +27,7 @@ from sqlmodel import Session, SQLModel, col, select
 from tqdm import tqdm
 
 from backend.config import IMAGE_SIGNATURES, canonical_role, credit_role
+from backend.crawling.http import Fetcher, parallel
 from backend.date_precision import parse_date
 from backend.ingestion.snapshots import digest, snapshot_path, without_null_fields
 from backend.ingestion.staging import validate_records
@@ -72,72 +72,11 @@ type PreparedCredit = tuple[str, str] | tuple[str, str, str | None]
 type PreparedProduction = tuple[str, str | None, str, dict, list[PreparedCredit]]
 
 
-async def _parallel[T, R](
-    values: Iterable[T],
-    action: Callable[[T], Awaitable[R]],
-    concurrency: int,
-    *,
-    progress: tqdm | None = None,
-    checkpoint: Callable[[], None] | None = None,
-) -> list[R]:
-    if concurrency < 1:
-        raise ValueError("Concurrency must be positive")
-    iterator = enumerate(values)
-    results: dict[int, R] = {}
-
-    async def worker() -> None:
-        for index, value in iterator:
-            results[index] = await action(value)
-            if progress is not None:
-                progress.update()
-            if checkpoint is not None and len(results) % concurrency == 0:
-                checkpoint()
-            await asyncio.sleep(0)
-
-    tasks = [asyncio.create_task(worker()) for _ in range(concurrency)]
-    try:
-        await asyncio.gather(*tasks)
-    finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if checkpoint is not None:
-            checkpoint()
-    return [results[index] for index in sorted(results)]
-
-
-async def _response(session: aiohttp.ClientSession, url: str, attempt: int) -> bytes | float:
-    async with session.get(url) as response:
-        if response.status != 429 and response.status < 500:
-            response.raise_for_status()
-            return await response.read()
-        if attempt == 4:
-            response.raise_for_status()
-        retry_after = response.headers.get("Retry-After")
-        if retry_after:
-            try:
-                return float(retry_after)
-            except ValueError:
-                return max(0, (parsedate_to_datetime(retry_after) - dt.datetime.now(dt.UTC)).total_seconds())
-        return 1.5 * 2**attempt
+FETCHER = Fetcher(SITE, "https://media.theapolis.de", accept=None, attempts=5, max_wait=math.inf)
 
 
 async def _fetch(session: aiohttp.ClientSession, url: str) -> bytes:
-    for attempt in range(5):
-        delay = 1.5 * 2**attempt
-        try:
-            result = await _response(session, url, attempt)
-        except TimeoutError, aiohttp.ClientConnectionError:
-            if attempt == 4:
-                raise
-        else:
-            if isinstance(result, bytes):
-                return result
-            delay = result
-        LOG.warning("Retrying %s in %.1fs (attempt %s/5)", url, delay, attempt + 1)
-        await asyncio.sleep(delay)
-    raise RuntimeError(f"Failed to fetch {url}")
+    return await FETCHER.read(session, url)
 
 
 def _session(concurrency: int) -> aiohttp.ClientSession:
@@ -404,7 +343,7 @@ async def _enrich_people(
             await cache.put(name, profile)
 
     with tqdm(total=len(names), desc="People profiles", unit="profile") as progress:
-        await _parallel(
+        await parallel(
             names,
             enrich,
             concurrency,
@@ -452,7 +391,7 @@ async def _enrich_organizations(
     first = await page(1)
     pages = math.ceil(first["totalCount"] / first["numItemsPerPage"])
     with tqdm(total=pages, initial=1, desc="Organization pages", unit="page") as progress:
-        await _parallel(range(2, pages + 1), page, concurrency, progress=progress, checkpoint=checkpoint)
+        await parallel(range(2, pages + 1), page, concurrency, progress=progress, checkpoint=checkpoint)
     if missing := organizations.keys() - found:
         LOG.warning("%s Theapolis organizations missing from directory; production summaries retained", len(missing))
 
@@ -519,7 +458,7 @@ async def download(output: Path | None = None, *, concurrency: int = 10, max_pag
         total_pages = math.ceil(first["totalCount"] / first["numItemsPerPage"])
         pages = min(total_pages, max_pages or total_pages)
         with tqdm(total=pages, initial=1, desc="Production pages", unit="page") as progress:
-            await _parallel(range(2, pages + 1), page, concurrency, progress=progress, checkpoint=checkpoint_pages)
+            await parallel(range(2, pages + 1), page, concurrency, progress=progress, checkpoint=checkpoint_pages)
         if not items:
             raise ValueError("Theapolis returned no productions")
         try:
@@ -575,7 +514,7 @@ async def _profile_directory(session: aiohttp.ClientSession, names: set[str], co
         raise ValueError("Theapolis returned an invalid profile directory page size")
     pages = math.ceil(total / page_size)
     with tqdm(total=pages, initial=1, desc="Profile directory", unit="page") as progress:
-        results = await _parallel(range(2, pages + 1), page, concurrency, progress=progress)
+        results = await parallel(range(2, pages + 1), page, concurrency, progress=progress)
     if len(seen) != total or any(result != (total, page_size) for result in results):
         raise ValueError("Theapolis profile directory changed during download; retry to resume")
     return matches
@@ -625,7 +564,7 @@ async def _archive_profiles(
         archive.cache_profile(name, profile, now)
 
     with tqdm(total=len(remaining), desc="New or expired profile lookups", unit="profile") as progress:
-        await _parallel(sorted(remaining), lookup, concurrency, progress=progress, checkpoint=archive.db.commit)
+        await parallel(sorted(remaining), lookup, concurrency, progress=progress, checkpoint=archive.db.commit)
     return profiles
 
 
@@ -707,7 +646,7 @@ async def download_archive(
 
             completed = archive.completed_pages(run)
             with tqdm(total=pages, initial=len(completed), desc="Production pages", unit="page") as progress:
-                await _parallel(
+                await parallel(
                     (number for number in range(1, pages + 1) if number not in completed),
                     page,
                     concurrency,
@@ -919,7 +858,7 @@ async def _download_participations(
         pending.append((identity, entry, time()))
 
     with tqdm(total=len(targets), desc="Cast and crew API", unit="production") as progress:
-        await _parallel(targets, fetch, concurrency, progress=progress, checkpoint=checkpoint)
+        await parallel(targets, fetch, concurrency, progress=progress, checkpoint=checkpoint)
 
 
 async def download_credits(path: Path, *, concurrency: int = DETAIL_CONCURRENCY) -> int:
@@ -983,7 +922,7 @@ async def _profile_pages(session: aiohttp.ClientSession, concurrency: int, limit
         return _sitemap_locations(await _fetch(session, url))
 
     with tqdm(total=len(maps), desc="Sitemaps", unit="sitemap") as progress:
-        sitemap_groups = await _parallel(maps, locations, concurrency, progress=progress)
+        sitemap_groups = await parallel(maps, locations, concurrency, progress=progress)
     pages = list(
         dict.fromkeys(
             _site_url(url)
@@ -1048,9 +987,7 @@ async def download_images(output: Path = DEFAULT_IMAGES, *, concurrency: int = 1
         failures = 0
         with tqdm(total=len(pages), desc="Profile images", unit="profile") as progress:
             for start in range(0, len(pages), concurrency):
-                for result in await _parallel(
-                    pages[start : start + concurrency], image, concurrency, progress=progress
-                ):
+                for result in await parallel(pages[start : start + concurrency], image, concurrency, progress=progress):
                     failures += result["status"] == "failed"
                     manifest[f"{result['kind']}/{result['id']}"] = result
                 _write_json(manifest_path, manifest)

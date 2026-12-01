@@ -7,6 +7,12 @@ ambiguous matches wait for review. See the [crawler guide](../crawling/README.md
 for managed background crawls. Import behavior and data guarantees are in the
 [product specification](../../specs/specification.md).
 
+All downloaders (Theapolis, Rowohlt, configurable theatres) and
+managed crawls share one HTTP transport, `backend.crawling.http.Fetcher`:
+same-origin checks on every redirect, request spacing, 5 MiB bodies,
+Content-Type checks and 429/5xx/timeout retries honoring `Retry-After`.
+`parallel()` there is the shared ordered worker pool. Parsers stay per site.
+
 ## Scrape a theatre
 
 Run commands from the repository root. Install scraper dependencies if needed:

@@ -17,6 +17,7 @@ from selectolax.lexbor import LexborHTMLParser
 from sqlmodel import Session
 from tqdm import tqdm
 
+from backend.crawling.http import Fetcher
 from backend.ingestion.publishers import PublisherText, ingest_text_metadata
 
 API = "https://website-api.metadaten-holtzbrinckverlage.de/rowohlt-theater/plays"
@@ -157,13 +158,11 @@ def _api_url(value: str) -> str:
     return url
 
 
+FETCHER = Fetcher(API, delay=0.2, accept=("json",))
+
+
 async def _fetch(session: aiohttp.ClientSession, url: str) -> dict:
-    await asyncio.sleep(0.2)
-    async with session.get(url, allow_redirects=False) as response:
-        response.raise_for_status()
-        if response.status != 200:
-            raise ValueError(f"Unexpected Rowohlt HTTP status: {response.status}")
-        return await response.json()
+    return json.loads(await FETCHER.fetch(session, url))
 
 
 async def download(*, limit: int | None = None, play_id: int | None = None) -> list[dict]:

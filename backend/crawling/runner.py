@@ -6,17 +6,16 @@ import logging
 import math
 import os
 import re
-import time
 import uuid
 from contextlib import suppress
-from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import urldefrag, urljoin
 
 import aiohttp
 from selectolax.lexbor import LexborHTMLParser
 from sqlmodel import Session, select
 
+from backend.crawling import http
 from backend.crawling.config import DEFINITION, RecordCrawl, TheatreCrawl
 from backend.crawling.service import ACTIVE, utcnow
 from backend.ingestion.configurable import ConfigurableScraper, PageKind, extract_field
@@ -27,7 +26,6 @@ from backend.reconciliation import canonical_url, propose_record, validate_paylo
 from backend.user_management import get_session
 
 LOG = logging.getLogger(__name__)
-MAX_BODY = 5 * 1024 * 1024
 MAX_RECORDS = 10000
 
 
@@ -72,32 +70,22 @@ def payload_hash(value: object) -> str:
     return digest(value)
 
 
-class Fetcher:
-    """Bounded, cancellable conditional HTTP transport shared by both adapters."""
+class Fetcher(http.Fetcher):
+    """Shared transport plus conditional CrawlPage cache, checkpoint fencing and per-source serialization."""
 
     def __init__(self, run: CrawlRun, *, base_url: str, user_agent: str, timeout: float, delay: float) -> None:
         """Bind cache identity and request policy to this source/run."""
+        if not math.isfinite(timeout):
+            raise ValueError("Request timeout and delay must be finite")
+        super().__init__(base_url, delay=delay)
         self.run_id = run.id
         self.source_id = run.source_id
         self.force = run.force_fetch
-        self.base_url = base_url
         self.user_agent = user_agent
         self.timeout = timeout
-        self.delay = delay
-        if not math.isfinite(timeout) or not math.isfinite(delay):
-            raise ValueError("Request timeout and delay must be finite")
         self.variant = digest([user_agent, "text/html"])
-        self.lock = asyncio.Lock()
-        self.last_request = 0.0
+        self.serial = asyncio.Lock()
         self.stats = {"requests": 0, "not_modified": 0, "bytes": 0}
-
-    def check_url(self, url: str) -> str:
-        """Apply the existing same-origin policy to discovery and every redirect."""
-        url = urldefrag(url)[0]
-        parts, base = urlsplit(url), urlsplit(self.base_url)
-        if parts.scheme != base.scheme or parts.netloc != base.netloc or parts.username or parts.password:
-            raise ValueError(f"URL outside configured origin: {url}")
-        return url
 
     def session(self) -> aiohttp.ClientSession:
         """Keep total request timeout and representation headers explicit."""
@@ -108,8 +96,8 @@ class Fetcher:
 
     async def fetch(self, session: aiohttp.ClientSession, url: str) -> str:
         """Serialize per-source requests to enforce politeness even with theatre fan-out."""
-        async with self.lock:
-            return await self._fetch(session, self.check_url(url))
+        async with self.serial:
+            return await super().fetch(session, url)
 
     def _cached(self, url: str) -> CrawlPage | None:
         with get_session() as session:
@@ -119,74 +107,30 @@ class Fetcher:
                 )
             ).first()
 
-    async def _fetch(self, session: aiohttp.ClientSession, url: str) -> str:
-        redirects = 0
-        attempts = 0
-        while True:
-            checkpoint(self.run_id, stats=self.stats)
-            cached = self._cached(url)
-            headers = {}
-            if cached is not None and not self.force:
-                if cached.etag:
-                    headers["If-None-Match"] = cached.etag
-                if cached.last_modified:
-                    headers["If-Modified-Since"] = cached.last_modified
-            await asyncio.sleep(max(0, self.delay - (time.monotonic() - self.last_request)))
-            self.last_request = time.monotonic()
-            try:
-                result, redirect = await self._request(session, url, headers, cached)
-            except (TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientResponseError) as error:
-                if isinstance(error, aiohttp.ClientResponseError) and error.status != 429 and error.status < 500:
-                    raise
-                attempts += 1
-                if attempts >= 4:
-                    raise
-                delay = _retry_delay(error, attempts)
-                LOG.warning("Retrying %s after %s: %s", url, delay, error)
-                await asyncio.sleep(delay)
-                continue
-            if not redirect:
-                return result
-            redirects += 1
-            if redirects > 5:
-                raise ValueError(f"Too many redirects: {url}")
-            url = self.check_url(result)
-
-    async def _request(
-        self,
-        session: aiohttp.ClientSession,
-        url: str,
-        headers: dict[str, str],
-        cached: CrawlPage | None,
-    ) -> tuple[str, bool]:
+    async def _request(self, session: aiohttp.ClientSession, url: str) -> tuple[bytes, str] | str:
+        checkpoint(self.run_id, stats=self.stats)
+        cached = self._cached(url)
+        headers = {}
+        if cached is not None and not self.force:
+            if cached.etag:
+                headers["If-None-Match"] = cached.etag
+            if cached.last_modified:
+                headers["If-Modified-Since"] = cached.last_modified
         async with session.get(url, headers=headers, allow_redirects=False) as response:
             self.stats["requests"] += 1
-            if response.status in {301, 302, 303, 307, 308}:
-                location = response.headers.get("Location")
-                if not location:
-                    raise ValueError(f"Redirect without Location: {url}")
-                return urljoin(url, location), True
+            if response.status in http.REDIRECTS:
+                return http.location(response, url)
             if response.status == 304:
                 if cached is None or self.force or not headers:
                     raise ValueError(f"304 without a usable cache at {url}")
                 self.stats["not_modified"] += 1
                 self._save_page(url, cached.body, response, cached=cached)
-                return cached.body, False
+                return cached.body.encode(), "utf-8"
             response.raise_for_status()
-            body = await self._read(response, url)
-            self._save_page(url, body, response)
-            return body, False
-
-    async def _read(self, response: aiohttp.ClientResponse, url: str) -> str:
-        if response.status != 200 or "html" not in response.headers.get("Content-Type", "").casefold():
-            raise ValueError(f"Expected HTML 200 response at {url}")
-        data = bytearray()
-        async for chunk in response.content.iter_chunked(65536):
-            data.extend(chunk)
-            if len(data) > MAX_BODY:
-                raise ValueError(f"Page exceeds {MAX_BODY} bytes: {url}")
-        self.stats["bytes"] += len(data)
-        return data.decode(response.charset or "utf-8")
+            data, charset = await self._read(response, url)
+            self.stats["bytes"] += len(data)
+            self._save_page(url, data.decode(charset), response)
+            return data, charset
 
     def _save_page(
         self, url: str, body: str, response: aiohttp.ClientResponse, *, cached: CrawlPage | None = None
@@ -209,21 +153,6 @@ class Fetcher:
             session.add(page)
             session.add(run)
             session.commit()
-
-
-def _retry_delay(error: Exception, attempts: int) -> float:
-    header = (
-        error.headers.get("Retry-After") if isinstance(error, aiohttp.ClientResponseError) and error.headers else None
-    )
-    if not header:
-        return min(60.0, 2**attempts)
-    try:
-        seconds = float(header)
-    except ValueError:
-        seconds = (parsedate_to_datetime(header) - utcnow()).total_seconds()
-    if not math.isfinite(seconds) or seconds > 120:
-        raise ValueError(f"Retry-After {header!r} exceeds the worker wait budget; retry this crawl later")
-    return max(0, seconds)
 
 
 class IncrementalTheatreScraper(ConfigurableScraper):

@@ -571,7 +571,7 @@ def test_parallel_failure_stops_pending_tasks_before_checkpoint():
 
     with pytest.raises(ValueError, match="failed"):
         asyncio.run(
-            theapolis._parallel(
+            theapolis.parallel(
                 [1, 2, 3],
                 action,
                 3,
@@ -598,7 +598,7 @@ def test_parallel_workers_do_not_wait_for_slow_peer_and_preserve_order():
             active -= 1
             return value
 
-        results = await theapolis._parallel(range(1, 6), action, 2)
+        results = await theapolis.parallel(range(1, 6), action, 2)
         assert results == [1, 2, 3, 4, 5]
         assert peak == 2
 
@@ -2093,37 +2093,6 @@ def test_missing_image_logged_and_unsafe_images_rejected(caplog):
     assert "No profile image" in caplog.text
     with pytest.raises(ValueError, match="Unexpected"):
         theapolis.profile_image(b'<meta property="og:image" content="http://localhost/private">', theapolis.SITE)
-
-
-def test_fetch_retries_then_propagates_http_errors(monkeypatch):
-    attempts = []
-
-    async def response(session, url, attempt):
-        await asyncio.sleep(0)
-        attempts.append(attempt)
-        if attempt == 0:
-            return 0.0
-        if attempt == 1:
-            return 0.0
-        return b"ok"
-
-    monkeypatch.setattr(theapolis, "_response", response)
-
-    async def run():
-        async with theapolis._session(1) as session:
-            return await theapolis._fetch(session, "https://example.test")
-
-    assert asyncio.run(run()) == b"ok"
-    assert attempts == [0, 1, 2]
-
-    async def error(session, url, attempt):
-        await asyncio.sleep(0)
-        info = aiohttp.RequestInfo(URL(url), "GET", CIMultiDictProxy(CIMultiDict()))
-        raise aiohttp.ClientResponseError(info, (), status=403)
-
-    monkeypatch.setattr(theapolis, "_response", error)
-    with pytest.raises(aiohttp.ClientResponseError):
-        asyncio.run(run())
 
 
 def test_missing_organization_stays_unknown(db, tmp_path, item):
