@@ -286,6 +286,38 @@ def test_signed_in_actions_save_wish_and_stars(app_db):
     assert (entry.want_to_see, entry.rating, entry.review) == (True, 4, "Großartig")
 
 
+CARD = """
+import streamlit as st
+from frontend.views.personal import render_card_actions
+st.session_state["_principal"] = st.session_state.get("who")
+render_card_actions(st.session_state.target)
+"""
+
+
+def test_card_actions_hidden_when_anonymous_and_filled_when_set(app_db):
+    with Session(app_db) as session:
+        production = Production(name="Staging")
+        session.add(production)
+        session.commit()
+        target = production.id
+        user = _user(session)
+    app = AppTest.from_string(CARD)
+    app.session_state.target = target
+    app.run()
+    assert not app.button
+    app.session_state.who = auth.Principal(user, "Reader", is_admin=False)
+    app.run()
+    want = app.button(key=f"card_{user}_{target}_want")
+    assert want.proto.type == "tertiary"
+    want.click().run()
+    assert app.button(key=f"card_{user}_{target}_want").proto.type == "primary"
+    app.feedback[0].set_value(2)
+    app.button[-1].click().run()  # opinion form submit
+    assert not app.exception
+    with Session(app_db) as session:
+        assert library.status(session, user, "production", target)["rating"] == 3
+
+
 WHO = """
 import streamlit as st
 from frontend.auth import current_user

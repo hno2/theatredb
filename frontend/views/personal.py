@@ -120,6 +120,47 @@ def _playlist_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict
         st.form_submit_button("Hinzufügen", icon=":material/playlist_add:", on_click=submit)
 
 
+def render_card_actions(production_id: str | uuid.UUID) -> None:
+    """Icon-only Gesehen / Merken / Bewerten on production cards; hidden for anonymous visitors."""
+    user = principal()
+    if user is None:
+        return
+    target_id = uuid.UUID(str(production_id))
+    # shortcut: one status lookup per card, batch it in backend.library if pages grow beyond a few dozen cards.
+    with get_session() as session:
+        state = library.status(session, user.id, "production", target_id)
+    key = f"card_{user.id}_{target_id}"
+    watches, want, rating = state["watches"], state["want"], state["rating"]
+    with st.container(horizontal=True, width="content", gap="xsmall"):
+        with st.popover(
+            "",
+            icon=":material/visibility:",
+            type="primary" if watches else "tertiary",
+            help=f"{len(watches)} mal gesehen" if watches else "Gesehen",
+            key=f"{key}_seen",
+        ):
+            _visits(user, watches, "Gesehen")
+            _visit_form(user, "production", target_id, "watched", {})
+        st.button(
+            "",
+            icon=":material/bookmark:" if want else ":material/bookmark_border:",
+            type="primary" if want else "tertiary",
+            help="Gemerkt: von der Merkliste nehmen" if want else "Merken",
+            key=f"{key}_want",
+            on_click=save,
+            args=(library.set_want, user.id, "production", target_id, not want),
+            kwargs={"done": "Merkliste aktualisiert"},
+        )
+        with st.popover(
+            "",
+            icon=":material/star:" if rating else ":material/star_border:",
+            type="primary" if rating or state["review"] else "tertiary",
+            help=f"{rating} von 5 Sternen" if rating else "Bewerten",
+            key=f"{key}_rating",
+        ):
+            _opinion_form(user, "production", target_id, state)
+
+
 def render_actions(kind: str, target_id: str | uuid.UUID, productions: dict[str, str] | None = None) -> None:
     """Merken / Gelesen / Gesehen / Bewerten / Liste; anonymous visitors get a gentle login nudge instead."""
     user = principal()
