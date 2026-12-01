@@ -242,7 +242,6 @@ def _render_sort() -> tuple[Literal["name", "premiere"], bool]:
 def render_catalog(kind: str) -> None:
     """Render a public catalog with URL-bound search and filters."""
     model, title, intro, chart_title, fields = CATALOGS[kind]
-    st.caption("THEATERDB / ENTDECKEN")
     st.title(title)
     st.caption(intro)
     fields = [*fields, *_extra_filter_fields(kind)]

@@ -220,7 +220,7 @@ def render_location(data: dict) -> None:
                 pd.DataFrame([{"lat": data["latitude"], "lon": data["longitude"]}]),
                 zoom=12,
                 height=300,
-                color="#8b3a32",
+                color="#1d5c4a",
             )
         else:
             st.info("Für dieses Theater sind noch keine gültigen Standortkoordinaten hinterlegt.")
@@ -547,7 +547,6 @@ def render_sources(sources: list[dict], *, compact: bool = False) -> None:
 
 def render_organization(data: dict) -> None:
     """Render a German theatre profile with location, premiere timeline and citations."""
-    st.caption("THEATERDB / THEATERPORTRÄT")
     st.title(data["name"])
     context = list(
         filter(
@@ -578,7 +577,7 @@ def render_organization(data: dict) -> None:
         ("Quellennachweise", len(sources)),
     ]
     for column, (label, value) in zip(st.columns(3), metrics, strict=True):
-        column.metric(label, value, border=True)
+        column.metric(label, value)
     st.space("small")
     render_location(data)
     st.divider()

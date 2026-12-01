@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import streamlit as st
 
 from frontend.auth import current_user, login_button
@@ -5,7 +7,9 @@ from frontend.i18n import gettext_text as _
 from frontend.version import render_github_link
 from frontend.views.settings import render_verified_toggle
 
-st.set_page_config(page_title="TheaterDB", layout="wide")
+_STATIC = Path(__file__).parent / "static"
+st.set_page_config(page_title="Abendzettel", page_icon=str(_STATIC / "abendzettel-favicon.svg"), layout="wide")
+st.logo(str(_STATIC / "abendzettel-wordmark.svg"), size="large")
 
 with st.sidebar:
     st.toggle("English", key="_language_english")
@@ -24,7 +28,7 @@ with st.sidebar:
             st.button(_("Sign out"), icon=":material/logout:", on_click=st.logout)
 
 if "_flash" in st.session_state:
-    st.toast(st.session_state.pop("_flash"), icon="✅")
+    st.toast(st.session_state.pop("_flash"), icon=":material/check:")
 pages = {
     _("Discover"): [
         st.Page("views/overview.py", title=_("Home"), icon=":material/map:", default=True),

@@ -46,7 +46,6 @@ def render_stagings(rows: list[dict], *, only_current: bool = False) -> None:
 
 def render_text_page(data: dict) -> None:
     """Show one text version publicly."""
-    st.caption("THEATERDB / TEXT")
     st.title(data["title"])
     genre = data.get("genre") or ""
     facts = [

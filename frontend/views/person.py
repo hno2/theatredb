@@ -33,7 +33,6 @@ def collaboration_groups(productions: list[dict], person_id: str) -> tuple[dict[
 
 def render_person_header(data: dict) -> None:
     """Show biographical data without inventing missing dates or links."""
-    st.caption("THEATERDB / PERSON")
     st.title(data["name"])
     context = [*(data.get("type") or []), data.get("nationality")]
     if any(context):
@@ -59,7 +58,7 @@ def render_person(data: dict) -> None:
     theatres, people = collaboration_groups(productions, str(data["id"]))
     metrics = [("Produktionen", len(productions)), ("Theater", len(theatres)), ("Mitwirkende", len(people))]
     for column, (label, value) in zip(st.columns(3), metrics, strict=True):
-        column.metric(label, value, border=True)
+        column.metric(label, value)
     production_tab, collaboration_tab, source_tab = st.tabs(["Produktionen", "Zusammenarbeit", "Quellen & Nachweise"])
     with production_tab:
         st.subheader("Produktionen")

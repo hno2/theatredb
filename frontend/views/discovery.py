@@ -27,7 +27,6 @@ def render_pagination(page: int, pages: int, page_key: str, position: str) -> No
 @st.fragment
 def render_discovery(initial_kind: str = "organization") -> None:
     """Offer direct detail links without requiring an entity selection first."""
-    st.caption("THEATERDB / ENTDECKEN")
     st.title("Theater und Produktionen entdecken")
     st.write("Einträge direkt öffnen oder nach Titel, Theater und Ort suchen.")
     kinds = list(DISCOVERY_KINDS)

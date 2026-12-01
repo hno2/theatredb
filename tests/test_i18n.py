@@ -40,12 +40,12 @@ def test_app_language_switch_preserves_default_and_translates_home(tmp_path, mon
     monkeypatch.setattr(auth, "current_user", lambda: None)
     app = AppTest.from_file("../frontend/app.py", default_timeout=10).run()
     assert not app.exception
-    assert app.title[0].value == "Theaterlandschaft entdecken"
+    assert app.title[0].value == "Wer spielte was, wann, wo."
 
     app.session_state["_language_english"] = True
     app.run()
     assert not app.exception
-    assert app.title[0].value == "Discover the theatre landscape"
+    assert app.title[0].value == "Who played what, when, where."
     assert any(item.value == "Find theatres" for item in app.subheader)
     engine.dispose()
 

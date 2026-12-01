@@ -52,7 +52,7 @@ def theater_map(data: pd.DataFrame) -> pdk.Deck:
                 id="theaters",
                 data=data.drop(columns="detail").sort_values(["name", "id"], kind="stable").to_dict("records"),
                 get_position="[lon, lat]",
-                get_fill_color=[139, 58, 50, 200],
+                get_fill_color=[29, 92, 74, 210],
                 get_line_color=[255, 255, 255],
                 get_radius=650,
                 radius_min_pixels=5,
@@ -145,14 +145,12 @@ def _render_theatre_search(only_verified: bool, total: int) -> None:
 
 def render_overview() -> None:
     """Render the entry point to the theatre database."""
-    st.caption(_("THEATERDB / THEATRE IN THE GERMAN-SPEAKING WORLD"))
-    st.title(_("Discover the theatre landscape"))
+    st.title(_("Who played what, when, where."))
     st.markdown(
         _(
-            "Which people, plays and productions connect theatres? "
-            "TheaterDB collects information about theatres in the German-speaking world. "
-            "The aim is to **make patterns and connections between theatres visible** "
-            "and explore the theatre landscape together."
+            "Abendzettel records productions at theatres in the German-speaking world: "
+            "who directed, who was on stage, which text it was based on, "
+            "and where each piece of information comes from."
         )
     )
 
@@ -168,7 +166,7 @@ def render_overview() -> None:
         (_("People"), counts[Person], _("All people recorded in the database.")),
     ]
     for column, (label, value, help_text) in zip(st.columns(4), metrics, strict=True):
-        column.metric(label, f"{value:,}".replace(",", "."), help=help_text, border=True)
+        column.metric(label, f"{value:,}".replace(",", "."), help=help_text)
     st.caption(
         _(
             "Recorded data · {texts} texts · {awards} awards · {sources} sources. "
@@ -213,7 +211,6 @@ def render_overview() -> None:
                 x=_("City"),
                 y=_("Entries"),
                 horizontal=True,
-                color="#8b3a32",
                 height=220,
                 sort="-" + _("Entries"),
             )

@@ -1,15 +1,96 @@
 [browser]
 gatherUsageStats=false
 
+[client]
+toolbarMode = "minimal"
+
 [server]
 headless=true
+# Serves frontend/static; fonts are self-hosted so no visitor data goes to Google Fonts.
+enableStaticServing = true
 
+# Abendzettel: a printed cast sheet. White paper, black ink, one spot colour
+# (green-room green). Sharp corners and hairline rules instead of soft cards.
 [theme]
 base = "light"
-primaryColor = "#8b3a32"
-backgroundColor = "#faf9f6"
-secondaryBackgroundColor = "#f0eee8"
-textColor = "#292825"
-font = "sans-serif"
-headingFont = "serif"
-chartCategoricalColors = ["#8b3a32", "#64756b", "#aa8755", "#6a7886"]
+primaryColor = "#1d5c4a"
+linkColor = "#1d5c4a"
+linkUnderline = true
+backgroundColor = "#fcfcfa"
+secondaryBackgroundColor = "#eff0eb"
+textColor = "#161615"
+borderColor = "#cfd1c9"
+blueColor = "#3f5f78"
+greenColor = "#1d5c4a"
+showWidgetBorder = true
+showSidebarBorder = true
+baseRadius = "2px"
+buttonRadius = "2px"
+font = "IBM Plex Sans"
+headingFont = "Archivo"
+codeFont = "IBM Plex Mono"
+headingFontWeights = [800, 700, 700, 600, 600, 600]
+metricValueFontWeight = 500
+dataframeHeaderBackgroundColor = "#eff0eb"
+chartCategoricalColors = ["#1d5c4a", "#5c605a", "#b57d22", "#3f5f78", "#9a8f7c", "#7da38f"]
+chartSequentialColors = ["#e6efe9", "#cddfd4", "#b2cdbe", "#96baa7", "#79a690", "#5d9179", "#437c64", "#2f6a53", "#1d5c4a", "#103f32"]
+
+[theme.sidebar]
+backgroundColor = "#f3f4f0"
+secondaryBackgroundColor = "#fcfcfa"
+
+[[theme.fontFaces]]
+family = "IBM Plex Sans"
+url = "app/static/fonts/ibm-plex-sans-latin-wght-normal.woff2"
+weight = "100 700"
+style = "normal"
+unicodeRange = "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD"
+
+[[theme.fontFaces]]
+family = "IBM Plex Sans"
+url = "app/static/fonts/ibm-plex-sans-latin-ext-wght-normal.woff2"
+weight = "100 700"
+style = "normal"
+unicodeRange = "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF"
+
+[[theme.fontFaces]]
+family = "IBM Plex Sans"
+url = "app/static/fonts/ibm-plex-sans-latin-wght-italic.woff2"
+weight = "100 700"
+style = "italic"
+unicodeRange = "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD"
+
+[[theme.fontFaces]]
+family = "IBM Plex Sans"
+url = "app/static/fonts/ibm-plex-sans-latin-ext-wght-italic.woff2"
+weight = "100 700"
+style = "italic"
+unicodeRange = "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF"
+
+[[theme.fontFaces]]
+family = "Archivo"
+url = "app/static/fonts/archivo-latin-wght-normal.woff2"
+weight = "100 900"
+style = "normal"
+unicodeRange = "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD"
+
+[[theme.fontFaces]]
+family = "Archivo"
+url = "app/static/fonts/archivo-latin-ext-wght-normal.woff2"
+weight = "100 900"
+style = "normal"
+unicodeRange = "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF"
+
+[[theme.fontFaces]]
+family = "IBM Plex Mono"
+url = "app/static/fonts/ibm-plex-mono-latin-400-normal.woff2"
+weight = 400
+style = "normal"
+unicodeRange = "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD"
+
+[[theme.fontFaces]]
+family = "IBM Plex Mono"
+url = "app/static/fonts/ibm-plex-mono-latin-ext-400-normal.woff2"
+weight = 400
+style = "normal"
+unicodeRange = "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF"
