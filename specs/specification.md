@@ -112,9 +112,15 @@ administrative tools for imports, review, and data maintenance.
   Ambiguous imported matches wait for review.
 - The administrative review desk has counted queues for productions, people,
   texts, organizations, and awards, including text-link and lineage proposals.
-  Reviews show source links and a colored side-by-side field comparison.
-  Left/right actions choose preferred values (and the surviving duplicate);
-  editing reuses the CRUD field controls. All decisions retain transaction,
+  A case selector and previous/next buttons navigate without making a decision;
+  alternative matching records can be selected separately. Reviews show source
+  links, titles, credits, and a colored side-by-side field comparison, including
+  publisher observations that only fill blanks. Left/right actions choose
+  preferred values (and the surviving duplicate); links open original records
+  for editing. Arrow keys trigger the three review actions outside interactive
+  controls. For duplicate and source-proposal reviews, **Beide behalten** runs
+  in the PostgreSQL background worker and leaves the next case available
+  immediately; theatre-upload production decisions run synchronously. Decisions retain transaction,
   validation, history, dependency, and stale-preview checks. Duplicate discovery
   and manual submission work for all five types.
 - Publisher matching automatically accepts one normalized title and complete

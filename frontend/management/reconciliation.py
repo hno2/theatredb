@@ -7,30 +7,28 @@ from urllib.parse import urlsplit
 
 import pandas as pd
 import streamlit as st
+from procrastinate.exceptions import ProcrastinateException
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend.config import ENTITY_LABELS as KINDS
 from backend.config import (
-    CONFLICT_CHOICE_LABELS,
-    ENTITY_MODELS,
     FIELD_STATUS,
     IMPORT_RESULT_LABELS,
     PEOPLE_STATUS,
     REVIEW_STATUS_LABELS,
 )
-from backend.config import ENTITY_LABELS as KINDS
 from backend.config import ROLE_LABELS as ROLES
 from backend.config import SCRAPE_FRESHNESS as FRESHNESS
 from backend.config import SCRAPE_SCOPES as SCOPES
 from backend.data_quality import public_summary, season_label
 from backend.entity_management import list_entities
 from backend.import_status import FIELDS, scrape_overview, theatre_status
-from backend.models import EntityType, Organization
+from backend.models import Organization
 from backend.orif import as_staged
 from backend.production_import import (
     OPERATION,
     ingest_records,
     production_review,
-    reject_production_case,
     resolve_production_case,
 )
 from backend.reconciliation import (
@@ -45,12 +43,20 @@ from backend.reconciliation import (
     split_all_credit_cases,
     split_credit_case,
 )
+from backend.reconciliation_jobs import enqueue_keep_both
+from backend.texts import TEXT_METADATA_FIELDS
 from frontend.management.merge import FIELD_LABELS
 from frontend.management.merge import format_value as _format
 from frontend.management.merge import styled as _styled
-from frontend.management.uifactory import _actor_id, _build_fields, _render_field
+from frontend.management.review_shortcuts import review_shortcut as _review_shortcut
+from frontend.management.uifactory import _actor_id
 from frontend.views.helpers import theatre_city, theatre_label
-from frontend.views.organization import load_organization_profile, render_quality_summary, render_web_link
+from frontend.views.organization import (
+    is_theapolis_url,
+    load_organization_profile,
+    render_quality_summary,
+    render_web_link,
+)
 
 NEW_PRODUCTION = "__new__"
 
@@ -324,54 +330,20 @@ def _people_table(review: dict) -> None:
     st.caption("Personen werden über Name, Quelle und Theater wiedererkannt - es entstehen keine Dubletten.")
 
 
-def _conflict_choices(review: dict) -> dict[str, str]:
-    choices = {}
-    rows = {row["field"]: row for row in review["fields"]}
-    directors = {
-        "existing": ", ".join(p["name"] for p in review["people"] if p["role"] == "director" and p["status"] == "kept"),
-        "incoming": ", ".join(p["name"] for p in review["people"] if p["role"] == "director" and p["status"] != "kept"),
-    }
-    for field in review["conflicts"]:
-        if field == "director":
-            label, values = "Regie", directors
-        else:
-            row = rows[field]
-            label = row["label"]
-            values = {
-                "existing": _format(field, row["existing"], row.get("existing_precision")),
-                "incoming": _format(field, row["incoming"], row.get("incoming_precision")),
-            }
-        with st.container(border=True):
-            st.markdown(f"**⚠️ {label}**")
-            left, right = st.columns(2)
-            left.caption("Bestand")
-            left.write(values["existing"])
-            right.caption("Upload")
-            right.write(values["incoming"])
-            choices[field] = st.radio(
-                f"Welcher Wert gilt für {label}?",
-                ["existing", "incoming"],
-                format_func=CONFLICT_CHOICE_LABELS.__getitem__,
-                horizontal=True,
-                key=f"choice_{review['case_id']}_{review['target']['id']}_{field}",
-            )
-    return choices
-
-
 def _header(review: dict) -> None:
     left, right = st.columns(2)
-    with left.container(border=True):
+    with left:
         st.caption("BESTAND (Datenbank)")
         if review["target"]:
             st.markdown(f"#### {review['target']['label']}")
+            _record_link("production", review["target"]["id"])
             sources = review["target"]["sources"]
             st.write("Quellen: " + (", ".join(s["source"] for s in sources) if sources else "keine"))
-            for source in sources:
-                render_web_link(source["source"], source["url"])
+            _source_links([{"name": source["source"], "url": source["url"]} for source in sources])
         else:
             st.markdown("#### 🆕 Neue Produktion")
             st.write(f"Wird bei {review['theatre']} angelegt.")
-    with right.container(border=True):
+    with right:
         st.caption("UPLOAD")
         st.markdown(f"#### {review['incoming_label']}")
         stand = (
@@ -392,13 +364,17 @@ def _conflict_case(case_id: str) -> None:
             NEW_PRODUCTION: "🆕 Keine davon - als neue Produktion anlegen",
         }
     )
-    choice = st.selectbox(
-        "Vergleichen mit (nur Produktionen desselben Theaters; tippen zum Suchen)",
-        options,
-        index=options.index(default),
-        format_func=target_labels.__getitem__,
-        key=f"conflict_target_{case_id}",
-    )
+    selected_target = st.empty()
+    with st.expander("Andere Produktion auswählen"):
+        choice = st.selectbox(
+            "Links · Bestehende Produktion",
+            options,
+            index=options.index(default),
+            format_func=target_labels.__getitem__,
+            key=f"conflict_target_{case_id}",
+            help="Nur Produktionen desselben Theaters; tippen zum Suchen.",
+        )
+    selected_target.caption(f"Links · Vergleich mit: {target_labels[choice]}")
     create = choice == NEW_PRODUCTION
     review = (
         suggested
@@ -408,36 +384,48 @@ def _conflict_case(case_id: str) -> None:
     _header(review)
     st.subheader("Felder")
     _field_table(review)
-    editing = st.session_state.get(f"editing_{case_id}", False)
-    choices = _conflict_choices(review) if review["target"] and editing else {}
     st.subheader("Beteiligte")
     _people_table(review)
-    overrides = _production_edits(review, choices) if editing else {}
     revision_key = f"conflict_revision_{case_id}_{choice}"
     shown_revision = st.session_state.get(revision_key, review["revision"])
     st.session_state[revision_key] = review["revision"]
-    left_col, right_col, edit_col = st.columns(3)
-    use_left = left_col.button("Links übernehmen", disabled=create, width="stretch", key=f"left_{case_id}")
-    save = right_col.button(
-        "Änderungen speichern" if editing else "Rechts übernehmen",
-        type="primary",
+    left_col, right_col, both_col = st.columns(3)
+    shortcut = _review_shortcut(case_id, {"left": not create, "right": True, "both": not create})
+    use_left = left_col.button(
+        "Zusammenführen · Bestand bevorzugen",
+        icon=":material/arrow_back:",
+        disabled=create,
         width="stretch",
-        key=f"resolve_{case_id}",
+        key=f"left_{case_id}",
+        wrap=True,
+    ) or (shortcut == "left" and not create)
+    save = (
+        right_col.button(
+            "Zusammenführen · Upload bevorzugen" if not create else "Neue Produktion anlegen",
+            icon=":material/arrow_forward:",
+            width="stretch",
+            key=f"resolve_{case_id}",
+            wrap=True,
+        )
+        or shortcut == "right"
     )
-    if edit_col.button("Bearbeiten", width="stretch", key=f"edit_{case_id}"):
-        st.session_state[f"editing_{case_id}"] = not editing
-        st.rerun()
-    st.caption("Links: bekannte Werte behalten. Rechts: Upload-Werte übernehmen. Lücken und Listen werden ergänzt.")
-    add_anyway = st.button(
-        "Upload trotzdem hinzufügen",
+    add_anyway = both_col.button(
+        "Beide behalten",
+        icon=":material/call_split:",
         width="stretch",
         key=f"add_anyway_{case_id}",
         disabled=create,
+        wrap=True,
         help="Upload als eigene Produktion anlegen und den bestehenden Datensatz unverändert behalten.",
-    )
+    ) or (shortcut == "both" and not create)
+    st.caption("Tastatur: ← Bestand · → Upload · ↑ beide behalten (nicht bei fokussierten Bedienelementen).")
+    if not create:
+        st.caption(
+            "Beide Angaben werden in der bestehenden Produktion zusammengeführt. Bei abweichenden Werten "
+            "entscheidet die gewählte Seite; fehlende Werte und Listen werden ergänzt."
+        )
     if save or use_left or add_anyway:
-        if not add_anyway and (not editing or use_left):
-            choices = dict.fromkeys(review["conflicts"], "existing" if use_left else "incoming")
+        choices = dict.fromkeys(review["conflicts"], "existing" if use_left else "incoming")
         try:
             if add_anyway:
                 review = production_review(case_id, create=True)
@@ -449,7 +437,6 @@ def _conflict_case(case_id: str) -> None:
                 target_id=None if create else choice,
                 create=create,
                 choices=choices,
-                overrides=overrides if editing and not use_left and not add_anyway else {},
             )
         except ValueError as exc:
             if "Data changed" not in str(exc):
@@ -459,27 +446,6 @@ def _conflict_case(case_id: str) -> None:
             st.session_state["_flash"] = f"Gespeichert: {review['incoming_label']}"
             st.session_state.pop("conflict_case", None)
             st.rerun()
-    if st.button("Upload verwerfen", key=f"reject_{case_id}"):
-        reject_production_case(case_id, actor_id=_actor())
-        st.session_state["_flash"] = f"Verworfen: {review['incoming_label']}"
-        st.session_state.pop("conflict_case", None)
-        st.rerun()
-
-
-def _production_edits(review: dict, choices: dict[str, str]) -> dict:
-    preview = {
-        "case": {"id": review["case_id"], "entity_type": "production"},
-        "revision": review["revision"],
-        "current": {row["field"]: row["existing"] for row in review["fields"]},
-        "fields": [
-            {
-                "field": row["field"],
-                "value": row["existing"] if choices.get(row["field"]) == "existing" else row["incoming"],
-            }
-            for row in review["fields"]
-        ],
-    }
-    return _review_edits(preview, list(choices))
 
 
 def _duplicates_tab() -> None:
@@ -562,73 +528,217 @@ def _duplicate_pairs(kind: str, query: str, records: list[dict]) -> None:
 
 def _select_target(case: dict, initial: dict) -> str | None:
     if case["operation"] == "merge":
+        st.caption(f"Links · Vergleich mit: {_label(initial['current'])}")
         return initial["target_id"]
-    with st.expander("Anderen Datensatz suchen"):
+    selected_target = st.empty()
+    with st.expander("Anderen Datensatz auswählen"):
         query = st.text_input(
             "Name, Titel oder UUID",
             key=f"target_query_{case['id']}",
             type="search",
             live="500ms",
         )
-    options = {c["id"]: c["record"] for c in initial["candidates"]}
-    if initial["target_state"]:
-        record = initial["target_state"]["record"]
-        options[record["id"]] = record
-    if query:
-        options.update({row["id"]: row for row in search_entities(case["entity_type"], query)})
-    labels = _unique(
-        {
-            "choose": "Bitte wählen",
-            **(
-                {"new": "Neuen Datensatz anlegen (nur nach Zustimmung)"}
-                if case["operation"] != "text_lineage" and not case["context"].get("pending_derived")
-                else {}
-            ),
-            **{key: _label(row) for key, row in options.items()},
-        }
-    )
-    choice = st.selectbox(
-        "Ziel auswählen",
-        list(labels),
-        format_func=labels.__getitem__,
-        index=list(labels).index(initial["target_id"])
-        if initial["target_id"] in labels
-        else list(labels).index(next(iter(options)))
-        if options
-        else 0,
-        key=f"target_{case['id']}",
-    )
+        candidates = {c["id"]: c for c in initial["candidates"]}
+        options = {key: candidate["record"] for key, candidate in candidates.items()}
+        if initial["target_state"]:
+            record = initial["target_state"]["record"]
+            options[record["id"]] = record
+        if query:
+            options.update({row["id"]: row for row in search_entities(case["entity_type"], query)})
+        labels = _unique(
+            {
+                "choose": "Bitte wählen",
+                **(
+                    {"new": "Neuen Datensatz anlegen (nur nach Zustimmung)"}
+                    if case["operation"] != "text_lineage" and not case["context"].get("pending_derived")
+                    else {}
+                ),
+                **{
+                    key: _label(row)
+                    + (
+                        " · Autor: " + (", ".join(candidates[key].get("authors", [])) or "unbekannt")
+                        if case["entity_type"] == "text" and key in candidates
+                        else ""
+                    )
+                    for key, row in options.items()
+                },
+            }
+        )
+        choice = st.selectbox(
+            "Links · Bestehender Datensatz",
+            list(labels),
+            format_func=labels.__getitem__,
+            index=list(labels).index(initial["target_id"])
+            if initial["target_id"] in labels
+            else list(labels).index(next(iter(options)))
+            if options
+            else 0,
+            key=f"target_{case['id']}",
+        )
+    selected_target.caption(f"Links · Vergleich mit: {labels[choice]}")
     return choice
+
+
+def _record_link(kind: str, record_id: str) -> None:
+    page = {
+        "person": "persons",
+        "text": "texts",
+        "production": "productions",
+        "organization": "organizations",
+        "award": "awards",
+    }[kind]
+    st.markdown(f"[Datensatz bearbeiten](./{page}?{kind}={record_id})")
+
+
+def _source_links(sources: list[dict]) -> None:
+    seen_urls: set[str] = set()
+    theapolis_shown = False
+    for source in sources:
+        url = source["url"]
+        if url and url in seen_urls:
+            continue
+        if url and is_theapolis_url(url):
+            if theapolis_shown:
+                continue
+            theapolis_shown = True
+        if url:
+            seen_urls.add(url)
+        render_web_link(source["name"], url)
 
 
 def _review_header(case: dict, preview: dict) -> None:
     left, right = st.columns(2)
-    for column, side, record in (
-        (left, "left", preview["current"]),
-        (right, "right", preview["incoming"]),
-    ):
-        with column.container(border=True):
-            st.caption("LINKS · Bestand" if side == "left" else "RECHTS · Duplikat / Quelle")
-            st.subheader(_label(record) if record else "Neuer Datensatz")
-            for source in preview["sources"][side]:
-                render_web_link(source["name"], source["url"])
+    for column, side in ((left, "left"), (right, "right")):
+        with column:
+            state = preview["target_state"] if side == "left" else preview["duplicate_state"]
+            if state:
+                _record_link(case["entity_type"], state["record"]["id"])
+            _source_links(preview["sources"][side])
             if not preview["sources"][side]:
                 st.caption("Keine Quelle hinterlegt.")
-            credits = preview["text_credits"] if side == "left" else preview["duplicate_text_credits"]
-            if side == "right" and case["entity_type"] == "text" and not credits:
-                credits = {role: case["incoming"].get(f"{role}s", []) for role in ("author", "translator", "adapter")}
-            for role, names in credits.items():
-                if names:
-                    st.caption(f"{ROLES.get(role, role)}: {', '.join(names)}")
     if preview.get("credit_target"):
         st.info(
             f"Person für Credit wählen: {_label(preview['credit_target'])}. Andere Namensvetter bleiben unverändert."
         )
 
 
-def _comparison(case: dict, preview: dict, target_id: str | None) -> list[str]:
-    case_id = case["id"]
+def _format_titles(titles: list[dict]) -> str:
+    return _format("titles", [f"{t['title']} ({t['language']})" if t.get("language") else t["title"] for t in titles])
+
+
+def _publisher_rows(case: dict, preview: dict) -> tuple[list[dict], list[str]]:
+    compared, statuses = [], []
+    fields = {row["field"]: row["incoming"] for row in preview["fields"]}
+    observations = case["context"].get("publisher_observations", [])
+    seen_fields: set[str] = set()
+    for index, observation in enumerate(observations, start=1):
+        source_label = f"Quelle {index}" if len(observations) > 1 else "Quelle"
+        for field in TEXT_METADATA_FIELDS:
+            if field.endswith("_precision"):
+                continue
+            value = observation.get(field)
+            current = preview["current"].get(field)
+            precision = observation.get(f"{field}_precision")
+            current_precision = preview["current"].get(f"{field}_precision")
+            earlier_value = field in seen_fields
+            if value not in (None, "", [], {}):
+                seen_fields.add(field)
+            if value in (None, "", [], {}) or fields.get(field) == value:
+                continue
+            if value == current and (not precision or current_precision):
+                continue
+            label = FIELD_LABELS.get(field, field.replace("_", " "))
+            compared.append(
+                {
+                    "Feld": f"{label} ({source_label}, nur bei Lücke)",
+                    "Links": _format(field, current, current_precision),
+                    "Rechts": _format(field, value, precision),
+                }
+            )
+            statuses.append("unchanged" if earlier_value else "new" if current in (None, "", [], {}) else "conflict")
+        titles = observation.get("titles", [])
+        if titles:
+            existing = (preview["target_state"] or {}).get("references", {}).get("texttitle.text_id", [])
+            compared.append(
+                {
+                    "Feld": f"Titelvarianten ({source_label}, werden ergänzt)",
+                    "Links": _format_titles(existing),
+                    "Rechts": _format_titles(titles),
+                }
+            )
+            statuses.append("extended")
+        if original_subtitle := observation.get("original_subtitle"):
+            compared.append(
+                {
+                    "Feld": f"Originaluntertitel ({source_label}, nur bei leerer Werkfassung)",
+                    "Links": "Siehe Werkfassung",
+                    "Rechts": original_subtitle,
+                }
+            )
+            statuses.append("unchanged")
+    return compared, statuses
+
+
+def _comparison_rows(case: dict, preview: dict) -> tuple[list[dict], list[str]]:
+    rows = preview["fields"]
+    compared = [
+        {
+            "Feld": FIELD_LABELS.get(row["field"], row["field"].replace("_", " ")),
+            "Links": _format(row["field"], row["current"], row.get("current_precision")),
+            "Rechts": _format(row["field"], row["incoming"], row.get("precision")),
+        }
+        for row in rows
+    ]
+    statuses = [
+        "new" if row["current"] in (None, "", [], {}) else "extended" if isinstance(row["value"], list) else "conflict"
+        for row in rows
+    ]
+    if case["entity_type"] == "text":
+        if not any(row["field"] == "title" for row in rows):
+            compared.insert(
+                0,
+                {
+                    "Feld": "Titel",
+                    "Links": _format("title", preview["current"].get("title")),
+                    "Rechts": _format("title", preview["incoming"].get("title")),
+                },
+            )
+            statuses.insert(0, "unchanged")
+        for role in ("author", "translator", "composer", "lyricist", "adapter", "editor"):
+            current = preview["text_credits"].get(role, [])
+            incoming = (
+                preview["duplicate_text_credits"].get(role, [])
+                if preview["duplicate_state"]
+                else case["incoming"].get(f"{role}s", [])
+            )
+            if role == "author" or current or incoming:
+                row = {
+                    "Feld": "Autor:innen" if role == "author" else ROLES.get(role, role),
+                    "Links": _format(role, current),
+                    "Rechts": _format(role, incoming),
+                }
+                status = (
+                    "unchanged" if set(current) == set(incoming) or not incoming else "conflict" if current else "new"
+                )
+                if role == "author":
+                    compared.insert(1, row)
+                    statuses.insert(1, status)
+                else:
+                    compared.append(row)
+                    statuses.append(status)
+        publisher_rows, publisher_statuses = _publisher_rows(case, preview)
+        compared.extend(publisher_rows)
+        statuses.extend(publisher_statuses)
+    return compared, statuses
+
+
+def _comparison(case: dict, preview: dict) -> list[str]:
     _review_header(case, preview)
+    if case["operation"] == "link_text" and case["reason"] == "Several works share this title; select a text.":
+        st.warning(
+            "Mehrere Werke haben diesen Titel. Der Vergleich zeigt nur das links gewählte Werk; "
+            "andere mögliche Werke und ihre Autoren stehen unter „Anderen Datensatz auswählen“. Identität bitte prüfen."
+        )
     if preview["blocked"]:
         st.warning("Noch nicht genehmigbar: " + " · ".join(preview["blocked"]))
         st.caption("Abhängige Prüffälle zuerst bearbeiten. Fehlende Angaben gelten nicht als Widerspruch.")
@@ -647,47 +757,23 @@ def _comparison(case: dict, preview: dict, target_id: str | None) -> list[str]:
         with st.expander("Betroffene Verknüpfungen und Quellen"):
             st.json({"Ziel": preview["target_state"], "Duplikat": preview["duplicate_state"]})
     st.caption("Grün: neu ergänzt · Blau: Liste erweitert · Rot: abweichender bekannter Wert.")
-    rows = preview["fields"]
-    compared = [
-        {
-            "Feld": FIELD_LABELS.get(row["field"], row["field"].replace("_", " ")),
-            "Links": _format(row["field"], row["current"], row.get("current_precision")),
-            "Rechts": _format(row["field"], row["incoming"], row.get("precision")),
-        }
-        for row in rows
-    ]
-    statuses = [
-        "new" if row["current"] in (None, "", [], {}) else "extended" if isinstance(row["value"], list) else "conflict"
-        for row in rows
-    ]
+    compared, statuses = _comparison_rows(case, preview)
     if case["entity_type"] == "text":
-        for role in ("author", "translator", "composer", "lyricist", "adapter", "editor"):
-            current = preview["text_credits"].get(role, [])
-            incoming = preview["duplicate_text_credits"].get(role, case["incoming"].get(f"{role}s", []))
-            if incoming and set(current) != set(incoming):
-                compared.append(
-                    {"Feld": ROLES.get(role, role), "Links": _format(role, current), "Rechts": _format(role, incoming)}
-                )
-                statuses.append("conflict" if current else "new")
         st.caption("Credits und Fassungen werden mitgeprüft; bestehende Credits werden nicht gelöscht.")
+        if case["context"].get("publisher_observations"):
+            st.caption(
+                "Verlagsangaben ergänzen nur leere Felder; vorhandene Werte bleiben erhalten. "
+                "Bei mehreren Quellen füllt der erste vorhandene Wert die Lücke. "
+                "Ein Originaluntertitel ergänzt nur eine leere Angabe der eindeutigen Werkfassung."
+            )
     if compared:
         frame = pd.DataFrame(compared)
         st.dataframe(_styled(frame, statuses), hide_index=True, width="stretch", alt="Feldvergleich links und rechts")
-    selected = [row["field"] for row in rows if row["selected"]]
-    if st.session_state.get(f"editing_{case_id}"):
-        selected = [
-            row["field"]
-            for row in rows
-            if st.checkbox(
-                f"{FIELD_LABELS.get(row['field'], row['field'])}: rechts übernehmen",
-                value=row["selected"],
-                key=f"field_{case_id}_{target_id}_{row['field']}_{preview['revision']}",
-            )
-        ]
-    if not preview["fields"]:
+    selected = [row["field"] for row in preview["fields"] if row["selected"]]
+    if not preview["fields"] and not case["context"].get("publisher_observations"):
         st.info("Keine Feldänderungen. Quellzuordnung und neue, geprüfte Credits können trotzdem übernommen werden.")
     with st.expander("Vollständige Quelldaten und Credits"):
-        st.json({"Daten": preview["incoming"], "Kontext": case["context"]})
+        st.json({"Daten": preview["incoming"], "Kontext": case["context"], "Quellen": preview["sources"]})
     return selected
 
 
@@ -754,10 +840,9 @@ def _decision_buttons(
     target_choice: str | None,
     selected: list[str],
     assessment_choices: dict[str, str],
+    new_preview: dict | None = None,
 ) -> None:
     case = preview["case"]
-    editing = st.session_state.get(f"editing_{case_id}", False)
-    overrides = _review_edits(preview, selected) if editing else {}
     confirmed = True
     if case["operation"] == "merge":
         confirmed = st.checkbox(
@@ -765,66 +850,79 @@ def _decision_buttons(
             key=f"confirm_{case_id}_{target_choice}_{preview['revision']}",
         )
     if target_choice == "new":
-        st.info("Neuanlage übernimmt alle Quelldaten. Feldhäkchen gelten nur für Updates / Zusammenführungen.")
+        st.info("Neuanlage übernimmt alle Quelldaten.")
     allowed = (
         confirmed
         and target_choice not in {None, "choose"}
         and not preview["blocked"]
         and len(assessment_choices) == len(preview.get("assessment_conflicts", []))
     )
-    left, right, edit = st.columns(3)
-    use_left = left.button(
-        "Links übernehmen", disabled=not allowed or target_choice == "new", width="stretch", key=f"left_{case_id}"
+    left, right, both = st.columns(3)
+    can_create = new_preview is not None and not new_preview["blocked"]
+    can_keep_both = case["operation"] == "merge" or (can_create and target_choice not in {None, "choose", "new"})
+    shortcut = _review_shortcut(
+        case_id, {"left": allowed and target_choice != "new", "right": allowed, "both": can_keep_both}
     )
+    use_left = left.button(
+        "Zusammenführen · Links bleibt" if case["operation"] == "merge" else "Bestand bevorzugen",
+        icon=":material/arrow_back:",
+        disabled=not allowed or target_choice == "new",
+        width="stretch",
+        key=f"left_{case_id}",
+        wrap=True,
+    ) or (shortcut == "left" and allowed and target_choice != "new")
     use_right = right.button(
-        "Änderungen speichern" if editing else "Rechts übernehmen",
-        type="primary",
+        "Zusammenführen · Rechts bleibt"
+        if case["operation"] == "merge"
+        else "Neuen Datensatz anlegen"
+        if target_choice == "new"
+        else "Vorschlag bevorzugen",
+        icon=":material/arrow_forward:",
         disabled=not allowed,
         width="stretch",
         key=f"right_{case_id}",
-    )
-    if edit.button("Bearbeiten", width="stretch", key=f"edit_{case_id}"):
-        st.session_state[f"editing_{case_id}"] = not editing
-        st.rerun()
+        wrap=True,
+    ) or (shortcut == "right" and allowed)
+    keep_both = both.button(
+        "Beide behalten",
+        icon=":material/call_split:",
+        width="stretch",
+        key=f"discard_{case_id}",
+        disabled=not can_keep_both,
+        wrap=True,
+        help=(
+            "Beide Datensätze unverändert behalten."
+            if case["operation"] == "merge"
+            else "Bestehenden Datensatz behalten und den Vorschlag als neuen Datensatz anlegen, sofern möglich."
+        ),
+    ) or (shortcut == "both" and can_keep_both)
+    st.caption("Tastatur: ← links · → rechts · ↑ beide behalten (nicht bei fokussierten Bedienelementen).")
     if use_left or use_right:
-        entity_id = _save_review(preview, target_choice, selected, assessment_choices, overrides, use_left, editing)
+        entity_id = _save_review(preview, target_choice, selected, assessment_choices, use_left)
         load_organization_profile.clear()
         st.session_state["_flash"] = f"Gespeichert: {entity_id}"
         st.rerun()
-    st.caption(
-        "Links behält den Bestand, rechts übernimmt den Vorschlag. Bearbeiten erlaubt eigene Feldwerte. "
-        "Listen und bestehende Verknüpfungen bleiben erhalten."
-    )
-    if st.button(
-        "Getrennt lassen" if case["operation"] == "merge" else "Vorschlag verwerfen", key=f"discard_{case_id}"
-    ):
-        decide_case(case_id, status="rejected", actor_id=_actor(), note="Vorschlag manuell verworfen.")
-        st.rerun()
-
-
-def _review_edits(preview: dict, selected: list[str]) -> dict:
-    case_id = preview["case"]["id"]
-    custom = st.multiselect(
-        "Werte selbst bearbeiten",
-        [row["field"] for row in preview["fields"]],
-        format_func=lambda name: FIELD_LABELS.get(name, name),
-        key=f"custom_{case_id}_{preview['revision']}",
-    )
-    defaults = {
-        **preview["current"],
-        **{row["field"]: row["value"] for row in preview["fields"] if row["field"] in selected},
-    }
-    for row in preview["fields"]:
-        if row["field"] in selected and "precision" in row:
-            defaults[f"{row['field']}_precision"] = row["precision"]
-    return {
-        field.name: _render_field(field, defaults, form_key=f"review_edit_{case_id}_{preview['revision']}", errors={})
-        for field in _build_fields(
-            ENTITY_MODELS[EntityType(preview["case"]["entity_type"])],
-            field_overrides={name: {"label": FIELD_LABELS.get(name, name)} for name in custom},
+    if case["operation"] == "merge":
+        st.caption(
+            "Die gewählte Seite bleibt als Datensatz bestehen; die andere wird zusammengeführt und gelöscht. "
+            "Fehlende Angaben werden ergänzt, Listen vereinigt. Bei widersprüchlichen Werten gewinnt die gewählte Seite."
         )
-        if field.name in custom
-    }
+    elif target_choice != "new":
+        st.caption(
+            "Der Vorschlag wird mit dem linken Datensatz verknüpft. Fehlende Angaben werden ergänzt, Listen vereinigt. "
+            "Bei widersprüchlichen Werten gewinnt Bestand oder Vorschlag, je nach Auswahl."
+        )
+    if case["operation"] != "merge" and target_choice not in {None, "choose", "new"} and not can_create:
+        reason = (
+            " · ".join(new_preview["blocked"])
+            if new_preview and new_preview["blocked"]
+            else ("Für diesen Prüffall ist keine separate Neuanlage möglich.")
+        )
+        st.caption(f"Beide behalten nicht möglich: {reason}")
+    if keep_both:
+        enqueue_keep_both(case_id, (new_preview or preview)["revision"], _actor())
+        st.session_state["_flash"] = "Entscheidung wird im Hintergrund verarbeitet."
+        st.rerun()
 
 
 def _save_review(
@@ -832,18 +930,14 @@ def _save_review(
     target_choice: str | None,
     selected: list[str],
     assessment_choices: dict[str, str],
-    overrides: dict,
     use_left: bool,
-    editing: bool,
 ) -> object:
     case_id = preview["case"]["id"]
-    if not use_left and preview["case"]["operation"] == "merge" and not editing:
+    if not use_left and preview["case"]["operation"] == "merge":
         preview = st.session_state[f"reverse_{case_id}_{preview['revision']}"]
         selected = [row["field"] for row in preview["fields"] if row["selected"]]
     fields = (
-        selected
-        if editing or use_left or preview["case"]["operation"] == "merge"
-        else [row["field"] for row in preview["fields"]]
+        selected if use_left or preview["case"]["operation"] == "merge" else [row["field"] for row in preview["fields"]]
     )
     return approve_case(
         case_id,
@@ -852,20 +946,31 @@ def _save_review(
         fields=fields,
         allow_create=target_choice == "new",
         actor_id=_actor(),
-        note="Bearbeitete Werte geprüft." if editing else "Links übernommen." if use_left else "Rechts übernommen.",
+        note="Links übernommen." if use_left else "Rechts übernommen.",
         assessment_choices=assessment_choices,
-        overrides=overrides,
     )
 
 
-def _pending_case(case: dict) -> None:
+def _pending_case(case: dict) -> None:  # ruff: ignore[complex-structure]
     case_id = case["id"]
-    initial = preview_case(case_id)
+    if error := case["context"].get("review_error"):
+        st.error(f"Hintergrundverarbeitung fehlgeschlagen: {error}. Bitte erneut prüfen.")
+    initial_key = f"initial_preview_{case_id}"
+    if initial_key not in st.session_state or st.session_state[initial_key]["case"] != case:
+        st.session_state[initial_key] = preview_case(case_id)
+        st.session_state.pop(f"new_preview_{case_id}", None)
+    initial = st.session_state[initial_key]
     target_choice = _select_target(case, initial)
     target_id = target_choice if target_choice not in {None, "choose", "new"} else None
     preview_key = f"preview_{case_id}_{target_id}"
     if st.button("Vergleich aktualisieren", key=f"refresh_{case_id}"):
+        st.session_state.pop(initial_key, None)
         st.session_state.pop(preview_key, None)
+        st.session_state.pop(f"new_preview_{case_id}", None)
+        st.rerun()
+    if preview_key in st.session_state and st.session_state[preview_key]["case"] != initial["case"]:
+        st.session_state.pop(preview_key)
+        st.session_state.pop(f"new_preview_{case_id}", None)
     if preview_key not in st.session_state:
         st.session_state[preview_key] = preview_case(case_id, target_id=target_id) if target_id else initial
     preview = st.session_state[preview_key]
@@ -893,9 +998,16 @@ def _pending_case(case: dict) -> None:
             ):
                 raise ValueError("Data changed since preview. Refresh and review again.")
             st.session_state[reverse_key] = reverse
-    selected = _comparison(case, preview, target_id)
+    selected = _comparison(case, preview)
     assessment_choices = _assessment_choices(preview)
-    _decision_buttons(case_id, preview, target_choice, selected, assessment_choices)
+    new_preview = None
+    if (
+        case["operation"] in {"import", "credit", "link_text"}
+        and not case["target_id"]
+        and not case["context"].get("pending_derived")
+    ):
+        new_preview = st.session_state.setdefault(f"new_preview_{case_id}", initial)
+    _decision_buttons(case_id, preview, target_choice, selected, assessment_choices, new_preview)
 
 
 def render_review_queue(kind: str | None = None) -> None:
@@ -937,21 +1049,47 @@ def render_review_queue(kind: str | None = None) -> None:
             for key, case in by_id.items()
         }
     )
-    case_id = st.selectbox(
-        "Prüffall",
-        list(by_id),
+    case_ids = list(by_id)
+    selector_key = f"review_case_{kind}_{status}"
+    selector, previous, following = st.columns([5, 2, 2], vertical_alignment="bottom")
+    case_id = selector.selectbox(
+        "Prüffall auswählen",
+        case_ids,
         format_func=case_labels.__getitem__,
-        key=f"review_case_{kind}_{status}",
+        key=selector_key,
     )
     if case_id is None:
         return
+    position = case_ids.index(case_id)
+    previous.button(
+        "Zurück",
+        icon=":material/arrow_back:",
+        disabled=position == 0,
+        on_click=st.session_state.__setitem__,
+        args=(selector_key, case_ids[max(position - 1, 0)]),
+        key=f"review_previous_{kind}_{status}",
+        width="stretch",
+    )
+    following.button(
+        "Nächster",
+        icon=":material/arrow_forward:",
+        disabled=position == len(case_ids) - 1,
+        on_click=st.session_state.__setitem__,
+        args=(selector_key, case_ids[min(position + 1, len(case_ids) - 1)]),
+        key=f"review_next_{kind}_{status}",
+        width="stretch",
+    )
+    if total > 200:
+        st.caption("Weitere Prüffälle über Suche und Verlauf → Seite auswählen.")
     case = by_id[case_id]
-    st.write(case["reason"])
+    if case["reason"] != "Several works share this title; select a text.":
+        st.write(case["reason"])
     if status == "pending":
         if case["operation"] == OPERATION:
             _conflict_case(case_id)
         else:
-            _pending_case(case)
+            with st.spinner("Vergleich wird geladen …"):
+                _pending_case(case)
     else:
         st.json(case)
         if status == "rejected":
@@ -964,8 +1102,19 @@ def render_review_queue(kind: str | None = None) -> None:
 IMPORT_TAB = "Theater-JSON hochladen"
 
 
+@st.fragment(run_every=3)
+def _review_progress(processing: int) -> None:
+    current = sum(count_cases(status="processing").values())
+    if current != processing:
+        st.rerun()
+    st.info(f"{current} Entscheidung(en) warten auf den Hintergrund-Worker oder werden gerade verarbeitet.")
+
+
 def _render_tabs() -> None:
     counts = count_cases()
+    processing = sum(count_cases(status="processing").values())
+    if processing:
+        _review_progress(processing)
     kinds = ["production", "person", "text", "organization", "award"]
     labels = [*[f"{KINDS[kind]} ({counts.get(kind, 0)})" for kind in kinds], IMPORT_TAB, "Duplikate suchen / melden"]
     st.caption(f"{sum(counts.values())} insgesamt offen · Jeder Typ zeigt seine gesamte Prüfwarteschlange.")
@@ -994,7 +1143,7 @@ def render() -> None:
     st.write("Import prüfen, bestehende Daten ergänzen und Duplikate kontrolliert zusammenführen.")
     try:
         _render_tabs()
-    except (ValueError, KeyError, TypeError, SQLAlchemyError) as exc:
+    except (ValueError, KeyError, TypeError, SQLAlchemyError, ProcrastinateException) as exc:
         st.error(f"Datenabgleich fehlgeschlagen: {exc}")
 
 

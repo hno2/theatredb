@@ -59,9 +59,12 @@ from backend.reconciliation import (
     split_all_credit_cases,
     union_values,
 )
+from backend.reconciliation_jobs import execute_keep_both
+from backend.reconciliation_recheck import REASON, recheck_text_case
 from backend.scd2 import SCD2History
 from backend.taxonomy import set_production_tags, sync_vocabulary
 from backend.writes import EntityWriter
+from frontend.management import reconciliation as review_ui
 
 CAPTURE = dt.datetime(2026, 6, 7, tzinfo=dt.UTC)
 REVIEW_APP = Path(__file__).resolve().parents[1] / "frontend" / "management" / "reconciliation.py"
@@ -95,6 +98,89 @@ def save[*Entities](db, *entities: *Entities) -> tuple[*Entities]:
 def count(db, model) -> int:
     with Session(db) as session:
         return len(session.exec(select(model)).all())
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["safe", "partial_author", "same_author", "metadata_conflict", "dependent", "namesake", "source_conflict"],
+)
+def test_recheck_text_identity_requires_unique_conflict_free_match(db, source, scenario) -> None:
+    author, other_author = save(db, Person(name="Author"), Person(name="Other"))
+    target, other = save(
+        db,
+        Text(title="Work", description="Existing" if scenario == "metadata_conflict" else None),
+        Text(title="Work"),
+    )
+    credits = [
+        TextContribution(text_id=target.id, person_id=author.id, role="author"),
+        TextContribution(
+            text_id=other.id,
+            person_id=author.id if scenario in {"partial_author", "same_author"} else other_author.id,
+            role="author",
+        ),
+    ]
+    if scenario == "partial_author":
+        credits.append(TextContribution(text_id=other.id, person_id=other_author.id, role="author"))
+    save(db, *credits)
+    if scenario == "namesake":
+        save(db, Person(name="Author"))
+    if scenario == "source_conflict":
+        save(
+            db,
+            SourceRecord(
+                source_id=source.id,
+                entity_type=EntityType.TEXT,
+                entity_id=other.id,
+                record_key="https://example.org/work",
+                external_url="https://example.org/work",
+            ),
+        )
+    incoming = {"title": "Work", "authors": ["Author"], "translators": [], "language": "de", "genre": "other"}
+    observation = {
+        **incoming,
+        "url": "https://example.org/work",
+        "source_id": str(source.id),
+        "description": "New",
+        "genre_labels": ["Drama"],
+    }
+    context = {"candidate_ids": [str(target.id), str(other.id)], "publisher_observations": [observation]}
+    if scenario == "dependent":
+        context["pending_derived"] = {"title": "Translation"}
+    case = save(
+        db,
+        ReconciliationCase(
+            key=f"recheck:{scenario}",
+            entity_type=EntityType.TEXT,
+            operation="link_text",
+            reason=REASON,
+            source_id=source.id,
+            incoming=incoming,
+            context=context,
+        ),
+    )[0]
+    with Session(db) as session:
+        assert recheck_text_case(session, case.id) is (scenario == "safe")
+        if scenario == "safe":
+            session.rollback()
+            original = session.get(ReconciliationCase, case.id)
+            assert original is not None and original.status == "pending"
+            assert recheck_text_case(session, case.id)
+        session.commit()
+    with Session(db) as session:
+        stored = session.get(ReconciliationCase, case.id)
+        text = session.get(Text, target.id)
+        assert stored is not None and text is not None
+        if scenario == "safe":
+            assert stored.status == "approved" and stored.target_id == target.id
+            assert text.description == "New" and text.genre_labels == ["Drama"] and text.languages == ["de"]
+            assert session.exec(select(SourceRecord)).one().entity_id == target.id
+            credit = session.exec(select(TextContribution).where(TextContribution.text_id == target.id)).one()
+            assert credit.person_id == author.id
+            assert recheck_text_case(session, case.id) is False
+        else:
+            assert stored.status == "pending"
+            assert text.genre_labels == []
+            assert count(db, SourceRecord) == (1 if scenario == "source_conflict" else 0)
 
 
 def approve(
@@ -774,10 +860,144 @@ def test_review_ui_merges_only_after_explicit_confirmation(db) -> None:
     assert not app.exception
     assert count(db, Person) == 2
     next(box for box in app.checkbox if box.label.startswith("Identität")).check().run()
-    next(button for button in app.button if button.label == "Links übernehmen").click().run()
+    app.button(key=f"left_{case.id}").click().run()
     assert not app.exception
     assert count(db, Person) == 1
     assert list_cases(status="approved")[0]["id"] == str(case.id)
+
+
+def test_text_review_shows_equal_identity_and_other_candidate_authors(db, source) -> None:
+    author, coauthor = save(db, Person(name="Heinrich Böll"), Person(name="Margarethe von Trotta"))
+    left, alternative = save(db, Text(title="Work", description="Existing"), Text(title="Work"))
+    save(
+        db,
+        TextContribution(text_id=left.id, person_id=author.id, role="author"),
+        TextContribution(text_id=alternative.id, person_id=author.id, role="author"),
+        TextContribution(text_id=alternative.id, person_id=coauthor.id, role="author"),
+    )
+    case = save(
+        db,
+        ReconciliationCase(
+            key="ambiguous-work",
+            entity_type=EntityType.TEXT,
+            operation="link_text",
+            reason="Several works share this title; select a text.",
+            incoming={"title": "Work", "authors": [author.name], "translators": [], "language": "de"},
+            context={
+                "candidate_ids": [str(left.id), str(alternative.id)],
+                "publisher_observations": [
+                    {
+                        "source_id": str(source.id),
+                        "url": "https://example.org/work",
+                        "title": "Work",
+                        "authors": [author.name],
+                        "description": "Publisher text",
+                        "genre_labels": ["Drama"],
+                        "published": "2020-01-01",
+                        "published_precision": "year",
+                        "titles": [{"title": "Alternative", "language": "de"}],
+                    },
+                    {
+                        "source_id": str(source.id),
+                        "url": "https://example.org/other-work",
+                        "title": "Work",
+                        "authors": [author.name],
+                        "genre_labels": ["Tragedy"],
+                    },
+                ],
+            },
+        ),
+    )[0]
+    app = AppTest.from_file(str(REVIEW_APP), default_timeout=10)
+    app.session_state["reconciliation_tab"] = "Texte (1)"
+    app.run()
+    app.selectbox(key=f"target_{case.id}").set_value(str(left.id)).run()
+
+    assert not app.exception
+    options = app.selectbox(key=f"target_{case.id}").options
+    assert any("Heinrich Böll" in option and "Margarethe von Trotta" in option for option in options)
+    target_expander = next(item for item in app.expander if item.label == "Anderen Datensatz auswählen")
+    assert target_expander.selectbox[0].key == f"target_{case.id}"
+    assert any("Links · Vergleich mit:" in caption.value and author.name in caption.value for caption in app.caption)
+    assert any("Mehrere Werke" in warning.value for warning in app.warning)
+    frame = app.dataframe[0].value.set_index("Feld")
+    assert frame.loc["Titel", ["Links", "Rechts"]].tolist() == ["Work", "Work"]
+    assert frame.loc["Autor:innen", ["Links", "Rechts"]].tolist() == [author.name, author.name]
+    assert frame.loc["Genreangaben (Quelle 1, nur bei Lücke)", ["Links", "Rechts"]].tolist() == ["—", "Drama"]
+    assert frame.loc["Genreangaben (Quelle 2, nur bei Lücke)", ["Links", "Rechts"]].tolist() == ["—", "Tragedy"]
+    assert frame.loc["Beschreibung (Quelle 1, nur bei Lücke)", ["Links", "Rechts"]].tolist() == [
+        "Existing",
+        "Publisher text",
+    ]
+    assert frame.loc["Veröffentlicht (Quelle 1, nur bei Lücke)", "Rechts"] == "2020"
+    assert frame.loc["Titelvarianten (Quelle 1, werden ergänzt)", "Rechts"] == "Alternative (de)"
+    assert any("← links · → rechts · ↑ beide behalten" in caption.value for caption in app.caption)
+    app.button(key=f"right_{case.id}").click().run()
+    assert not app.exception
+    with Session(db) as session:
+        text = session.get(Text, left.id)
+        assert text is not None
+        assert text.description == "Existing"
+        assert text.genre_labels == ["Drama"]
+        assert text.published.year == 2020 and text.published_precision == "year"
+        assert "Alternative" in [title.title for title in text.titles]
+
+
+@pytest.mark.parametrize(("operation", "shortcut"), [("merge", "left"), ("merge", "right"), ("import", "both")])
+def test_review_shortcut_cannot_bypass_disabled_decisions(monkeypatch, operation, shortcut) -> None:
+    monkeypatch.setattr(review_ui, "_review_shortcut", lambda *_: shortcut)
+    app = AppTest.from_string(f"""
+from frontend.management.reconciliation import _decision_buttons
+preview = {{"case": {{"id": "test", "operation": "{operation}"}}, "revision": "revision",
+           "blocked": ["dependency"] if "{operation}" == "import" else [], "assessment_conflicts": []}}
+_decision_buttons("test", preview, "target", [], {{}}, preview)
+""").run()
+    assert not app.exception and not app.error
+    key = {"left": "left", "right": "right", "both": "discard"}[shortcut]
+    assert app.button(key=f"{key}_test").disabled
+
+
+@pytest.mark.parametrize(
+    ("kind", "model", "label", "tab", "page"),
+    [
+        ("person", Person, "name", "Personen", "persons"),
+        ("text", Text, "title", "Texte", "texts"),
+    ],
+)
+def test_review_keep_both_preserves_records_and_links_to_editors(
+    db, monkeypatch, kind, model, label, tab, page
+) -> None:
+    jobs = []
+    monkeypatch.setattr("backend.crawling.queue.enqueue_review", lambda session, *args: jobs.append(args) or 1)
+    left, right = save(db, model.model_validate({label: "Same"}), model.model_validate({label: "Same"}))
+    case = queue_duplicate(kind, left.id, right.id, reason="Possibly different")
+    app = AppTest.from_file(str(REVIEW_APP))
+    app.session_state["reconciliation_tab"] = f"{tab} (1)"
+    app.run()
+    assert not app.exception
+    links = [item.value for item in app.markdown if "Datensatz bearbeiten" in item.value]
+    assert links == [
+        f"[Datensatz bearbeiten](./{page}?{kind}={left.id})",
+        f"[Datensatz bearbeiten](./{page}?{kind}={right.id})",
+    ]
+    buttons = [app.button(key=f"{key}_{case.id}") for key in ("left", "right", "discard")]
+    assert [button.label for button in buttons] == [
+        "Zusammenführen · Links bleibt",
+        "Zusammenführen · Rechts bleibt",
+        "Beide behalten",
+    ]
+    assert all(button.proto.type == "secondary" and button.proto.icon for button in buttons)
+    buttons[2].click().run()
+    assert not app.exception
+    with Session(db) as session:
+        stored = session.get(ReconciliationCase, case.id)
+        assert stored is not None and stored.status == "processing"
+    execute_keep_both(*jobs[0])
+    with Session(db) as session:
+        assert session.get(model, left.id) is not None
+        assert session.get(model, right.id) is not None
+        stored = session.get(ReconciliationCase, case.id)
+        assert stored is not None and stored.status == "rejected"
 
 
 @pytest.mark.parametrize(
@@ -913,7 +1133,10 @@ def test_reviewed_date_edit_keeps_its_precision_and_rejects_unknown_fields(db, s
     assert stored["born"] == "1985-06-01T00:00:00" and stored["born_precision"] == "month"
 
 
-def test_text_review_can_create_one_new_version_with_credits_and_source(db) -> None:
+@pytest.mark.parametrize("keep_both", [False, True])
+def test_text_review_can_create_one_new_version_with_credits_and_source(db, monkeypatch, keep_both) -> None:
+    jobs = []
+    monkeypatch.setattr("backend.crawling.queue.enqueue_review", lambda session, *args: jobs.append(args) or 1)
     save(db, Text(title="Shared"), Text(title="Shared"))
     with Session(db) as session:
         case = ingest_text_metadata(
@@ -927,8 +1150,12 @@ def test_text_review_can_create_one_new_version_with_credits_and_source(db) -> N
     app = AppTest.from_file(str(REVIEW_APP))
     app.session_state["reconciliation_tab"] = "Texte (1)"
     app.run()
-    app.selectbox(key=f"target_{case_id}").set_value("new").run()
-    app.button(key=f"right_{case_id}").click().run()
+    if keep_both:
+        app.button(key=f"discard_{case_id}").click().run()
+        execute_keep_both(*jobs[0])
+    else:
+        app.selectbox(key=f"target_{case_id}").set_value("new").run()
+        app.button(key=f"right_{case_id}").click().run()
     assert not app.exception
     with Session(db) as session:
         stored = session.exec(select(ReconciliationCase)).one()
@@ -940,7 +1167,9 @@ def test_text_review_can_create_one_new_version_with_credits_and_source(db) -> N
         assert not session.exec(select(TextLineage)).all()
 
 
-def test_review_editor_saves_manual_value_with_validation_and_audit(db, source) -> None:
+def test_review_keep_both_creates_source_person_without_changing_original(db, source, monkeypatch) -> None:
+    jobs = []
+    monkeypatch.setattr("backend.crawling.queue.enqueue_review", lambda session, *args: jobs.append(args) or 1)
     person = save(db, Person(name="Person", description="Old biography"))[0]
     case = propose_record(
         "person", {"name": "Person", "description": "Incoming biography"}, source_id=source.id, external_id="1"
@@ -948,15 +1177,140 @@ def test_review_editor_saves_manual_value_with_validation_and_audit(db, source) 
     app = AppTest.from_file(str(REVIEW_APP))
     app.session_state["reconciliation_tab"] = "Personen (1)"
     app.run()
-    app.button(key=f"edit_{case.id}").click().run()
-    app.multiselect[0].select("description").run()
-    next(widget for widget in app.text_input if widget.label == "Beschreibung").set_value("Checked manually").run()
-    app.button(key=f"right_{case.id}").click().run()
+    app.selectbox(key=f"target_{case.id}").set_value(str(person.id)).run()
+    assert not any(button.label in {"Bearbeiten", "Vorschlag verwerfen"} for button in app.button)
+    app.button(key=f"discard_{case.id}").click().run()
     assert not app.exception
-    assert get_entity_graph(Person, str(person.id))["description"] == "Checked manually"
+    execute_keep_both(*jobs[0])
+    assert get_entity_graph(Person, str(person.id))["description"] == "Old biography"
     with Session(db) as session:
-        assert session.exec(select(ReconciliationCase)).one().status == "approved"
-        assert session.exec(select(SCD2History).where(SCD2History.entity_name == "person")).one().operation == "update"
+        stored = session.exec(select(ReconciliationCase)).one()
+        assert stored.status == "approved" and stored.target_id != person.id
+        assert stored.target_id is not None
+        created = session.get(Person, stored.target_id)
+        assert created is not None and created.description == "Incoming biography"
+
+
+def test_keep_both_creates_separate_translation_without_self_lineage(db, monkeypatch) -> None:
+    jobs = []
+    monkeypatch.setattr("backend.crawling.queue.enqueue_review", lambda session, *args: jobs.append(args) or 1)
+    original, other, author = save(db, Text(title="all of it"), Text(title="Alles"), Person(name="Other author"))
+    save(db, TextContribution(text_id=other.id, person_id=author.id, role="author"))
+    (case,) = save(
+        db,
+        ReconciliationCase(
+            key="translation-collision",
+            entity_type=EntityType.TEXT,
+            operation="link_text",
+            incoming={
+                "title": "Alles",
+                "authors": ["Alistair McDowall"],
+                "translators": ["John Birke"],
+                "language": "de",
+                "based_on": {"text_id": str(original.id)},
+                "lineage_relation": "translation",
+            },
+            context={
+                "candidate_ids": [str(other.id)],
+                "credit_inputs": [{"source_id": str(original.id), "relation": "translation"}],
+            },
+            reason="Different authors",
+        ),
+    )
+    app = AppTest.from_file(str(REVIEW_APP))
+    app.session_state["reconciliation_tab"] = "Texte (1)"
+    app.run()
+    app.button(key=f"discard_{case.id}").click().run()
+    assert not app.exception
+    with Session(db) as session:
+        stored = session.get(ReconciliationCase, case.id)
+        assert stored is not None and stored.status == "processing"
+        assert len(session.exec(select(Text)).all()) == 2
+    execute_keep_both(*jobs[0])
+    with Session(db) as session:
+        saved = session.get(ReconciliationCase, case.id)
+        assert saved is not None and saved.status == "approved"
+        assert saved.target_id not in {original.id, other.id}
+        assert session.get(Text, other.id) is not None
+        edge = session.exec(select(TextLineage)).one()
+        assert (edge.source_text_id, edge.derived_text_id, edge.relation) == (
+            original.id,
+            saved.target_id,
+            "translation",
+        )
+        assert len(session.exec(select(Text)).all()) == 3
+
+
+def test_keep_both_failure_reopens_case_and_reports_error(db, source, monkeypatch) -> None:
+    jobs = []
+    monkeypatch.setattr("backend.crawling.queue.enqueue_review", lambda session, *args: jobs.append(args) or 1)
+    person = save(db, Person(name="Person"))[0]
+    case = propose_record("person", {"name": "Person"}, source_id=source.id, external_id="1")
+    app = AppTest.from_file(str(REVIEW_APP))
+    app.session_state["reconciliation_tab"] = "Personen (1)"
+    app.run()
+    app.selectbox(key=f"target_{case.id}").set_value(str(person.id)).run()
+    app.button(key=f"discard_{case.id}").click().run()
+    with Session(db) as session:
+        stored = session.get(ReconciliationCase, case.id)
+        assert stored is not None
+        stored.incoming = {**stored.incoming, "description": "Changed after review"}
+        session.add(stored)
+        session.commit()
+    with pytest.raises(ValueError, match="Data changed"):
+        execute_keep_both(*jobs[0])
+    app.run()
+    assert any("Data changed" in error.value for error in app.error)
+    with Session(db) as session:
+        stored = session.get(ReconciliationCase, case.id)
+        assert stored is not None and stored.status == "pending"
+        assert len(session.exec(select(Person)).all()) == 1
+
+
+def test_keep_both_shows_next_case_while_job_is_pending(db, monkeypatch) -> None:
+    jobs = []
+    previews = []
+    monkeypatch.setattr("backend.crawling.queue.enqueue_review", lambda session, *args: jobs.append(args) or 1)
+    original_preview = review_ui.preview_case
+
+    def tracked_preview(case_id, *, target_id=None):
+        previews.append(str(case_id))
+        return original_preview(case_id, target_id=target_id)
+
+    monkeypatch.setattr(review_ui, "preview_case", tracked_preview)
+    left, right, another = save(db, Person(name="First"), Person(name="Second"), Person(name="Third"))
+    first = queue_duplicate("person", left.id, right.id, reason="First comparison")
+    second = queue_duplicate("person", left.id, another.id, reason="Second comparison")
+    app = AppTest.from_string("from frontend.management.reconciliation import render\nrender()")
+    app.session_state["reconciliation_tab"] = "Personen (2)"
+    app.run()
+    initial_count = previews.count(str(first.id))
+    app.button(key=f"discard_{first.id}").click().run()
+    assert not app.exception
+    assert any("Hintergrund" in item.value for item in app.info)
+    assert app.button(key=f"discard_{second.id}")
+    assert len(jobs) == 1
+    assert previews.count(str(first.id)) == initial_count
+
+
+def test_review_queue_navigation_does_not_decide_cases(db) -> None:
+    left, right, another = save(db, Person(name="First"), Person(name="Second"), Person(name="Third"))
+    first = queue_duplicate("person", left.id, right.id, reason="First comparison")
+    second = queue_duplicate("person", left.id, another.id, reason="Second comparison")
+    app = AppTest.from_file(str(REVIEW_APP))
+    app.session_state["reconciliation_tab"] = "Personen (2)"
+    app.run()
+    selector = app.selectbox(key="review_case_person_pending")
+    assert selector.label == "Prüffall auswählen"
+    assert selector.value == str(first.id)
+    assert app.button(key="review_previous_person_pending").disabled
+    app.button(key="review_next_person_pending").click().run()
+    assert not app.exception
+    assert app.selectbox(key="review_case_person_pending").value == str(second.id)
+    assert app.button(key="review_next_person_pending").disabled
+    app.button(key="review_previous_person_pending").click().run()
+    assert app.selectbox(key="review_case_person_pending").value == str(first.id)
+    assert len(list_cases(status="pending", kind="person")) == 2
 
 
 def test_review_ui_preserves_stale_preview_until_refreshed(db, source) -> None:
@@ -974,7 +1328,7 @@ def test_review_ui_preserves_stale_preview_until_refreshed(db, source) -> None:
         row.description = "Concurrent edit"
         session.add(row)
         session.commit()
-    next(button for button in app.button if button.label == "Rechts übernehmen").click().run()
+    app.button(key=f"right_{case.id}").click().run()
     assert not app.exception
     assert any("Data changed" in error.value for error in app.error)
     assert get_entity_graph(Person, str(person.id))["description"] == "Concurrent edit"
@@ -1616,7 +1970,7 @@ def test_review_includes_all_sources_in_their_entity_tab(db) -> None:
     assert not app.exception
     assert "Weitere Prüffälle" not in [tab.label for tab in app.tabs]
     assert "Personen (2)" in [tab.label for tab in app.tabs]
-    review_selector = next(box for box in app.selectbox if box.label == "Prüffall")
+    review_selector = next(box for box in app.selectbox if box.label == "Prüffall auswählen")
     assert len(review_selector.options) == 2
     assert any("Other" in option for option in review_selector.options)
     assert any("theapolis.de" in option for option in review_selector.options)
@@ -1705,7 +2059,8 @@ def test_production_conflict_header_links_both_sources() -> None:
     app = AppTest.from_string(
         "from frontend.management.reconciliation import _header\n"
         "_header({"
-        "'target': {'label': 'Existing', 'sources': [{'source': 'Archive', 'url': 'https://archive.example/123'}]},"
+        "'target': {'id': '00000000-0000-0000-0000-000000000001', 'label': 'Existing', "
+        "'sources': [{'source': 'Archive', 'url': 'https://archive.example/123'}]},"
         "'incoming_label': 'Incoming', 'source': {'name': 'Upload', 'url': 'https://theatre.example/456'},"
         "'captured_at': None"
         "})"

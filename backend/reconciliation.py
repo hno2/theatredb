@@ -1045,6 +1045,24 @@ def _review_candidates(
             known_ids.add(str(candidate.id))
     proposed = set(case.context.get("candidate_ids", []))
     candidates.sort(key=lambda row: row["id"] not in proposed)
+    if case.entity_type == EntityType.TEXT and candidates:
+        from backend.texts import family_roots_many  # ruff: ignore[import-outside-top-level]
+
+        ids = {uuid.UUID(row["id"]) for row in candidates}
+        roots = family_roots_many(session, ids)
+        author_ids = ids | {root.id for family in roots.values() for root in family}
+        names: dict[uuid.UUID, set[str]] = {}
+        for text_id, name in session.exec(
+            select(TextContribution.text_id, Person.name)
+            .join(Person, col(TextContribution.person_id) == col(Person.id))
+            .where(col(TextContribution.text_id).in_(author_ids), TextContribution.role == "author")
+        ):
+            names.setdefault(text_id, set()).add(name)
+        for row in candidates:
+            identity = uuid.UUID(row["id"])
+            row["authors"] = sorted(
+                set().union(*(names.get(item, set()) for item in {identity, *(r.id for r in roots[identity])}))
+            )
     return candidates
 
 

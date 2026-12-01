@@ -744,29 +744,28 @@ def test_conflict_ui_shows_both_sides_and_merges(db, theatre) -> None:
     app = AppTest.from_file(str(REVIEW_APP)).run()
     assert not app.exception
     assert app.tabs[0].label == "Produktionen (1)"
+    target_expander = next(item for item in app.expander if item.label == "Andere Produktion auswählen")
+    assert target_expander.selectbox[0].label == "Links · Bestehende Produktion"
     markdown = " ".join(element.value for element in app.markdown)
     assert "Hamlet · Staatstheater" in markdown
     assert "Hamlet · Premiere 14.02.2026 · Staatstheater" in markdown
     shown = " ".join(" ".join(element.options) for element in app.selectbox) + markdown
     assert str(theatre.id) not in shown
-    next(button for button in app.button if button.label == "Rechts übernehmen").click().run()
+    next(button for button in app.button if button.label == "Zusammenführen · Upload bevorzugen").click().run()
     assert not app.exception
     assert rows(db, Production)[0].description == "Official text"
     assert len(rows(db, Production)) == 1
     assert app.tabs[0].label == "Produktionen (0)"
 
 
-def test_production_review_editor_uses_shared_field_controls_for_manual_correction(db, theatre) -> None:
-    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+def test_production_review_links_to_editor_without_inline_editing(db, theatre) -> None:
+    production = save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))[0]
     upload(theatre, HAMLET)
     app = AppTest.from_file(str(REVIEW_APP)).run()
-    next(button for button in app.button if button.label == "Bearbeiten").click().run()
-    app.multiselect[0].select("description").run()
-    next(widget for widget in app.text_input if widget.label == "Beschreibung").set_value("Manually verified").run()
-    next(button for button in app.button if button.label == "Änderungen speichern").click().run()
     assert not app.exception
-    assert rows(db, Production)[0].description == "Manually verified"
-    assert rows(db, ReconciliationCase)[0].status == "approved"
+    assert any(f"./productions?production={production.id}" in item.value for item in app.markdown)
+    assert not any(button.label in {"Bearbeiten", "Upload verwerfen"} for button in app.button)
+    assert rows(db, Production)[0].description == "Old text"
 
 
 def test_review_tabs_render_only_active_panel(db, monkeypatch) -> None:
@@ -791,7 +790,7 @@ def test_conflict_ui_adds_false_positive_upload_anyway(db, theatre) -> None:
     assert upload(theatre, record)["review"] == [record["title"]]
     app = AppTest.from_file(str(REVIEW_APP)).run()
     assert not app.exception
-    next(button for button in app.button if button.label == "Upload trotzdem hinzufügen").click().run()
+    next(button for button in app.button if button.label == "Beide behalten").click().run()
     assert not app.exception
     assert {row.name for row in rows(db, Production)} == {"Fallen", record["title"]}
     assert rows(db, Production, Production.id == original.id)[0].description is None
