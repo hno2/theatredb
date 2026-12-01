@@ -102,6 +102,10 @@ def test_homepage_metrics_and_literal_search(homepage: HomepageFixture) -> None:
     app.run()
     assert not app.exception
     assert app.text_input[0].proto.live_debounce_ms == 500
+    elements = list(app.main)
+    assert next(index for index, item in enumerate(elements) if item.type == "text_input") < next(
+        index for index, item in enumerate(elements) if item.key == "_map_verified_only"
+    )
     assert app.title[0].value == "Wer spielte was, wann, wo."
     assert [(metric.label, metric.value) for metric in app.metric] == [
         ("Theater & Organisationen", "3"),

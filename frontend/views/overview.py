@@ -87,7 +87,6 @@ def render_location_links(data: pd.DataFrame, entity_id: str) -> None:
                 )
 
 
-@st.fragment
 def _render_theatre_search(only_verified: bool, total: int) -> None:
     search = st.text_input(
         _("Search by theatre, city or country"),
@@ -95,6 +94,7 @@ def _render_theatre_search(only_verified: bool, total: int) -> None:
         type="search",
         live="500ms",
     ).strip()
+    render_verified_toggle("_map_verified_only")
     filters = (verified_organization_filter(),) if only_verified else ()
     data = organization_data(list_matching_entities(Organization, search, filters=filters))
     positions = data[["lat", "lon"]].itertuples(index=False, name=None)
@@ -180,7 +180,6 @@ def render_overview() -> None:
     st.divider()
 
     st.subheader(_("Find theatres"))
-    render_verified_toggle("_map_verified_only")
     _render_theatre_search(only_verified, total)
 
     coverage_column, cities_column = st.columns(2, gap="large")
