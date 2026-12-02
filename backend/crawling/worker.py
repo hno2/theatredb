@@ -7,6 +7,7 @@ import uuid
 
 from backend.crawling.queue import REVIEW_TASK_NAME, TASK_NAME, worker_app
 from backend.crawling.runner import execute
+from backend.crawling.service import schedule_daily_karlsruhe
 from backend.reconciliation_jobs import execute_keep_both
 from backend.user_management import init_db
 
@@ -15,6 +16,13 @@ from backend.user_management import init_db
 async def crawl(run_id: str) -> None:
     """Execute one source-owned crawl; retries happen at the HTTP layer."""
     await execute(uuid.UUID(run_id))
+
+
+@worker_app().periodic(cron="0 5 * * *")  # pyrefly: ignore[bad-argument-type]
+@worker_app().task(name="theaterdb.daily_karlsruhe")
+async def daily_karlsruhe(timestamp: int) -> None:
+    """Refresh published calendars daily at 05:00 UTC while the worker is running."""
+    await asyncio.to_thread(schedule_daily_karlsruhe)
 
 
 @worker_app().task(name=REVIEW_TASK_NAME)

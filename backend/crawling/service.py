@@ -78,6 +78,49 @@ def start(
         return run.id
 
 
+def schedule_daily_karlsruhe(*, now: dt.datetime | None = None) -> list[uuid.UUID]:
+    """Queue enabled Karlsruhe sources once per UTC day, under the same source lock."""
+    now = now or utcnow()
+    if now.tzinfo is None:
+        raise ValueError("Daily schedule timestamp must include a timezone")
+    today = now.astimezone(dt.UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    queued = []
+    with get_session() as session:
+        configs = session.exec(
+            select(SourceCrawl).where(SourceCrawl.enabled == True).order_by(col(SourceCrawl.source_id))
+        ).all()
+        for config in configs:
+            _source(session, config.source_id)
+            session.refresh(config)
+            if not config.enabled:
+                continue
+            definition = DEFINITION.validate_python(config.definition)
+            if not isinstance(definition, TheatreCrawl) or definition.config.adapter != "karlsruhe":
+                continue
+            existing = session.exec(
+                select(CrawlRun).where(
+                    CrawlRun.source_id == config.source_id,
+                    col(CrawlRun.status).in_(ACTIVE)
+                    | ((col(CrawlRun.created_at) >= today) & (col(CrawlRun.limit).is_(None))),
+                )
+            ).first()
+            if existing is not None:
+                continue
+            run = CrawlRun(
+                source_id=config.source_id,
+                definition=config.definition,
+                actor_id="crawler:daily",
+                enrich_people=False,
+                created_at=now,
+            )
+            session.add(run)
+            session.flush()
+            run.job_id = queue.enqueue(session, run)
+            queued.append(run.id)
+        session.commit()
+    return queued
+
+
 def stop(run_id: uuid.UUID) -> None:
     """Persist stop intent and notify the queue in the same transaction."""
     with get_session() as session:

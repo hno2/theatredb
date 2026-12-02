@@ -25,6 +25,7 @@ from backend import user_management
 from backend.crawling import http, queue, runner, service
 from backend.crawling.config import DEFINITION
 from backend.crawling.schema import ensure_queue_schema
+from backend.ingestion.configurable import load_config
 from backend.models import (
     CrawlPage,
     CrawlRecord,
@@ -115,6 +116,33 @@ def record_config(base: str) -> dict:
         },
         "request_delay": 0,
     }
+
+
+def test_daily_karlsruhe_respects_enabled_sources_active_runs_and_utc_day(db) -> None:
+    source, theatre = setup_source(db)
+    config = {
+        "kind": "theatre",
+        "organization_id": str(theatre.id),
+        "config": load_config("karlsruhe").model_dump(mode="json"),
+    }
+    service.save_config(source.id, config, enabled=False)
+    today = dt.datetime(2026, 12, 1, 5, tzinfo=dt.UTC)
+    assert service.schedule_daily_karlsruhe(now=today) == []
+    service.save_config(source.id, config)
+    queued = service.schedule_daily_karlsruhe(now=today)
+    assert len(queued) == 1
+    assert service.schedule_daily_karlsruhe(now=today) == []
+    assert service.schedule_daily_karlsruhe(now=today + dt.timedelta(days=1)) == []
+    with Session(db) as session:
+        run = session.get(CrawlRun, queued[0])
+        assert run is not None
+        assert run.limit is None and not run.enrich_people
+        assert run.actor_id == "crawler:daily"
+        run.status = "succeeded"
+        session.add(run)
+        session.commit()
+    assert service.schedule_daily_karlsruhe(now=today) == []
+    assert len(service.schedule_daily_karlsruhe(now=today + dt.timedelta(days=1))) == 1
 
 
 def test_full_schedule_adds_withdrawal_evidence_for_disappeared_productions(db) -> None:
