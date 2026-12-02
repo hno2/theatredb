@@ -12,8 +12,6 @@ from sqlmodel import col
 from backend.config import TEXT_GENRES
 from backend.entity_management import (
     CatalogModel,
-    catalog_page,
-    catalog_suggestions,
     catalog_summary,
     verified_organization_filter,
 )
@@ -24,6 +22,7 @@ from backend.user_management import get_session
 from frontend.i18n import gettext_text
 from frontend.management.filters import field_value_options, render_active_filters, render_filter_section, render_sort
 from frontend.management.uifactory import _FieldUI
+from frontend.public_data import catalog_page, catalog_suggestions, public_cache
 from frontend.views.helpers import entity_anchor, entity_link, render_tags, theatre_city
 from frontend.views.organization import parse_date, render_production_card
 from frontend.views.settings import verified_only
@@ -103,12 +102,12 @@ CATALOGS: dict[str, tuple[CatalogModel, str, str, str, list[_FieldUI]]] = {
 }
 
 
-@st.cache_data(ttl=60, max_entries=4, show_spinner=False)
+@public_cache
 def _summary(kind: str) -> list[tuple[str, int]]:
     return catalog_summary(CATALOGS[kind][0], "", [])
 
 
-@st.cache_data(ttl=300, max_entries=1, show_spinner=False)
+@public_cache
 def _facet_fields() -> list[_FieldUI]:
     with get_session() as session:
         options = facet_options(session)

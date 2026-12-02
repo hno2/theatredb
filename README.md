@@ -95,6 +95,14 @@ the direction. Widget changes keep the browser URL in sync.
 Theatre listings show the city only if it is not already part of the name.
 Full addresses still include the city.
 
+Public Streamlit catalogs, suggestions and profile snapshots use bounded,
+in-memory 30-second caches. Successful commits in the same app process invalidate
+them immediately; crawler/API/SQL changes in other processes appear after at most
+30 seconds on the next read. API and management entity reads remain uncached.
+Personal library state and authentication are never shared through these caches.
+Premiere-status caches also include today's UTC date. Hidden person tabs and
+technical exports load only when opened.
+
 Organization and production tags appear as pills. Their filters offer all stored
 tags; selecting multiple tags matches any selected value. Organization tags are
 independent of production tags and can be edited in organization management.
@@ -151,4 +159,3 @@ This intentionally avoids immutable wrappers around the mutable `unaccent`
 dictionary. Changing normalization requires rebuilding its indexes in a migration.
 SQLite uses the same normalization with substring matching, without typo expansion.
 Import/reconciliation identity matching is unchanged. Semantic search is not included.
-
