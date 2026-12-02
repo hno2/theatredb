@@ -135,3 +135,20 @@ keywords; rejected assignments do not reappear as legacy pills.
 - [Development commands](specs/development.md)
 - [Ingestion guide](backend/ingestion/README.md)
 - [Crawler guide](backend/crawling/README.md)
+# Public search
+
+The **Search** page (`/suche`) searches theatres, productions, people and texts
+from one line. Terms are ANDed across a production's title, theatre and location:
+`Hamlet Karlsruhe`. Quote phrases, e.g. `"Prinz von Dänemark"`.
+Explicit filters reuse catalog relationships and published taxonomy:
+`theatre=Schaubühne & Hamlet`, `city=Karlsruhe`, `country=Deutschland`,
+`tag=Schauspiel`, `genre=play`, `language=de`, `kind=production`.
+Filtered results link to the existing catalogs; unknown filters produce an error.
+
+PostgreSQL uses `pg_trgm` and versioned, deterministic `search_fold` expression
+indexes (migration `0024`) for accents, German umlaut spellings and typo candidates.
+This intentionally avoids immutable wrappers around the mutable `unaccent`
+dictionary. Changing normalization requires rebuilding its indexes in a migration.
+SQLite uses the same normalization with substring matching, without typo expansion.
+Import/reconciliation identity matching is unchanged. Semantic search is not included.
+

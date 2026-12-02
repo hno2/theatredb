@@ -17,6 +17,7 @@ from backend.entity_management import (
 )
 from backend.models import Organization, Person, Production, Text
 from backend.orif import ORIF_MEDIA_TYPE, orif_document, orif_documents
+from backend.search import SearchError
 
 EntityId = Annotated[UUID, Path(description="Current or merged entity UUID.")]
 NOT_FOUND: dict[int | str, dict[str, Any]] = {404: {"description": "Entity not found"}}
@@ -39,7 +40,10 @@ def _catalog_router(model: CatalogModel) -> APIRouter:
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> CatalogPage:
         """List or search records using the archive's existing ranking."""
-        items, total = catalog_page(model, q, [], limit=limit, offset=offset)
+        try:
+            items, total = catalog_page(model, q, [], limit=limit, offset=offset)
+        except SearchError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
         return CatalogPage(items=items, total=total)
 
     @router.get("/{entity_id}", responses=NOT_FOUND)

@@ -18,6 +18,7 @@ from backend.entity_management import (
     verified_organization_filter,
 )
 from backend.models import Organization, Person, Production, Text
+from backend.search import SearchError, parse_search
 from backend.taxonomy import FACETS, LAYER_LABELS, facet_options
 from backend.user_management import get_session
 from frontend.i18n import gettext_text
@@ -308,6 +309,11 @@ def render_catalog(kind: str) -> None:
         bind="query-params",
         max_chars=150,
     ).strip()
+    try:
+        parse_search(query)
+    except SearchError as error:
+        st.error(str(error))
+        return
     suggestion_slot = st.container()
     filters, values, resets = render_filter_section(model, fields, key=kind, shareable=True)
     upcoming_slot = st.container()
