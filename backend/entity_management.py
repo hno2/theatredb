@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import JSON, case, extract, literal, true
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import select as sa_select
 from sqlalchemy.orm import InstrumentedAttribute, Load, Mapper, raiseload, selectinload
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import TableValuedAlias
@@ -527,25 +528,38 @@ def catalog_page(
     else:
         owner = col(Production.organization_id) if model is Organization else col(Production.text_id)
         count = func.count(col(Production.id))
-    counts = select(owner.label("owner"), count.label("count")).where(owner.is_not(None)).group_by(owner).subquery()
-    production_count = func.coalesce(counts.c.count, 0)
     matches = stmt.order_by(None).subquery()
+    all_matches = matches
     label = matches.c.title if model is Text else matches.c.name
+    if sort_by == "name":
+        matches = (
+            sa_select(matches)
+            .order_by(label.desc() if descending else label.asc(), matches.c.id)
+            .limit(limit)
+            .offset(offset)
+            .subquery()
+        )
+        label = matches.c.title if model is Text else matches.c.name
+    count_stmt = select(owner.label("owner"), count.label("count")).where(owner.is_not(None))
+    if sort_by == "name" or search.strip() or filters:
+        count_stmt = count_stmt.where(owner.in_(select(matches.c.id)))
+    counts = count_stmt.group_by(owner).subquery()
+    production_count = func.coalesce(counts.c.count, 0)
     ordering = (
         (label.desc() if descending else label.asc(), entity_id)
         if sort_by == "name"
         else (production_count.desc() if descending else production_count.asc(), label, entity_id)
     )
     with get_session() as session:
-        total = session.exec(select(func.count()).select_from(matches)).one()
+        total = session.exec(select(func.count()).select_from(all_matches)).one()
         page = (
             select(model, production_count)
             .join(matches, entity_id == matches.c.id)
             .outerjoin(counts, entity_id == counts.c.owner)
             .order_by(*ordering)
-            .limit(limit)
-            .offset(offset)
         )
+        if sort_by != "name":
+            page = page.limit(limit).offset(offset)
         if model is Text:
             page = page.options(
                 selectinload(cast(InstrumentedAttribute, Text.contributions)).selectinload(

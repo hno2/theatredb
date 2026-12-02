@@ -59,3 +59,27 @@ def test_graph_batches_relationships_and_sources_without_changing_shape(monkeypa
     assert len(queries) < 20
     assert all(credit["person"]["sources"] for credit in actual["memberships"])
     engine.dispose()
+
+
+def test_name_page_counts_only_selected_people_and_keeps_distinct_productions(monkeypatch) -> None:
+    engine = create_engine("sqlite://", poolclass=StaticPool)
+    SQLModel.metadata.create_all(engine)
+    first, second = Person(name="A"), Person(name="B")
+    production = Production(name="Hamlet")
+    with Session(engine) as session:
+        session.add_all(
+            [
+                first,
+                second,
+                production,
+                ProductionMembership(person_id=second.id, production_id=production.id, role_name="actor"),
+                ProductionMembership(person_id=second.id, production_id=production.id, role_name="director"),
+            ]
+        )
+        session.commit()
+    monkeypatch.setattr(entity_management, "get_session", lambda: Session(engine))
+    rows, total = entity_management.catalog_page(Person, "", [], limit=1, offset=1, sort_by="name", descending=False)
+    assert total == 2
+    assert [(row["name"], row["production_count"]) for row in rows] == [("B", 1)]
+    assert entity_management.catalog_page(Person, "", [], limit=1, offset=2, sort_by="name") == ([], 2)
+    engine.dispose()

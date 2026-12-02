@@ -870,7 +870,7 @@ class Production(SourceMixin, DomainModel, table=True):
     memberships: list[ProductionMembership] = Relationship(back_populates="production")
     duration: int | None = None
     suggested_min_age: int | None = None
-    text_id: uuid.UUID | None = Field(default=None, foreign_key="text.id")
+    text_id: uuid.UUID | None = Field(default=None, foreign_key="text.id", index=True)
     text: Text | None = Relationship(back_populates="productions")
     url: str | None = None
     tags: list[str] = Field(default_factory=list, sa_column=Column(JSON))
@@ -973,6 +973,8 @@ class ProductionMembership(SQLModel, table=True):
 
     production: Production = Relationship(back_populates="memberships")
     person: Person = Relationship(back_populates="production_memberships")
+
+    __table_args__ = (Index("ix_productionmembership_person_production", "person_id", "production_id"),)
 
 
 class AwardResult(StrEnum):
