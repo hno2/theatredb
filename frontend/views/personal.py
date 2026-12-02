@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from collections.abc import Callable
+from urllib.parse import quote
 
 import streamlit as st
 from sqlmodel import Session
@@ -132,10 +133,43 @@ def render_card_actions(production_id: str | uuid.UUID) -> None:
     key = f"card_{user.id}_{target_id}"
     watches, want, rating = state["watches"], state["want"], state["rating"]
     with st.container(horizontal=True, width="content", gap="xsmall"):
+        # Streamlit's bundled Material font has no filled variation.
+        styles = []
+        for action, active, shape in (
+            (
+                "seen",
+                bool(watches),
+                (
+                    "<path fill-rule='evenodd' d='M1 12Q12 -2 23 12Q12 26 1 12M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0-10'/>"
+                    "<circle cx='12' cy='12' r='2.5'/>"
+                ),
+            ),
+            ("want", want, "<path d='M5 4Q5 2 7 2H17Q19 2 19 4V22L12 18L5 22Z'/>"),
+            (
+                "rating",
+                bool(rating or state["review"]),
+                "<path d='M12 2L15.1 8.3L22 9.3L17 14.2L18.2 21L12 17.8L5.8 21L7 14.2L2 9.3L8.9 8.3Z'/>",
+            ),
+        ):
+            if not active:
+                continue
+            icon = (
+                'button span[translate="no"]'
+                if action == "want"
+                else ('button > div > div:first-child span[translate="no"]')
+            )
+            selector = f".st-key-{key}_{action} {icon}"
+            svg = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>{shape}</svg>", safe="")
+            styles.append(
+                f"{selector} {{ color: var(--st-green-color, #1d5c4a); font-size: 0; }}"
+                f'{selector}::after {{ content: ""; width: 1rem; height: 1rem; background: currentColor; '
+                f'mask: url("data:image/svg+xml,{svg}") center / contain no-repeat; }}'
+            )
+        st.html(f"<style>{''.join(styles)}</style>")
         with st.popover(
             "",
             icon=":material/visibility:",
-            type="primary" if watches else "tertiary",
+            type="tertiary",
             help=f"{len(watches)} mal gesehen" if watches else "Gesehen",
             key=f"{key}_seen",
         ):
@@ -143,8 +177,8 @@ def render_card_actions(production_id: str | uuid.UUID) -> None:
             _visit_form(user, "production", target_id, "watched", {})
         st.button(
             "",
-            icon=":material/bookmark:" if want else ":material/bookmark_border:",
-            type="primary" if want else "tertiary",
+            icon=":material/bookmark:",
+            type="tertiary",
             help="Gemerkt: von der Merkliste nehmen" if want else "Merken",
             key=f"{key}_want",
             on_click=save,
@@ -153,8 +187,8 @@ def render_card_actions(production_id: str | uuid.UUID) -> None:
         )
         with st.popover(
             "",
-            icon=":material/star:" if rating else ":material/star_border:",
-            type="primary" if rating or state["review"] else "tertiary",
+            icon=":material/star:",
+            type="tertiary",
             help=f"{rating} von 5 Sternen" if rating else "Bewerten",
             key=f"{key}_rating",
         ):

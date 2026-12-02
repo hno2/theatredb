@@ -1,5 +1,6 @@
 import streamlit as st
 
+from backend.config import role_label
 from backend.orif import orif_documents
 from frontend.public_data import get_people_productions
 from frontend.views.helpers import (
@@ -11,6 +12,7 @@ from frontend.views.helpers import (
 )
 from frontend.views.organization import (
     domain_date_label,
+    filter_and_sort_productions,
     parse_date,
     render_production_card,
     render_sources,
@@ -40,9 +42,9 @@ def collaboration_groups(productions: list[dict], person_id: str) -> tuple[dict[
 def render_person_header(data: dict) -> None:
     """Show biographical data without inventing missing dates or links."""
     render_entity_title(data["name"], "person", data.get("id"))
-    context = [*(data.get("type") or []), data.get("nationality")]
+    context = [*(role_label(role) for role in data.get("type") or []), data.get("nationality")]
     if any(context):
-        st.text(" · ".join(filter(None, context)))
+        st.caption(" · ".join(filter(None, context)))
     for field, label in (("born", "Geboren"), ("died", "Gestorben")):
         if data.get(field):
             value = parse_date(data[field])
@@ -62,11 +64,12 @@ def render_person(data: dict) -> None:
     render_person_header(data)
     productions = get_people_productions([str(data["id"])])
     theatres, people = collaboration_groups(productions, str(data["id"]))
-    metrics = [("Produktionen", len(productions)), ("Theater", len(theatres)), ("Mitwirkende", len(people))]
-    for column, (label, value) in zip(st.columns(3), metrics, strict=True):
-        column.metric(label, value)
     production_tab, collaboration_tab, source_tab = st.tabs(
-        ["Produktionen", "Zusammenarbeit", "Quellen & Nachweise"],
+        [
+            f"Produktionen :grey-badge[{len(productions)}]",
+            f"Zusammenarbeit :grey-badge[{len(theatres)}]",
+            f"Quellen & Nachweise :grey-badge[{len(data.get('sources') or [])}]",
+        ],
         key=f"person_tabs_{data['id']}",
         on_change="rerun",
     )
@@ -92,19 +95,20 @@ def _render_productions(productions: list[dict], person_id: str) -> None:
     if not productions:
         st.info("Für diese Person sind noch keine Produktionen erfasst.")
     else:
-        page = (
-            st.pagination((len(productions) + 11) // 12, key=f"person_productions_{person_id}")
-            if len(productions) > 12
-            else 1
+        ordered, page_key = filter_and_sort_productions(
+            productions,
+            f"person_{person_id}",
+            empty_message="Keine passenden Produktionen. Setze die Filter zurück, um alle Produktionen zu sehen.",
         )
-        for production in productions[(page - 1) * 12 : page * 12]:
-            render_production_card(production)
+        page = st.pagination((len(ordered) + 11) // 12, key=page_key) if len(ordered) > 12 else 1
+        for production in ordered[(page - 1) * 12 : page * 12]:
+            render_production_card(production, person_profile=True)
 
 
 def _render_collaborations(theatres: dict[str, dict], people: dict[str, dict], person_id: str) -> None:
     st.caption("Gezählt werden unterschiedliche erfasste Produktionen, unabhängig von der Anzahl der Rollen.")
     for heading, kind, groups in (("Mit Theatern", "organization", theatres), ("Mit Personen", "person", people)):
-        st.subheader(heading)
+        st.subheader(f"{heading} :grey-badge[{len(groups)}]")
         if not groups:
             st.info("Noch keine gemeinsamen Produktionen erfasst.")
         ordered = sorted(groups.items(), key=lambda item: (-len(item[1]["productions"]), item[1]["name"]))
@@ -116,7 +120,7 @@ def _render_collaborations(theatres: dict[str, dict], people: dict[str, dict], p
         for entity_id, group in ordered[(page - 1) * 12 : page * 12]:
             with st.container(border=True):
                 entity_link(group["name"], kind, entity_id)
-                st.caption(f"Gemeinsame Produktionen: {len(group['productions'])}")
+                st.caption(f"Gemeinsame Produktionen: :grey-badge[{len(group['productions'])}]")
                 details = st.expander(
                     "Produktionen anzeigen",
                     key=f"collaboration_{person_id}_{kind}_{entity_id}",
