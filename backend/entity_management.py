@@ -543,7 +543,7 @@ def catalog_page(
             .order_by(*priority, label.desc() if descending else label.asc(), matches.c.id)
             .limit(limit)
             .offset(offset)
-            .subquery()
+            .cte("catalog_name_page")
         )
         label = matches.c.title if model is Text else matches.c.name
         priority = (public_search_rank(label, search),) if relevance and search.strip() else ()
