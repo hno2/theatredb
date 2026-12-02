@@ -3,7 +3,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
 from backend import entity_management
-from backend.models import Person, Production, Source
+from backend.models import EntitySource, EntityType, Organization, Person, Production, ProductionMembership, Source
 
 
 def test_count_entities_many_uses_one_query(monkeypatch) -> None:
@@ -25,4 +25,37 @@ def test_count_entities_many_uses_one_query(monkeypatch) -> None:
     assert len(queries) == 1
     assert entity_management.count_entities_many(Person) == {Person: 2}
     assert len(queries) == 2
+    engine.dispose()
+
+
+def test_graph_batches_relationships_and_sources_without_changing_shape(monkeypatch) -> None:
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    SQLModel.metadata.create_all(engine)
+    theatre = Organization(name="Theatre")
+    production = Production(name="Hamlet", organization_id=theatre.id)
+    source = Source(name="Archive")
+    with Session(engine) as session:
+        session.add_all([theatre, production, source])
+        for index in range(20):
+            person = Person(name=f"Person {index}")
+            session.add_all(
+                [
+                    person,
+                    ProductionMembership(production_id=production.id, person_id=person.id),
+                    EntitySource(source_id=source.id, entity_type=EntityType.PERSON, entity_id=person.id),
+                ]
+            )
+        session.commit()
+        production_id = production.id
+    monkeypatch.setattr(entity_management, "get_session", lambda: Session(engine))
+    with Session(engine) as session:
+        row = session.get(Production, production_id)
+        assert row is not None
+        expected = entity_management._serialize_entity_graph(row)
+    queries = []
+    event.listen(engine, "before_cursor_execute", lambda *args: queries.append(args[2]))
+    actual = entity_management.get_entity_graph(Production, str(production_id))
+    assert actual == expected
+    assert len(queries) < 20
+    assert all(credit["person"]["sources"] for credit in actual["memberships"])
     engine.dispose()
