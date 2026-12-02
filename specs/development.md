@@ -270,6 +270,37 @@ back database migrations; restoring a backup can lose writes made since
 it was taken. For a schema-breaking release, plan a maintenance window
 and verify the restore procedure before deploying.
 
+### PostgreSQL major-version upgrade
+
+The Compose database image is PostgreSQL 19. Existing PostgreSQL 18 data files
+cannot be started by PostgreSQL 19; changing the image tag alone is not an
+upgrade. The application migrations and the production deploy script do not
+perform a PostgreSQL major-version upgrade. In particular, the deploy script
+recreates app services only, so it does not upgrade a running database.
+
+Before deploying this Compose change on an existing installation:
+
+1. Schedule downtime, stop application/API/crawler writers, and take a verified,
+   secure backup, including database data, roles and grants. Preserve the old
+   cluster until the new one has been verified.
+2. Use PostgreSQL's [major-version upgrade procedure](https://www.postgresql.org/docs/19/upgrading.html)
+   (`pg_upgrade` or dump/restore) to migrate into a separate PostgreSQL 19 data
+   directory. Use compatible database encoding, locale, roles and extension
+   configuration. Do not initialize an empty database over existing data.
+3. If using `pg_upgrade`, review PostgreSQL 19's
+   [locale-related pg_trgm reindex guidance](https://www.postgresql.org/docs/19/release-19.html#RELEASE-19-MIGRATION);
+   a dump/restore rebuilds indexes. Run `ANALYZE` after migration.
+4. Point the database service's persistent mount at the verified PostgreSQL 19
+   cluster, start it, and verify database contents and `pg_trgm`. Start the app
+   to apply Alembic migrations; verify `python -m backend.db status` in the app
+   container and test search before enabling API/crawler writers.
+
+Do not roll back by pointing PostgreSQL 18 at PostgreSQL 19 files. Rollback
+requires the retained old cluster or a tested backup, and can lose later writes.
+`shm_size: 128mb` is the Docker `/dev/shm` limit, not `shared_buffers`. It was
+adequate for the measured local workload; monitor parallel-query memory before
+increasing it.
+
 If the base Compose file or deployment scripts change, update the server
 checkout and reinstall the two files before using the workflow again. For the
 API service, this one-time update must happen before deploying the release:
