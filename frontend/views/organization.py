@@ -25,6 +25,7 @@ from frontend.views.helpers import (
     entity_anchor,
     entity_link,
     has_coordinates,
+    render_entity_title,
     render_orif_download,
     render_tags,
     theatre_city,
@@ -645,7 +646,7 @@ def render_sources(sources: list[dict], *, compact: bool = False) -> None:
 
 def render_organization(data: dict) -> None:
     """Render a German theatre profile with location, premiere timeline and citations."""
-    st.title(data["name"])
+    render_entity_title(data["name"], "organization", data.get("id"))
     context = list(
         filter(
             None,

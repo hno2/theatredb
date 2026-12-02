@@ -17,7 +17,15 @@ from backend.user_management import get_session
 from frontend.i18n import gettext_text as _
 from frontend.i18n import localized_field
 from frontend.management.filters import filter_panel, render_active_filters, render_sort, reset_filters
-from frontend.views.helpers import entity_anchor, entity_link, has_coordinates, render_tags, theatre_city, theatre_label
+from frontend.views.helpers import (
+    entity_anchor,
+    entity_link,
+    has_coordinates,
+    render_entity_title,
+    render_tags,
+    theatre_city,
+    theatre_label,
+)
 from frontend.views.organization import (
     THEATRE_PRODUCTION_SORTS,
     domain_date_label,
@@ -325,7 +333,7 @@ def _render_text_connections(data: dict) -> None:
 
 def render_text_page(data: dict) -> None:
     """Show one text version publicly."""
-    st.title(data["title"])
+    render_entity_title(data["title"], "text", data.get("id"))
     if authors := author_links(data):
         st.markdown(f"<h3>{' · '.join(authors)}</h3>", unsafe_allow_html=True)
     if subtitle := localized_field(data, "subtitle"):

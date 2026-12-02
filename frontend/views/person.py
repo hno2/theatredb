@@ -2,7 +2,13 @@ import streamlit as st
 
 from backend.entity_management import get_people_productions
 from backend.orif import orif_documents
-from frontend.views.helpers import entity_link, production_people, render_orif_download, theatre_label
+from frontend.views.helpers import (
+    entity_link,
+    production_people,
+    render_entity_title,
+    render_orif_download,
+    theatre_label,
+)
 from frontend.views.organization import (
     domain_date_label,
     parse_date,
@@ -33,7 +39,7 @@ def collaboration_groups(productions: list[dict], person_id: str) -> tuple[dict[
 
 def render_person_header(data: dict) -> None:
     """Show biographical data without inventing missing dates or links."""
-    st.title(data["name"])
+    render_entity_title(data["name"], "person", data.get("id"))
     context = [*(data.get("type") or []), data.get("nationality")]
     if any(context):
         st.text(" · ".join(filter(None, context)))

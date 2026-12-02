@@ -90,6 +90,9 @@ apply the mount or changes to the secrets file. The crawler worker does not
 receive the secrets.
 
 New sign-ins are readers. The **Verwaltung** pages are shown only to admins.
+Admins also see an edit icon beside the title on theatre, person, production
+and text detail pages; it opens the corresponding management page with that
+record selected and its edit tab active.
 Verify the account's issuer and subject, then promote its unique user ID;
 never select an account by display name or email:
 

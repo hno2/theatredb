@@ -9,7 +9,7 @@ from backend.entity_management import get_people_productions
 from backend.models import TagLayer, TagStatus
 from backend.orif import orif_documents
 from backend.taxonomy import FACETS, LAYER_LABELS, ORIGIN_LABELS, unmapped_source_tags
-from frontend.views.helpers import entity_anchor, render_orif_download, render_tags, theatre_label
+from frontend.views.helpers import entity_anchor, render_entity_title, render_orif_download, render_tags, theatre_label
 from frontend.views.organization import (
     domain_date_interval,
     domain_date_label,
@@ -273,7 +273,7 @@ def _render_heading(data: dict, organization: dict, memberships: list[dict]) -> 
             f"← {theatre_label(organization['name'], organization.get('address_locality'))}", organization
         )
         st.markdown(f"<p>{back}</p>", unsafe_allow_html=True)
-    st.title(data["name"])
+    render_entity_title(data["name"], "production", data.get("id"))
     if text := data.get("text"):
         _render_text_credit(text, data["name"], {credit["person"]["id"] for credit in memberships})
     premiere = premiere_label(data)

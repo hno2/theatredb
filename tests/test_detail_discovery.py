@@ -1,17 +1,78 @@
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
+from uuid import UUID
 
 import pytest
 from sqlmodel import Session, SQLModel, create_engine
 from streamlit.testing.v1 import AppTest
 
-from backend import entity_management
+from backend import entity_management, user_management
 from backend.data_quality import apply_quality_action
-from backend.models import Organization, Person, Production
+from backend.models import Organization, Person, Production, Text
+from frontend import auth
 from frontend.views import discovery, organization
 
 DETAIL_PAGE = Path(__file__).resolve().parents[1] / "frontend" / "views" / "detail.py"
+APP = DETAIL_PAGE.parents[1] / "app.py"
+
+
+@pytest.mark.parametrize(
+    ("kind", "model", "management_page", "edit_tab"),
+    [
+        ("organization", Organization, "organizations", "Allgemein"),
+        ("person", Person, "persons", "Edit"),
+        ("production", Production, "productions", None),
+        ("text", Text, "texts", None),
+    ],
+)
+@pytest.mark.parametrize("role", ["anonymous", "reader", "admin"])
+def test_entity_edit_navigation(monkeypatch, tmp_path, kind, model, management_page, edit_tab, role) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'edit-navigation.db'}")
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+    user = None if role == "anonymous" else auth.Principal(UUID(int=7), "Editor", is_admin=role == "admin")
+    monkeypatch.setattr(auth, "current_user", lambda: user)
+    record = model(**({"title": "Target"} if model is Text else {"name": "Target"}))
+    with Session(engine) as session:
+        session.add(record)
+        session.commit()
+        entity_id = str(record.id)
+    try:
+        app = AppTest.from_file(APP, default_timeout=20).run()
+        assert not app.exception
+        app.session_state["verified_only"] = False
+        app.query_params.update(kind=kind, id=entity_id, verified_only="0")
+        # A previous management visit must not redirect "Edit" to a relation tab.
+        app.session_state[f"detail_tabs_{model.__name__}_{entity_id}"] = "Quellen"
+        app.switch_page("views/detail.py").run()
+        assert not app.exception
+        assert app.title[0].value == "Target"
+        buttons = [button for button in app.button if button.key == "edit_entity"]
+        if role != "admin":
+            assert not buttons
+            with pytest.raises(ValueError):
+                app.switch_page(f"management/{management_page}.py")
+            return
+        assert buttons[0].label == "Bearbeiten"
+        assert buttons[0].proto.help == "Bearbeiten"
+        assert any(
+            row.get("title") and any(button.key == "edit_entity" for button in row.get("button"))
+            for row in app.get("flex_container")
+        )
+        buttons[0].click().run()
+        assert not app.exception
+        assert app.title[0].value == f"{model.__name__}s Management"
+        assert app.query_params[kind] == entity_id
+        assert "id" not in app.query_params
+        assert app.session_state[f"table_selected_{kind}"] == [entity_id]
+        if edit_tab:
+            assert app.tabs[0].label == edit_tab
+            assert app.session_state[f"detail_tabs_{model.__name__}_{entity_id}"] == edit_tab
+        assert any(button.label == "Save" for button in app.button)
+    finally:
+        organization.load_organization_profile.clear()
+        engine.dispose()
 
 
 def discovery_page(model, query: str = "", *, limit: int = 12, offset: int = 0, verified_only: bool = False):
@@ -64,10 +125,12 @@ def test_detail_entry_shows_links_without_dropdowns_or_open_button(directory) ->
 def test_missing_detail_keeps_same_tab_directory_link(monkeypatch) -> None:
     monkeypatch.setattr(entity_management, "get_entity_graph", Mock(side_effect=ValueError("not found")))
     app = AppTest.from_file(DETAIL_PAGE)
+    app.session_state["_principal"] = auth.Principal(UUID(int=7), "Editor", is_admin=True)
     app.query_params.update(kind="production", id="missing")
     app.run()
     assert not app.exception
     assert app.error[0].value == "Not found"
+    assert not app.button
     assert 'href="produktionen" target="_self"' in app.markdown[0].value
 
 

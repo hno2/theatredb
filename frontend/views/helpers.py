@@ -8,7 +8,39 @@ from urllib.parse import urlencode
 import streamlit as st
 
 from backend.orif import ORIF_MEDIA_TYPE
+from frontend.auth import principal
+from frontend.i18n import gettext_text as _
 from frontend.views.settings import theatre_filter_link_params
+
+
+def render_entity_title(title: str, kind: str, entity_id: str | None) -> None:
+    """Render a profile title with an admin-only edit shortcut."""
+    user = principal()
+    if not (user and user.is_admin and entity_id):
+        st.title(title)
+        return
+    st.html("""
+        <style>
+        .st-key-entity-title > div:first-child { flex: 0 1 fit-content; min-width: 0; }
+        .st-key-edit_entity button p {
+            position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+            overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+        }
+        </style>
+    """)
+    with st.container(key="entity-title", horizontal=True, vertical_alignment="center", gap="xsmall", wrap=False):
+        st.title(title, width="content")
+        if st.button(_("Edit"), icon=":material/edit:", help=_("Edit"), type="tertiary", key="edit_entity", width=40):
+            page = {
+                "organization": "organizations",
+                "person": "persons",
+                "production": "productions",
+                "text": "texts",
+            }[kind]
+            st.switch_page(
+                f"management/{page}.py",
+                query_params={kind: entity_id, "tab": "Allgemein" if kind == "organization" else "Edit"},
+            )
 
 
 def render_orif_download(document: dict | list | None, name: str, entity_id: str) -> None:

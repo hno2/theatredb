@@ -41,7 +41,7 @@ if params.get("id"):
     elif kind not in DISCOVERY_KINDS:
         st.error("Unknown entity type.")
     else:
-        _, model = DISCOVERY_KINDS[kind]
+        _label, model = DISCOVERY_KINDS[kind]
         try:
             data = (
                 load_organization_profile(params["id"], verified_only=verified_only())
