@@ -16,6 +16,7 @@ from sqlmodel import SQLModel, col, select
 from backend.entity_management import get_unique_field_values, json_field_filter
 from backend.models import Award, Organization, Person, Production, Text
 from backend.taxonomy import facet_filters, unmapped_source_tags
+from frontend.i18n import gettext_text as _
 
 if TYPE_CHECKING:
     from frontend.management.uifactory import _FieldUI
@@ -194,7 +195,7 @@ def _render_field_filter(
             if isinstance(column.type, JSON)
             else col(column).in_(values)
         )
-        return ([clause] if values else []), values or None
+        return ([clause] if values else []), [labels.get(value, value) for value in values] or None
     value = st.text_input(
         f"{field.label} enthält",
         key=key,
@@ -279,10 +280,48 @@ def render_sort[K: str](
     return sort, descending
 
 
-def render_active_filters(values: dict[str, Any]) -> None:
-    """Name the active filters below the collapsed panel."""
-    if values:
-        st.caption(f"{len(values)} Filter aktiv: {', '.join(values)}")
+def _filter_value(value: object, defaults: dict[str, Any]) -> str:
+    if isinstance(value, bool):
+        return _("Yes") if value else _("No")
+    if isinstance(value, (list, tuple)):
+        if len(defaults) == 2 and all(default is None for default in defaults.values()):
+            low, high = value
+            if low is not None and high is not None:
+                return f"{low} - {high}"
+            return f">= {low}" if low is not None else f"<= {high}"
+        return ", ".join(item.strftime("%d.%m.%Y") if isinstance(item, dt.date) else str(item) for item in value)
+    return str(value)
+
+
+def render_active_filters(
+    values: dict[str, Any],
+    resets: dict[str, dict[str, Any]],
+    *,
+    key: str,
+    count: str,
+) -> None:
+    """Keep the result count and removable filter chips beside the results, outside the panel."""
+    with st.container(key=f"{key}__results", horizontal=True, vertical_alignment="center", gap="xsmall"):
+        st.caption(count)
+        for label, value in values.items():
+            st.button(
+                f"{label}: {_filter_value(value, resets[label])}",
+                key=f"{key}__remove_{label}",
+                icon=":material/close:",
+                icon_position="right",
+                help=f"{_('Reset filters')}: {label}",
+                on_click=reset_filters,
+                args=(resets[label],),
+            )
+        st.button(
+            _("Reset filters"),
+            key=f"{key}__reset",
+            disabled=not values,
+            type="tertiary",
+            icon=":material/clear:",
+            on_click=reset_filters,
+            args=({name: default for defaults in resets.values() for name, default in defaults.items()},),
+        )
 
 
 def render_filter_section(
@@ -292,16 +331,16 @@ def render_filter_section(
     key: str,
     label: str = "Filter",
     shareable: bool = False,
-) -> tuple[list[SqlFilter], dict[str, Any]]:
+) -> tuple[list[SqlFilter], dict[str, Any], dict[str, dict[str, Any]]]:
     """Render a collapsed expander with one filter per field.
 
-    Returns the SQL WHERE clauses (AND-combined by the caller) and the active filter values,
-    which callers can hash to reset pagination when filters change.
+    Return SQL WHERE clauses, active values for pagination, and per-filter reset defaults.
+    Callers render the active values beside the result count with ``render_active_filters``.
     """
     prefix = f"filter_{key}"
     clauses: list[SqlFilter] = []
     values: dict[str, Any] = {}
-    defaults: dict[str, Any] = {}
+    resets: dict[str, dict[str, Any]] = {}
     with filter_panel(f"{prefix}__section", len(fields), label) as grid:
         for field in fields:
             field_key = f"{prefix}_{field.name}"
@@ -317,9 +356,11 @@ def render_filter_section(
             if value is not None:
                 values[field.label] = value
                 if isinstance(value, list) and field.kind in {"domain_date", "datetime", "int", "float", "cast_range"}:
-                    defaults.update({f"{field_key}_from": None, f"{field_key}_to": None})
+                    resets[field.label] = {f"{field_key}_from": None, f"{field_key}_to": None}
                 else:
-                    defaults[field_key] = [] if isinstance(value, list) else "" if isinstance(value, str) else None
+                    resets[field.label] = {
+                        field_key: [] if isinstance(value, list) else "" if isinstance(value, str) else None
+                    }
         if any(field.kind == "cast_range" for field in fields):
             st.caption(
                 "Besetzung: zeigt überlappende Rollenbereiche. Stücke ohne Besetzungsangabe bleiben ausgeblendet."
@@ -338,20 +379,5 @@ def render_filter_section(
                 clauses.append(or_(col(Production.premiere).is_(None), col(Production.premiere) <= end_of_today))
             else:
                 values["Geplante Premieren ausblenden"] = False
-                defaults["exclude_planned"] = True
-        if (
-            st.button(
-                "Filter zurücksetzen",
-                key=f"{prefix}__reset",
-                disabled=not values,
-                icon=":material/clear:",
-                on_click=reset_filters if shareable else None,
-                args=(defaults,) if shareable else None,
-            )
-            and not shareable
-        ):
-            for name in [name for name in st.session_state if isinstance(name, str) and name.startswith(f"{prefix}_")]:
-                del st.session_state[name]
-            st.rerun()
-    render_active_filters(values)
-    return clauses, values
+                resets["Geplante Premieren ausblenden"] = {"exclude_planned": True}
+    return clauses, values, resets

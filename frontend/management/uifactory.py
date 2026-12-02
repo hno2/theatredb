@@ -34,7 +34,7 @@ from backend.models import Organization, Person, Production, Source, Text, TextC
 from backend.reconciliation import count_people_for_merge, search_people_for_merge, stable_digest
 from backend.user_management import get_session
 from frontend.auth import principal
-from frontend.management.filters import SqlFilter, render_filter_section
+from frontend.management.filters import SqlFilter, render_active_filters, render_filter_section
 from frontend.management.merge import render_merge_action
 from frontend.views.organization import web_url
 
@@ -1275,7 +1275,7 @@ def _render_edit_form(
 
 
 def _render_add_form(model_cls: type[SQLModel], fields: list[_FieldUI], actor: str | None) -> None:
-    st.subheader(":material/add_circle: Add")
+    st.subheader(":material/add_circle: Neu anlegen")
     add_form_key = f"add_{model_cls.__name__.lower()}"
     add_errors = _FormErrors.load(add_form_key)
     with st.form(add_form_key, clear_on_submit=False):
@@ -1377,7 +1377,7 @@ def _render_crud_page(model_cls: type[SQLModel], fields: list[_FieldUI]) -> pd.D
         type="search",
         live="500ms",
     ).strip()
-    filters, filter_values = render_filter_section(model_cls, fields, key=kind)
+    filters, filter_values, resets = render_filter_section(model_cls, fields, key=kind)
     page_key = f"crud_page_{kind}_{stable_digest([query, filter_values])}"
     page = st.session_state.get(page_key, 1)
     df, matches = _load_df(model_cls, query, page, filters)
@@ -1386,12 +1386,19 @@ def _render_crud_page(model_cls: type[SQLModel], fields: list[_FieldUI]) -> pd.D
         st.session_state[page_key] = pages
         st.rerun()
     _render_item_count(model_cls, count_entities(model_cls) if query or filters else matches)
-    if query or filters:
-        st.caption(f"{matches} Treffer")
+    active = dict(filter_values)
+    if query:
+        active["Suche"] = query
+        resets["Suche"] = {f"crud_search_{kind}": ""}
+    render_active_filters(active, resets, key=f"filter_{kind}", count=f"{matches} Treffer")
     if pages > 1:
         st.pagination(pages, key=page_key)
     if df.empty:
-        st.info("Keine Einträge gefunden.")
+        st.info(
+            "Keine passenden Einträge. Setze die Filter zurück oder wähle „Neu anlegen“."
+            if active
+            else "Noch keine Einträge erfasst. Mit „Neu anlegen“ kannst du den ersten Eintrag hinzufügen."
+        )
     return df
 
 
@@ -1399,7 +1406,9 @@ def _render_add_controls(model_cls: type[SQLModel], fields: list[_FieldUI], acto
     if not any(field.fk_model for field in fields):
         _render_add_form(model_cls, fields, actor)
         return
-    add = st.expander("Eintrag hinzufügen", key=f"crud_add_{model_cls.__name__.lower()}", on_change="rerun")
+    add = st.expander(
+        "Neu anlegen", icon=":material/add:", key=f"crud_add_{model_cls.__name__.lower()}", on_change="rerun"
+    )
     if add.open:
         with add:
             _render_add_form(model_cls, fields, actor)
@@ -1478,7 +1487,8 @@ def render_sqlmodel_crud(
         if inline_relations:
             _render_inline_relations(str(sel_row.get("id")), inline_relations, actor)
     elif not selected:
-        st.caption(f"Select row to edit {model_cls.__name__}.")
+        if not df.empty:
+            st.caption(f"Select row to edit {model_cls.__name__}.")
         _render_add_controls(model_cls, fields, actor)
     else:
         st.caption(f"{len(selected)} Datensätze für die Zusammenführung ausgewählt.")

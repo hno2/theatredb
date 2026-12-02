@@ -131,7 +131,35 @@ def test_filter_section_applies_sql_filters(db) -> None:
     assert not app.exception
     assert list(app.dataframe[0].value["name"]) == ["Match"]
     app.number_input(key="filter_production_premiere_from").set_value(2021).run()
-    assert "Keine Einträge gefunden." in [info.value for info in app.info]
+    assert any("Setze die Filter zurück" in info.value for info in app.info)
+    assert "0 Treffer" in [caption.value for caption in app.caption]
+    assert not app.expander[0].get("button")
+    app.button(key="filter_production__remove_Premiere").click().run()
+    assert not app.exception
+    assert app.number_input(key="filter_production_premiere_from").value is None
+    assert app.number_input(key="filter_production_duration_to").value == 120
+    assert list(app.dataframe[0].value["name"]) == ["Match"]
+    app.text_input(key="crud_search_production").set_value("missing").run()
+    app.button(key="filter_production__reset").click().run()
+    assert not app.exception
+    assert not app.text_input(key="crud_search_production").value
+    assert app.number_input(key="filter_production_duration_to").value is None
+    assert not app.multiselect(key="filter_production_tags").value
+    assert len(app.dataframe[0].value) == 50
+
+
+def test_empty_management_offers_creation_without_writing(db) -> None:
+    app = AppTest.from_file(str(PRODUCTION_APP)).run()
+    assert not app.exception
+    assert any("Neu anlegen" in info.value for info in app.info)
+    add = app.expander(key="crud_add_production")
+    assert add.label == "Neu anlegen"
+    app.session_state["crud_add_production"] = True
+    app.run()
+    assert not app.exception
+    assert any(button.label == "Add" for button in app.button)
+    with Session(db) as session:
+        assert session.exec(select(Production)).all() == []
 
 
 def test_person_filter_section_filters_json_types(db) -> None:

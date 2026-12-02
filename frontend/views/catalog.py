@@ -21,7 +21,7 @@ from backend.models import Organization, Person, Production, Text
 from backend.taxonomy import FACETS, LAYER_LABELS, facet_options
 from backend.user_management import get_session
 from frontend.i18n import gettext_text
-from frontend.management.filters import field_value_options, render_filter_section, render_sort
+from frontend.management.filters import field_value_options, render_active_filters, render_filter_section, render_sort
 from frontend.management.uifactory import _FieldUI
 from frontend.views.helpers import entity_anchor, entity_link, render_tags, theatre_city
 from frontend.views.organization import parse_date, render_production_card
@@ -309,7 +309,7 @@ def render_catalog(kind: str) -> None:
         max_chars=150,
     ).strip()
     suggestion_slot = st.container()
-    filters, values = render_filter_section(model, fields, key=kind, shareable=True)
+    filters, values, resets = render_filter_section(model, fields, key=kind, shareable=True)
     upcoming_slot = st.container()
     results = st.container()
     with results:
@@ -363,13 +363,21 @@ def render_catalog(kind: str) -> None:
 
     with results:
         heading.header(f"Alle {title}" if unfiltered else "Treffer", anchor=False)
+        active = dict(values)
+        if query:
+            active["Suche"] = query
+            resets["Suche"] = {"q": ""}
+        if only_verified:
+            active["Nur geprüfte Theater"] = True
+            resets["Nur geprüfte Theater"] = {"verified_only": False}
+        render_active_filters(active, resets, key=f"filter_{kind}", count=f"{total:,} Treffer".replace(",", "."))
         if not entries:
             st.info(
-                "Keine Treffer. Passe die Suche oder die Filter an."
-                + (" In den Einstellungen kannst du auch ungeprüfte Theater einblenden." if only_verified else "")
+                "Keine passenden Einträge. Setze die Filter zurück, um die Suche zu erweitern."
+                if active
+                else "Keine weiteren Treffer. Wähle andere Filter oder schau später wieder vorbei."
             )
             return
-        st.caption(f"{total:,} Treffer".replace(",", "."))
         with st.container(gap="small"):
             _render_entries(kind, entries)
         if pages > 1:

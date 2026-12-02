@@ -363,15 +363,20 @@ def test_staging_browser_loads_ten_resets_on_filter_sort_and_keeps_all_map_locat
     assert _staging_titles(app) == [f"Staging {index:02}" for index in range(19, 9, -1)]
     app.multiselect(key=f"{prefix}_status").set_value(["recent"]).run()
     assert _staging_titles(app) == ["Staging 17", "Staging 13", "Staging 09", "Staging 05", "Staging 01"]
-    app.button(key=f"{prefix}_reset").click().run()
+    app.button(key=f"{prefix}__reset").click().run()
     assert len(_staging_titles(app)) == 10
     assert not app.multiselect(key=f"{prefix}_city").value
     app.multiselect(key=f"{prefix}_theatres").set_value(["theatre-0"]).run()
     assert _staging_titles(app) == ["Staging 00"]
+    chip = app.button(key=f"{prefix}__remove_Theater")
+    assert chip.label == "Theater: Theatre 00 · Berlin"
     app.multiselect(key=f"{prefix}_status").set_value(["unknown"]).run()
     assert not _staging_titles(app)
     assert len(json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]["data"]) == 25
-    app.button(key=f"{prefix}_reset").click().run()
+    app.button(key=f"{prefix}__remove_Premierenstatus").click().run()
+    assert not app.exception
+    assert _staging_titles(app) == ["Staging 00"]
+    app.button(key=f"{prefix}__reset").click().run()
     app.selectbox(key=f"{prefix}_sort").select("premiere").run()
     app.button(key=f"{prefix}_sort_direction").click().run()
     app.button(key=f"{prefix}_more").click().run()
@@ -531,6 +536,40 @@ def test_text_catalog_combines_age_keywords_and_false_rights_with_author_cards(c
     app.button(key="filter_text__reset").click().run()
     assert not app.exception
     assert not {"suggested_min_age_to", "keywords", "has_role_book"}.intersection(app.query_params)
+
+
+def test_catalog_chips_remove_only_their_filter_and_keep_url_sort(catalog_db):
+    app = AppTest.from_file(VIEWS / "catalog_texts.py")
+    app.query_params.update(
+        q="missing", total_cast_from="0", total_cast_to="2", has_role_book="Nein", sort="Titel", order="desc"
+    )
+    app.run()
+    assert not app.exception
+    assert "0 Treffer" in [caption.value for caption in app.caption]
+    assert not app.expander[0].get("button")
+    assert app.button(key="filter_text__remove_Besetzung gesamt").label == "Besetzung gesamt: 0 - 2"
+    assert app.button(key="filter_text__remove_Rollenbuch vorhanden").label == "Rollenbuch vorhanden: Nein"
+    app.button(key="filter_text__remove_Besetzung gesamt").click().run()
+    assert not app.exception
+    assert not {"total_cast_from", "total_cast_to"}.intersection(app.query_params)
+    assert app.selectbox(key="has_role_book").value is False
+    assert app.query_params["q"] == "missing"
+    assert app.query_params["sort"] == "Titel" and app.query_params["order"] == "desc"
+    app.button(key="filter_text__reset").click().run()
+    assert not app.exception
+    assert not {"q", "has_role_book"}.intersection(app.query_params)
+    assert "2 Treffer" in [caption.value for caption in app.caption]
+    assert app.query_params["sort"] == "Titel" and app.query_params["order"] == "desc"
+
+
+def test_empty_theatre_catalog_can_clear_verified_filter(catalog_db):
+    app = AppTest.from_file(VIEWS / "catalog_theater.py").run()
+    assert not app.exception
+    assert "0 Treffer" in [caption.value for caption in app.caption]
+    assert any("Setze die Filter zurück" in info.value for info in app.info)
+    app.button(key="filter_organization__remove_Nur geprüfte Theater").click().run()
+    assert not app.exception
+    assert "2 Treffer" in [caption.value for caption in app.caption]
 
 
 @pytest.mark.parametrize("kind", ["organization", "production"])

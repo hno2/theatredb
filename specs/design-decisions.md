@@ -30,6 +30,9 @@ Short record of current design choices and constraints.
 
 - Put catalogue search and direct-to-detail suggestions before borderless filters.
   Keep entity IDs in suggestions, including alternative text titles and duplicate names.
+- Keep result counts and removable, value-labelled filter chips beside results, outside
+  collapsed filter panels. Reset clears search and active filters, not sorting.
+  Empty lists offer a reset or, in management, the "Neu anlegen" form.
 - Show productions as bordered, fully clickable cards with linked headings and a
   right chevron. Keep theatre links independent and append missing cities inline.
   Group upcoming premieres by Berlin calendar date in responsive three-column grids;
