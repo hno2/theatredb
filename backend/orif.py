@@ -27,6 +27,13 @@ ORIF_GENRES = frozenset(
         "zeitgenoessischer-tanz",
     }
 )  # fmt: skip
+# Source department tags whose ORIF genre has a different name.
+TAG_TO_ORIF_GENRE = {"schauspiel": "sprechtheater"}
+GUEST_TAG = "Gastspiel"
+YOUTH_TAG = "Junges Staatstheater"
+YOUTH_AUDIENCE_TYPE = "Kinder und Jugendliche"
+# ORIF events with these statuses do not take place on their startDate.
+INACTIVE_EVENT_STATUSES = frozenset({"EventCancelled", "EventPostponed"})
 TEXT_GENRE_TO_ORIF = {"play": "sprechtheater", "musical": "musical", "opera": "oper"}
 MUSIC_GENRES = frozenset({"musical", "opera"})
 # Theapolis premiere pills become production tags; the first tag per type is used on import.
@@ -128,7 +135,9 @@ def _credits(production: dict) -> tuple[list[dict], list[dict]]:
     return creators, performers
 
 
-def _premiere_event(production: dict, organization: dict, performers: list[dict]) -> dict | None:
+def _premiere_event(
+    production: dict, organization: dict, performers: list[dict], event_types: list[str]
+) -> dict | None:
     """ORIF requires a time, so premieres with less than minute precision cannot be exported."""
     if not production.get("premiere") or production.get("premiere_precision") != "minute":
         return None
@@ -150,7 +159,7 @@ def _premiere_event(production: dict, organization: dict, performers: list[dict]
             "url": production.get("url"),
             "location": [_compact(place)] if address else None,
             "performer": performers,
-            "eventType": ["Premiere"],
+            "eventType": ["Premiere", *event_types],
         }
     )
 
@@ -160,21 +169,27 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
     organization = organization or production.get("organization") or {}
     text = production.get("text") or {}
     creators, performers = _credits(production)
-    event = _premiere_event(production, organization, performers)
+    tag_list = production.get("tags") or []
+    tags = {tag.casefold() for tag in tag_list}
+    event_types = ["GuestPerformance"] if GUEST_TAG.casefold() in tags else []
+    event = _premiere_event(production, organization, performers, event_types)
     events = [event] if event else []
     premiere_start = event["startDate"] if event else None
     for date in sorted(set(production.get("performance_dates") or [])):
         if len(date) == 10:
             continue
         performance = _premiere_event(
-            {**production, "premiere": date, "premiere_precision": "minute"}, organization, performers
+            {**production, "premiere": date, "premiere_precision": "minute"}, organization, performers, event_types
         )
         if performance is None:
             raise ValueError(f"Invalid performance date: {date!r}")
         if performance["startDate"] == premiere_start:
             continue
         performance["identifier"] = f"{production['id']}:performance:{date}"
-        del performance["eventType"]
+        if event_types:
+            performance["eventType"] = event_types
+        else:
+            del performance["eventType"]
         events.append(performance)
     if not events:
         # Without an event, cast can only be listed as production creators (character names are lost).
@@ -182,12 +197,18 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
             {"@type": "Role", "creator": row["performer"], "roleName": row.get("roleName") or role_label("actor")}
             for row in performers
         ]
-    tag_list = production.get("tags") or []
-    tags = {tag.casefold() for tag in tag_list}
     genres = sorted(
-        tags & ORIF_GENRES | ({TEXT_GENRE_TO_ORIF[text["genre"]]} if text.get("genre") in TEXT_GENRE_TO_ORIF else set())
+        tags & ORIF_GENRES
+        | {TAG_TO_ORIF_GENRE[tag] for tag in tags & TAG_TO_ORIF_GENRE.keys()}
+        | ({TEXT_GENRE_TO_ORIF[text["genre"]]} if text.get("genre") in TEXT_GENRE_TO_ORIF else set())
     )
     age = production.get("suggested_min_age")
+    youth_audience = YOUTH_AUDIENCE_TYPE if YOUTH_TAG.casefold() in tags else None
+    audience = (
+        _compact({"@type": "PeopleAudience", "audienceType": youth_audience, "suggestedMinAge": age})
+        if age is not None or youth_audience
+        else None
+    )
     return _compact(
         {
             "@type": "Play" if text.get("genre") == "play" else "CreativeWork",
@@ -201,7 +222,7 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
                 None,
             ),
             "inLanguage": [language for language in text.get("languages") or [] if language != "mul"],
-            "audience": {"@type": "PeopleAudience", "suggestedMinAge": age} if age is not None else None,
+            "audience": audience,
             "creator": creators,
         }
     ) | {"events": events}
@@ -276,7 +297,8 @@ def _staged_text(works: list, languages: list[str]) -> dict | None:
 
 def _staged_production(production: dict) -> dict:
     events = [event for event in production.get("events") or [] if isinstance(event, dict)]
-    premiere = next((event for event in events if "Premiere" in (event.get("eventType") or [])), None)
+    active = [event for event in events if event.get("eventStatus") not in INACTIVE_EVENT_STATUSES]
+    premiere = next((event for event in active if "Premiere" in (event.get("eventType") or [])), None)
     url = next((event["url"] for event in ([premiere] if premiere else []) + events if event.get("url")), None)
     if not url:
         raise ValueError(f"ORIF production {production.get('identifier')!r} needs an event url as its source link")
@@ -294,6 +316,7 @@ def _staged_production(production: dict) -> dict:
         if agent.get("@type") == "Person" and agent.get("name")
     ]
     audience = production.get("audience") or {}
+    audience_type = audience.get("audienceType")
     first = premiere or (events[0] if events else {})
     return _compact(
         {
@@ -301,12 +324,18 @@ def _staged_production(production: dict) -> dict:
             "url": url,
             "description": _plain(production.get("description")),
             "premiere": _wall_time(premiere["startDate"]) if premiere else None,
-            "performance_dates": list(dict.fromkeys(_wall_time(event["startDate"]) for event in events)),
+            "performance_dates": list(dict.fromkeys(_wall_time(event["startDate"]) for event in active)),
             "duration": first.get("duration"),
             "suggested_min_age": audience.get("suggestedMinAge"),
             "tags": [
                 *(production.get("genre") or []),
                 *filter(None, [TAG_FOR_PRODUCTION_TYPE.get(production.get("productionType") or "")]),
+                *([GUEST_TAG] if any("GuestPerformance" in (event.get("eventType") or []) for event in events) else []),
+                *(
+                    [YOUTH_TAG]
+                    if isinstance(audience_type, str) and audience_type.casefold() == YOUTH_AUDIENCE_TYPE.casefold()
+                    else []
+                ),
             ],
             "text": _staged_text(
                 production.get("isBasedOn") or production.get("workPerformed") or [], production.get("inLanguage") or []
