@@ -1,8 +1,9 @@
 import streamlit as st
 
 from backend.config import DISCOVERY_KINDS
-from backend.entity_management import catalog_page, verified_organization_filter
+from backend.entity_management import verified_organization_filter
 from backend.models import Production
+from frontend.public_data import catalog_page
 from frontend.views.helpers import entity_link, theatre_city
 from frontend.views.organization import render_production_card
 from frontend.views.settings import verified_only

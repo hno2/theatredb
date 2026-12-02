@@ -95,6 +95,14 @@ the direction. Widget changes keep the browser URL in sync.
 Theatre listings show the city only if it is not already part of the name.
 Full addresses still include the city.
 
+Public Streamlit catalogs, suggestions and profile snapshots use bounded,
+in-memory 30-second caches. Successful commits in the same app process invalidate
+them immediately; crawler/API/SQL changes in other processes appear after at most
+30 seconds on the next read. API and management entity reads remain uncached.
+Personal library state and authentication are never shared through these caches.
+Premiere-status caches also include today's UTC date. Hidden person tabs and
+technical exports load only when opened.
+
 Organization and production tags appear as pills. Their filters offer all stored
 tags; selecting multiple tags matches any selected value. Organization tags are
 independent of production tags and can be edited in organization management.
@@ -135,3 +143,19 @@ keywords; rejected assignments do not reappear as legacy pills.
 - [Development commands](specs/development.md)
 - [Ingestion guide](backend/ingestion/README.md)
 - [Crawler guide](backend/crawling/README.md)
+# Public search
+
+The **Search** page (`/suche`) searches theatres, productions, people and texts
+from one line. Terms are ANDed across a production's title, theatre and location:
+`Hamlet Karlsruhe`. Quote phrases, e.g. `"Prinz von Dänemark"`.
+Explicit filters reuse catalog relationships and published taxonomy:
+`theatre=Schaubühne & Hamlet`, `city=Karlsruhe`, `country=Deutschland`,
+`tag=Schauspiel`, `genre=play`, `language=de`, `kind=production`.
+Filtered results link to the existing catalogs; unknown filters produce an error.
+
+PostgreSQL uses `pg_trgm` and versioned, deterministic `search_fold` expression
+indexes (migration `0024`) for accents, German umlaut spellings and typo candidates.
+This intentionally avoids immutable wrappers around the mutable `unaccent`
+dictionary. Changing normalization requires rebuilding its indexes in a migration.
+SQLite uses the same normalization with substring matching, without typo expansion.
+Import/reconciliation identity matching is unchanged. Semantic search is not included.

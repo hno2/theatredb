@@ -5,10 +5,10 @@ import altair as alt
 import streamlit as st
 
 from backend.config import canonical_role, role_label
-from backend.entity_management import get_people_productions
 from backend.models import TagLayer, TagStatus
 from backend.orif import orif_documents
 from backend.taxonomy import FACETS, LAYER_LABELS, ORIGIN_LABELS, unmapped_source_tags
+from frontend.public_data import get_people_productions
 from frontend.views.helpers import entity_anchor, render_entity_title, render_orif_download, render_tags, theatre_label
 from frontend.views.organization import (
     domain_date_interval,
@@ -345,8 +345,10 @@ def render_production(data: dict) -> None:
         st.subheader("Kritiken")
         for critic in critics:
             st.markdown(critic)
-    with st.expander("Technische Angaben"):
-        render_orif_download(next(iter(orif_documents([data])), None), data["name"], str(data["id"]))
-        st.json(data)
+    details = st.expander("Technische Angaben", key=f"production_technical_{data['id']}", on_change="rerun")
+    if details.open:
+        with details:
+            render_orif_download(next(iter(orif_documents([data])), None), data["name"], str(data["id"]))
+            st.json(data)
     if sources:
         render_sources(sources, compact=True)

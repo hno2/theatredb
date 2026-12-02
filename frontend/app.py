@@ -32,6 +32,7 @@ if "_flash" in st.session_state:
 pages = {
     _("Discover"): [
         st.Page("views/overview.py", title=_("Home"), icon=":material/map:", default=True),
+        st.Page("views/search.py", title=_("Search"), icon=":material/search:", url_path="suche"),
         st.Page("views/catalog_theater.py", title=_("Theatres"), icon=":material/event_seat:", url_path="theater"),
         st.Page(
             "views/catalog_productions.py",

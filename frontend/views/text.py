@@ -17,6 +17,7 @@ from backend.user_management import get_session
 from frontend.i18n import gettext_text as _
 from frontend.i18n import localized_field
 from frontend.management.filters import filter_panel, render_active_filters, render_sort, reset_filters
+from frontend.public_data import public_cache
 from frontend.views.helpers import (
     entity_anchor,
     entity_link,
@@ -95,8 +96,13 @@ def text_badges(data: dict) -> list[str]:
 
 def stagings(text_id: str | uuid.UUID) -> list[dict]:
     """Productions of the whole work family (translations/adaptations, not "based on")."""
+    return _stagings(uuid.UUID(str(text_id)), dt.datetime.now(dt.UTC).date())
+
+
+@public_cache
+def _stagings(text_id: uuid.UUID, today: dt.date) -> list[dict]:
     with get_session() as session:
-        return library.stagings(session, uuid.UUID(str(text_id)))
+        return library.stagings(session, text_id, today=today)
 
 
 def _render_staging(row: dict, text_title: str = "") -> None:
