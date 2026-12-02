@@ -21,6 +21,7 @@ from backend.entity_management import entities_by_ids, get_organization_profile
 from backend.models import Source
 from backend.orif import orif_document
 from frontend.management.filters import filter_panel, render_active_filters, render_sort, reset_filters
+from frontend.public_data import public_cache
 from frontend.views.helpers import (
     entity_anchor,
     entity_link,
@@ -84,7 +85,7 @@ class _NoRedirectHandler(HTTPRedirectHandler):
         return None
 
 
-@st.cache_data(ttl=30, max_entries=64)
+@public_cache
 def load_organization_profile(entity_id: str, *, verified_only: bool = False) -> dict:
     """Reuse detached public profile data across reruns, for at most 30 seconds."""
     return get_organization_profile(entity_id, verified_only=verified_only)

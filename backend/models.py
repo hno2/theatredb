@@ -8,7 +8,7 @@ from itertools import batched
 from typing import Annotated, Any, ClassVar, Protocol, cast
 
 from pydantic import AfterValidator, model_validator
-from sqlalchemy import JSON, CheckConstraint, Column, DateTime, ForeignKey, Index, Uuid, event, select, text
+from sqlalchemy import JSON, CheckConstraint, Column, DateTime, ForeignKey, Index, Uuid, event, func, select, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy import Text as SQLText
 from sqlalchemy import inspect as sa_inspect
@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session as SASession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Field, Relationship, SQLModel, UniqueConstraint, col
 
+from backend import search_normalization  # ruff: ignore[unused-import]
 from backend.date_precision import DatePrecision, normalize_dates, performance_date
 
 type PerformanceDate = Annotated[str, AfterValidator(performance_date)]
@@ -870,7 +871,7 @@ class Production(SourceMixin, DomainModel, table=True):
     memberships: list[ProductionMembership] = Relationship(back_populates="production")
     duration: int | None = None
     suggested_min_age: int | None = None
-    text_id: uuid.UUID | None = Field(default=None, foreign_key="text.id")
+    text_id: uuid.UUID | None = Field(default=None, foreign_key="text.id", index=True)
     text: Text | None = Relationship(back_populates="productions")
     url: str | None = None
     tags: list[str] = Field(default_factory=list, sa_column=Column(JSON))
@@ -974,6 +975,8 @@ class ProductionMembership(SQLModel, table=True):
     production: Production = Relationship(back_populates="memberships")
     person: Person = Relationship(back_populates="production_memberships")
 
+    __table_args__ = (Index("ix_productionmembership_person_production", "person_id", "production_id"),)
+
 
 class AwardResult(StrEnum):
     """Represents the result of a theater award nomination."""
@@ -1030,6 +1033,21 @@ def _normalize_domain_row(_mapper: object, _connection: object, target: DomainMo
 for _model in (Organization, Person, OrganizationMembership, Text, Production, AwardNomination):
     event.listen(_model, "before_insert", _normalize_domain_row)
     event.listen(_model, "before_update", _normalize_domain_row)
+
+for _search_model, _search_fields in (
+    (Organization, ("name", "address_locality", "address_country")),
+    (Production, ("name",)),
+    (Person, ("name",)),
+    (Text, ("title",)),
+    (TextTitle, ("title",)),
+):
+    for _search_field in _search_fields:
+        Index(
+            f"ix_{_search_model.__tablename__}_search_{_search_field}",
+            func.search_fold(getattr(_search_model, _search_field)).label("search_value"),
+            postgresql_using="gin",
+            postgresql_ops={"search_value": "gin_trgm_ops"},
+        ).ddl_if(dialect="postgresql")
 
 
 @event.listens_for(SASession, "before_flush")

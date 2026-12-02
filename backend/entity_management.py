@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
+from itertools import batched
 from typing import Any, Literal, TypeVar, cast
 from uuid import UUID
 
 from sqlalchemy import JSON, case, extract, literal, true
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.orm import InstrumentedAttribute, Mapper, raiseload, selectinload
+from sqlalchemy import select as sa_select
+from sqlalchemy.orm import InstrumentedAttribute, Load, Mapper, raiseload, selectinload
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import TableValuedAlias
 from sqlmodel import Session, SQLModel, col, func, or_, select
@@ -18,6 +20,7 @@ from backend.data_quality import QUALITY_FIELDS
 from backend.date_precision import DatePrecision
 from backend.reconciliation import resolve_id
 from backend.scd2 import add_scd2_event
+from backend.search import SearchModel, configure_search, public_search_filters, public_search_rank
 from backend.seasons import season_entries
 from backend.taxonomy import production_tags
 from backend.user_management import get_session
@@ -35,6 +38,7 @@ from .models import (
     SeasonPerson,
     SeasonProduction,
     Source,
+    SourceMixin,
     Text,
     TextContribution,
     TextTitle,
@@ -85,6 +89,7 @@ def _serialize_entity_graph(
     *,
     seen: set[tuple[str, str]] | None = None,
     max_depth: int = 3,
+    sources: dict[tuple[EntityType, UUID], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Serialize entity plus attached relationships into JSON-safe nested dict."""
     seen = seen or set()
@@ -102,13 +107,18 @@ def _serialize_entity_graph(
             continue
         if rel.uselist:
             data[rel.key] = [
-                _serialize_entity_graph(child, seen=seen.copy(), max_depth=max_depth - 1) for child in rel_value
+                _serialize_entity_graph(child, seen=seen.copy(), max_depth=max_depth - 1, sources=sources)
+                for child in rel_value
             ]
             continue
-        data[rel.key] = _serialize_entity_graph(rel_value, seen=seen.copy(), max_depth=max_depth - 1)
+        data[rel.key] = _serialize_entity_graph(rel_value, seen=seen.copy(), max_depth=max_depth - 1, sources=sources)
 
-    if hasattr(entity, "sources"):
-        data["sources"] = [_snapshot(source) for source in entity.sources]
+    if isinstance(entity, SourceMixin):
+        data["sources"] = (
+            sources.get((entity._entity_type, UUID(_entity_id(entity))), [])
+            if sources is not None
+            else [_snapshot(source) for source in entity.sources]
+        )
     return data
 
 
@@ -171,8 +181,8 @@ def _matching_entities[ModelT: SQLModel](
     if identifier is None or label is None:
         raise ValueError(f"{model_cls.__name__} cannot be listed")
     stmt = select(model_cls).where(*filters)
-    if model_cls is Production and production_context:
-        stmt = stmt.outerjoin(Organization)
+    if production_context and search.strip():
+        return stmt.where(*public_search_filters(cast(SearchModel, model_cls), search)).order_by(label, identifier)
     if search := search.strip():
         try:
             entity_id = UUID(search)
@@ -323,10 +333,34 @@ def get_entity_graph[ModelT: SQLModel](
         resolved_id = UUID(entity_id)
         if hasattr(model_cls, "_entity_type"):
             resolved_id = resolve_id(session, model_cls._entity_type, resolved_id)
-        entity = session.get(model_cls, resolved_id)
+        identifier = _resolve_order_by(model_cls, "id")
+        if identifier is None:
+            raise ValueError(f"{model_cls.__name__} has no identifier")
+        entity = session.exec(
+            select(model_cls).where(identifier == resolved_id).options(*_graph_loads(model_cls, max_depth))
+        ).one_or_none()
         if entity is None:
             raise EntityNotFoundError(f"{model_cls.__name__} not found")
-        return _serialize_entity_graph(entity, max_depth=max_depth)
+        sources: dict[tuple[EntityType, UUID], list[dict[str, Any]]] = {}
+        if max_depth > 0:
+            ids = {
+                state.identity[0]
+                for state in session.identity_map.all_states()
+                if state.identity and issubclass(state.class_, SourceMixin)
+            }
+            for batch in batched(ids, 500, strict=False):
+                for source in session.exec(select(EntitySource).where(col(EntitySource.entity_id).in_(batch))):
+                    sources.setdefault((source.entity_type, source.entity_id), []).append(_snapshot(source))
+        return _serialize_entity_graph(entity, max_depth=max_depth, sources=sources)
+
+
+def _graph_loads(model: type[SQLModel], depth: int) -> list[Load]:
+    if depth <= 0:
+        return []
+    return [
+        Load(model).selectinload(getattr(model, relation.key)).options(*_graph_loads(relation.mapper.class_, depth - 1))
+        for relation in cast(Mapper[Any], sa_inspect(model)).relationships
+    ]
 
 
 def get_production_taxonomy(production_id: str) -> list[dict[str, Any]]:
@@ -452,6 +486,7 @@ def catalog_page(
     upcoming_from: datetime | None = None,
     sort_by: Literal["name", "premiere"] = "premiere",
     descending: bool = True,
+    relevance: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """Fetch one public result page, ranking by distinct productions or premiere date."""
     if not 1 <= limit <= 100 or offset < 0:
@@ -459,6 +494,8 @@ def catalog_page(
     if sort_by not in {"name", "premiere"}:
         raise ValueError("Invalid catalog sort field")
     stmt = _matching_entities(model, search, filters, production_context=True)
+    search_label = col(getattr(model, "title" if model is Text else "name"))
+    priority = (public_search_rank(search_label, search),) if relevance and search.strip() else ()
     if model is Production:
         premiere = col(Production.premiere)
         if upcoming_from is not None:
@@ -473,10 +510,11 @@ def catalog_page(
             else (sort_column.desc() if descending else sort_column.asc()).nulls_last()
         )
         with get_session() as session:
+            configure_search(session, search)
             total = session.exec(select(func.count()).select_from(stmt.order_by(None).subquery())).one()
             rows = session.exec(
                 stmt.order_by(None)
-                .order_by(order, col(Production.name), col(Production.id))
+                .order_by(*priority, order, col(Production.name), col(Production.id))
                 .options(selectinload(cast(InstrumentedAttribute, Production.organization)))
                 .limit(limit)
                 .offset(offset)
@@ -495,25 +533,41 @@ def catalog_page(
     else:
         owner = col(Production.organization_id) if model is Organization else col(Production.text_id)
         count = func.count(col(Production.id))
-    counts = select(owner.label("owner"), count.label("count")).where(owner.is_not(None)).group_by(owner).subquery()
-    production_count = func.coalesce(counts.c.count, 0)
     matches = stmt.order_by(None).subquery()
+    all_matches = matches
     label = matches.c.title if model is Text else matches.c.name
+    priority = (public_search_rank(label, search),) if relevance and search.strip() else ()
+    if sort_by == "name":
+        matches = (
+            sa_select(matches)
+            .order_by(*priority, label.desc() if descending else label.asc(), matches.c.id)
+            .limit(limit)
+            .offset(offset)
+            .subquery()
+        )
+        label = matches.c.title if model is Text else matches.c.name
+        priority = (public_search_rank(label, search),) if relevance and search.strip() else ()
+    count_stmt = select(owner.label("owner"), count.label("count")).where(owner.is_not(None))
+    if sort_by == "name" or search.strip() or filters:
+        count_stmt = count_stmt.where(owner.in_(select(matches.c.id)))
+    counts = count_stmt.group_by(owner).subquery()
+    production_count = func.coalesce(counts.c.count, 0)
     ordering = (
         (label.desc() if descending else label.asc(), entity_id)
         if sort_by == "name"
         else (production_count.desc() if descending else production_count.asc(), label, entity_id)
     )
     with get_session() as session:
-        total = session.exec(select(func.count()).select_from(matches)).one()
+        configure_search(session, search)
+        total = session.exec(select(func.count()).select_from(all_matches)).one()
         page = (
             select(model, production_count)
             .join(matches, entity_id == matches.c.id)
             .outerjoin(counts, entity_id == counts.c.owner)
-            .order_by(*ordering)
-            .limit(limit)
-            .offset(offset)
+            .order_by(*priority, *ordering)
         )
+        if sort_by != "name":
+            page = page.limit(limit).offset(offset)
         if model is Text:
             page = page.options(
                 selectinload(cast(InstrumentedAttribute, Text.contributions)).selectinload(
@@ -564,6 +618,7 @@ def catalog_suggestions(
     names = labels.subquery()
     prefix_rank = case((names.c.label.istartswith(search, autoescape=True), 0), else_=1)
     with get_session() as session:
+        configure_search(session, search)
         return [
             (label, str(entity_id))
             for label, entity_id in session.exec(

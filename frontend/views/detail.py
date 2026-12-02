@@ -3,8 +3,8 @@ from urllib.parse import urlencode
 import streamlit as st
 
 from backend.config import DISCOVERY_KINDS
-from backend.entity_management import get_entity_graph, get_production_taxonomy
 from backend.models import Text
+from frontend.public_data import get_entity_graph, get_production_taxonomy
 from frontend.views.catalog import CATALOG_ROUTES, CATALOGS
 from frontend.views.discovery import render_discovery
 from frontend.views.organization import load_organization_profile, render_organization
@@ -46,7 +46,7 @@ if params.get("id"):
             data = (
                 load_organization_profile(params["id"], verified_only=verified_only())
                 if kind == "organization"
-                else get_entity_graph(model, params["id"])
+                else get_entity_graph(model, params["id"], max_depth=1 if kind == "person" else 3)
             )
         except ValueError:
             if kind == "production":

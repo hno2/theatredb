@@ -1,0 +1,160 @@
+"""Short-lived caches of detached, public data, never personal library or auth state."""
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from functools import wraps
+from threading import Lock
+from typing import Any, Literal, Protocol, cast
+
+import streamlit as st
+from sqlalchemy import event
+from sqlalchemy.orm import Session
+from sqlalchemy.sql import ColumnElement
+from sqlmodel import SQLModel
+
+from backend import entity_management, user_management
+from backend.entity_management import CatalogModel
+
+
+@dataclass
+class _Revision:
+    value: int = 0
+    lock: Lock = field(default_factory=Lock)
+
+
+_revision = _Revision()
+
+
+@event.listens_for(Session, "after_commit")
+def _committed(session: Session) -> None:
+    if not session.in_nested_transaction():
+        with _revision.lock:
+            _revision.value += 1
+
+
+class CachedRead[**P, R](Protocol):
+    """Public read retaining Streamlit's explicit cache clearing."""
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Read a detached snapshot."""
+        ...
+
+    def clear(self) -> None:
+        """Clear public read caches."""
+        ...
+
+
+def public_cache[**P, R](loader: Callable[P, R]) -> CachedRead[P, R]:
+    """Share a 64-entry, 30-second public cache; local commits invalidate all loaders."""
+
+    @st.cache_data(ttl=30, max_entries=64, show_spinner=False)
+    def cached(loader_key: tuple[str, str], scope: tuple[int, int], *args: P.args, **kwargs: P.kwargs) -> R:
+        return loader(*args, **kwargs)
+
+    @wraps(loader)
+    def read(*args: P.args, **kwargs: P.kwargs) -> R:
+        with _revision.lock:
+            scope = (id(user_management._get_engine()), _revision.value)
+        return cached((loader.__module__, loader.__qualname__), scope, *args, **kwargs)
+
+    result = cast(CachedRead[P, R], read)
+    result.clear = cached.clear
+    return result
+
+
+def _filter_key(filters: Sequence[ColumnElement[bool]]) -> tuple[str, ...]:
+    dialect = user_management._get_engine().dialect
+    return tuple(str(clause.compile(dialect=dialect, compile_kwargs={"literal_binds": True})) for clause in filters)
+
+
+def catalog_page(
+    model: CatalogModel,
+    search: str,
+    filters: Sequence[ColumnElement[bool]],
+    *,
+    limit: int,
+    offset: int = 0,
+    upcoming_from: datetime | None = None,
+    sort_by: Literal["name", "premiere"] = "premiere",
+    descending: bool = True,
+    relevance: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    """Key SQL filters by compiled values, while executing the original bound clauses."""
+    return _catalog_page(
+        model,
+        search,
+        filter_key=_filter_key(filters),
+        _filters=filters,
+        limit=limit,
+        offset=offset,
+        upcoming_from=upcoming_from,
+        sort_by=sort_by,
+        descending=descending,
+        relevance=relevance,
+    )
+
+
+@public_cache
+def _catalog_page(
+    model: CatalogModel,
+    search: str,
+    *,
+    filter_key: tuple[str, ...],
+    _filters: Sequence[ColumnElement[bool]],
+    limit: int,
+    offset: int,
+    upcoming_from: datetime | None,
+    sort_by: Literal["name", "premiere"],
+    descending: bool,
+    relevance: bool,
+) -> tuple[list[dict[str, Any]], int]:
+    return entity_management.catalog_page(
+        model,
+        search,
+        _filters,
+        limit=limit,
+        offset=offset,
+        upcoming_from=upcoming_from,
+        sort_by=sort_by,
+        descending=descending,
+        relevance=relevance,
+    )
+
+
+def catalog_suggestions(
+    model: CatalogModel, search: str, filters: Sequence[ColumnElement[bool]]
+) -> list[tuple[str, str]]:
+    """Cache bounded suggestions independently of result pages."""
+    return _catalog_suggestions(model, search, filter_key=_filter_key(filters), _filters=filters)
+
+
+@public_cache
+def _catalog_suggestions(
+    model: CatalogModel, search: str, *, filter_key: tuple[str, ...], _filters: Sequence[ColumnElement[bool]]
+) -> list[tuple[str, str]]:
+    return entity_management.catalog_suggestions(model, search, _filters)
+
+
+@public_cache
+def get_entity_graph[ModelT: SQLModel](
+    model_cls: type[ModelT], entity_id: str, *, max_depth: int = 3
+) -> dict[str, Any]:
+    """Reuse detached detail data without changing API or management reads."""
+    return entity_management.get_entity_graph(model_cls, entity_id, max_depth=max_depth)
+
+
+def get_people_productions(person_ids: list[str]) -> list[dict[str, Any]]:
+    """Equivalent person sets share one cached production snapshot."""
+    return _people_productions(tuple(sorted(set(person_ids))))
+
+
+@public_cache
+def _people_productions(person_ids: tuple[str, ...]) -> list[dict[str, Any]]:
+    return entity_management.get_people_productions(list(person_ids))
+
+
+@public_cache
+def get_production_taxonomy(production_id: str) -> list[dict[str, Any]]:
+    """Cache only published taxonomy assignments."""
+    return entity_management.get_production_taxonomy(production_id)
