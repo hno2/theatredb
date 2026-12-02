@@ -15,6 +15,7 @@ from sqlmodel import SQLModel, col, select
 
 from backend.entity_management import get_unique_field_values, json_field_filter
 from backend.models import Award, Organization, Person, Production, Text
+from backend.search_normalization import contains_search
 from backend.taxonomy import facet_filters, unmapped_source_tags
 
 if TYPE_CHECKING:
@@ -47,7 +48,7 @@ def field_value_options(model_cls: type[SQLModel], field_name: str) -> list[str]
 
 
 def _contains(column: Any, value: str) -> SqlFilter:  # ruff: ignore[any-type]
-    return col(column).icontains(value, autoescape=True)
+    return contains_search(col(column), value)
 
 
 def _json_contains(column: Any, value: str) -> SqlFilter:  # ruff: ignore[any-type]

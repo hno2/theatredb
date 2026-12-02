@@ -20,6 +20,7 @@ from backend.data_quality import QUALITY_FIELDS
 from backend.date_precision import DatePrecision
 from backend.reconciliation import resolve_id
 from backend.scd2 import add_scd2_event
+from backend.search import SearchModel, configure_search, public_search_filters, public_search_rank
 from backend.seasons import season_entries
 from backend.taxonomy import production_tags
 from backend.user_management import get_session
@@ -180,8 +181,8 @@ def _matching_entities[ModelT: SQLModel](
     if identifier is None or label is None:
         raise ValueError(f"{model_cls.__name__} cannot be listed")
     stmt = select(model_cls).where(*filters)
-    if model_cls is Production and production_context:
-        stmt = stmt.outerjoin(Organization)
+    if production_context and search.strip():
+        return stmt.where(*public_search_filters(cast(SearchModel, model_cls), search)).order_by(label, identifier)
     if search := search.strip():
         try:
             entity_id = UUID(search)
@@ -485,6 +486,7 @@ def catalog_page(
     upcoming_from: datetime | None = None,
     sort_by: Literal["name", "premiere"] = "premiere",
     descending: bool = True,
+    relevance: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """Fetch one public result page, ranking by distinct productions or premiere date."""
     if not 1 <= limit <= 100 or offset < 0:
@@ -492,6 +494,8 @@ def catalog_page(
     if sort_by not in {"name", "premiere"}:
         raise ValueError("Invalid catalog sort field")
     stmt = _matching_entities(model, search, filters, production_context=True)
+    search_label = col(getattr(model, "title" if model is Text else "name"))
+    priority = (public_search_rank(search_label, search),) if relevance and search.strip() else ()
     if model is Production:
         premiere = col(Production.premiere)
         if upcoming_from is not None:
@@ -506,10 +510,11 @@ def catalog_page(
             else (sort_column.desc() if descending else sort_column.asc()).nulls_last()
         )
         with get_session() as session:
+            configure_search(session, search)
             total = session.exec(select(func.count()).select_from(stmt.order_by(None).subquery())).one()
             rows = session.exec(
                 stmt.order_by(None)
-                .order_by(order, col(Production.name), col(Production.id))
+                .order_by(*priority, order, col(Production.name), col(Production.id))
                 .options(selectinload(cast(InstrumentedAttribute, Production.organization)))
                 .limit(limit)
                 .offset(offset)
@@ -531,15 +536,17 @@ def catalog_page(
     matches = stmt.order_by(None).subquery()
     all_matches = matches
     label = matches.c.title if model is Text else matches.c.name
+    priority = (public_search_rank(label, search),) if relevance and search.strip() else ()
     if sort_by == "name":
         matches = (
             sa_select(matches)
-            .order_by(label.desc() if descending else label.asc(), matches.c.id)
+            .order_by(*priority, label.desc() if descending else label.asc(), matches.c.id)
             .limit(limit)
             .offset(offset)
             .subquery()
         )
         label = matches.c.title if model is Text else matches.c.name
+        priority = (public_search_rank(label, search),) if relevance and search.strip() else ()
     count_stmt = select(owner.label("owner"), count.label("count")).where(owner.is_not(None))
     if sort_by == "name" or search.strip() or filters:
         count_stmt = count_stmt.where(owner.in_(select(matches.c.id)))
@@ -551,12 +558,13 @@ def catalog_page(
         else (production_count.desc() if descending else production_count.asc(), label, entity_id)
     )
     with get_session() as session:
+        configure_search(session, search)
         total = session.exec(select(func.count()).select_from(all_matches)).one()
         page = (
             select(model, production_count)
             .join(matches, entity_id == matches.c.id)
             .outerjoin(counts, entity_id == counts.c.owner)
-            .order_by(*ordering)
+            .order_by(*priority, *ordering)
         )
         if sort_by != "name":
             page = page.limit(limit).offset(offset)
@@ -610,6 +618,7 @@ def catalog_suggestions(
     names = labels.subquery()
     prefix_rank = case((names.c.label.istartswith(search, autoescape=True), 0), else_=1)
     with get_session() as session:
+        configure_search(session, search)
         return [
             (label, str(entity_id))
             for label, entity_id in session.exec(
