@@ -69,6 +69,12 @@ type DomainDate = Annotated[
 ]
 
 
+type StagedPerformanceDate = Annotated[
+    PerformanceDate,
+    WithJsonSchema({"type": "string", "pattern": rf"^{_DATE}(?:T(?:[01]\d|2[0-3]):[0-5]\d)?$"}),
+]
+
+
 class StagedDomainModel(BaseModel):
     """Validate staged date/precision pairs and accept pre-ORIF field names."""
 
@@ -182,6 +188,56 @@ class StagedText(StagedDomainModel):
         return self
 
 
+class StagedSeasonProduction(BaseModel):
+    """Programme evidence, separate from a production's original premiere."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    season_start_year: Annotated[StrictInt, Field(ge=1000, le=9998)]
+    kind: Literal["premiere", "revival"]
+    date: dt.date | None = None
+
+
+class StagedEvent(BaseModel):
+    """One source-owned calendar entry (ORIF Event names), including withdrawn performances."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    identifier: NonEmptyText
+    start_date: StagedPerformanceDate
+    event_status: Literal["EventScheduled", "EventCancelled", "EventRescheduled"] = "EventScheduled"
+    previous_start_date: StagedPerformanceDate | None = None
+    description: str | None = None
+
+    @model_validator(mode="after")
+    def validate_previous(self) -> StagedEvent:
+        """ORIF: previousStartDate holds the old start of a rescheduled event only."""
+        if (self.event_status == "EventRescheduled") != (self.previous_start_date is not None):
+            raise ValueError("previous_start_date is required exactly for rescheduled events")
+        return self
+
+
+class StagedSchedule(BaseModel):
+    """Published months checked completely; absence outside them proves nothing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    covered_months: Annotated[
+        list[Annotated[str, Field(pattern=r"^[1-9]\d{3}-(?:0[1-9]|1[0-2])$")]], Field(min_length=1)
+    ]
+    events: list[StagedEvent] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_coverage(self) -> StagedSchedule:
+        """Reject contradictory IDs and events outside the checked months."""
+        ids = [event.identifier for event in self.events]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Duplicate schedule event identifier")
+        if any(event.start_date[:7] not in self.covered_months for event in self.events):
+            raise ValueError("Event outside schedule coverage")
+        return self
+
+
 class StagedProduction(StagedDomainModel):
     """Source-facing Production fields; title maps to Production.name and Text.title."""
 
@@ -194,20 +250,29 @@ class StagedProduction(StagedDomainModel):
     description: str | None = None
     premiere: DomainDate = None
     premiere_precision: DatePrecision | None = None
-    performance_dates: list[
-        Annotated[
-            PerformanceDate,
-            WithJsonSchema({"type": "string", "pattern": rf"^{_DATE}(?:T(?:[01]\d|2[0-3]):[0-5]\d)?$"}),
-        ]
-    ] = Field(default_factory=list)
+    performance_dates: list[StagedPerformanceDate] = Field(default_factory=list)
     premiere_year: Annotated[StrictInt, Field(ge=1, le=9999)] | None = Field(default=None, exclude=True)
     duration: NonNegativeInt | None = None
     suggested_min_age: NonNegativeInt | None = None
     tags: list[NonEmptyText] = Field(default_factory=list)
     critics: list[NonEmptyText] = Field(default_factory=list)
+    season_entries: list[StagedSeasonProduction] = Field(default_factory=list)
+    schedule: StagedSchedule | None = None
     author: str | None = None
     text: StagedText | None = None
     memberships: list[StagedMembership] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_schedule(self) -> StagedProduction:
+        """Keep active dates consistent with the source calendar evidence."""
+        years = [entry.season_start_year for entry in self.season_entries]
+        if len(set(years)) != len(years):
+            raise ValueError("Duplicate production season entry")
+        if self.schedule is not None:
+            dates = {event.start_date for event in self.schedule.events if event.event_status != "EventCancelled"}
+            if dates != set(self.performance_dates):
+                raise ValueError("performance_dates must match active schedule entries")
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -231,6 +296,16 @@ class StagedProductions(RootModel[list[StagedProduction]]):
     """Non-empty production array accepted by the staging importer."""
 
     root: Annotated[list[StagedProduction], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def validate_event_owners(self) -> StagedProductions:
+        """One source event cannot simultaneously belong to two productions."""
+        ids = [
+            event.identifier for record in self.root if record.schedule is not None for event in record.schedule.events
+        ]
+        if len(set(ids)) != len(ids):
+            raise ValueError("A schedule event has multiple production owners")
+        return self
 
 
 def validate_records(records: object) -> list[dict]:

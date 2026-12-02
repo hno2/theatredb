@@ -13,6 +13,69 @@ same-origin checks on every redirect, request spacing, 5 MiB bodies,
 Content-Type checks and 429/5xx/timeout retries honoring `Retry-After`.
 `parallel()` there is the shared ordered worker pool. Parsers stay per site.
 
+## Karlsruhe season programme and performances
+
+The bundled `karlsruhe` config uses a dedicated calendar adapter alongside the
+existing detail/credit extraction. It reads the website's advertised Spielzeit,
+starts in September and checks every published month, including past months and
+the January–summer rollover. It follows programme subcategories for Schauspiel,
+Oper, Ballett, Junges Staatstheater, Konzert, Digitaltheater, Gastspiele and
+Händel-Festspiele. Extras and Kunst + Vermittlung calendar entries are excluded.
+Department labels become source tags; Digitaltheater and Gastspiel also have
+controlled profile tags.
+
+Credit duties use the central mapping in `backend/config.py`: voice types map to
+`singer`, Dirigent/Dirigentin and Musikalische Leitung to `conductor`, and named
+instruments to `musician`. Unknown character/job labels default to `other`, not
+`actor`, and retain their original title during import. Job words (Mitarbeit,
+Assistenz, Einstudierung, Konzept, Beratung, …) map to `other` explicitly. A
+production tagged with exactly one department in `DEPARTMENT_PERFORMER_TYPES`
+(Schauspiel → `actor`, Oper → `singer`, Ballett → `dancer`) types its
+remaining character roles and its `Mit` cast accordingly; without a single
+department they stay `other` (`Mit` stays `actor`). Inferred character labels
+are imported as `character_name` for actors, singers and dancers. A fully empty spacer row
+resets the previous role, and an empty role heading continues it, except for
+names matching the config's `ensemble_names` (orchestra, choir, Statisterie),
+which never inherit a role or a department type. `Uraufführung` rows describe
+the work and are skipped.
+
+```bash
+uv run python -m backend.ingestion.scrape scrape --config karlsruhe --all --no-people
+```
+
+The staged JSON contains:
+
+- `performance_dates`: active starts in local theatre time (`YYYY-MM-DDTHH:MM`),
+  or date-only when the site publishes no time. Introductions and end times are
+  not performance starts.
+- `schedule`: `covered_months` and `events`, named after ORIF Event fields:
+  stable source `identifier`, `start_date`, `event_status`
+  (`EventScheduled`, `EventCancelled`, `EventRescheduled`),
+  `previous_start_date` (rescheduled only) and the source notice as
+  `description`. Vorstellungsausfall is `EventCancelled`: evidence, not an
+  active date. A Vorstellungsänderung with a struck-out time is
+  `EventRescheduled` with the old time in `previous_start_date`; one without a
+  time change (cast, venue) stays `EventScheduled` with its notice. Struck-out
+  titles/times are not imported as active. An unresolved struck-out time stops
+  the crawl rather than guessing.
+- `season_entries`: programme section classifications (`premiere` or `revival`)
+  and their season-specific date, independent of the original production premiere.
+
+Uploading this JSON uses the normal theatre matching/review flow. Accepted season
+evidence creates the theatre season and its programme entries; pending matches
+retain this evidence until review. Schedule updates replace only dates previously
+asserted by this source within checked months. Other-source assertions and
+unrelated manual dates remain. Older snapshots cannot roll schedules back.
+Moving a stable event ID to another production withdraws its old assignment.
+Full managed crawls also stage withdrawals for accepted productions no longer
+present anywhere in the published programme/calendar; bounded crawls do not.
+Partial or failed fetches never publish a schedule.
+For an already accepted source identity, calendar corrections are applied even
+when changed descriptive fields need review; those fields remain untouched.
+
+For automatic daily refreshes, configure this bundled config as an enabled
+managed theatre source; see the [crawler guide](../crawling/README.md).
+
 ## BNN articles (authorized local use only)
 
 Use this downloader only with BNN's permission to download and retain article

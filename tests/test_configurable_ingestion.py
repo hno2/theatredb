@@ -88,9 +88,15 @@ def test_published_schema_matches_models_and_current_domain_fields(record: dict)
     assert json.loads(schema_file.read_text()) == schema
     Draft202012Validator.check_schema(schema)
     Draft202012Validator(schema, format_checker=FormatChecker()).validate([record])
-    assert set(StagedProduction.model_fields) - {"title", "author", "text", "memberships", "premiere_year"} <= set(
-        Production.model_fields
-    )
+    assert set(StagedProduction.model_fields) - {
+        "title",
+        "author",
+        "text",
+        "memberships",
+        "premiere_year",
+        "season_entries",
+        "schedule",
+    } <= set(Production.model_fields)
     assert set(StagedMembership.model_fields) - {"url", "role_name", "character_name", "external_id"} <= set(
         Person.model_fields
     )
@@ -208,6 +214,17 @@ def test_karlsruhe_selectors_and_continuation_roles() -> None:
     assert members[8]["url"].endswith("/ensemble/id/5/")
 
 
+def test_karlsruhe_multi_piece_credit_headings_are_not_people() -> None:
+    html = KARLSRUHE_HTML.replace(
+        "<tr><th>Mit</th>",
+        "<tr><th><b>First ballet</b></th><td></td></tr><tr><th>Mit</th>",
+    )
+    scraper = ConfigurableScraper(load_config("karlsruhe"))
+    assert scraper.parse_page(html, KARLSRUHE_URL, "production") == scraper.parse_page(
+        KARLSRUHE_HTML, KARLSRUHE_URL, "production"
+    )
+
+
 def test_bundled_config_names_are_case_insensitive() -> None:
     assert load_config("Karlsruhe") == load_config("karlsruhe")
     assert load_config("STUTTGART") == load_config("stuttgart")
@@ -248,21 +265,71 @@ def test_venue_role_overrides_still_take_precedence() -> None:
         "<tr><td> \n </td><td><br></td></tr>",
     ],
 )
-def test_blank_credit_spacers_preserve_continuation_roles(spacer: str) -> None:
+def test_blank_credit_spacers_reset_continuation_roles(spacer: str) -> None:
     scraper = ConfigurableScraper(load_config("karlsruhe"))
-    html = KARLSRUHE_HTML.replace(
-        '<tr><th></th><td><a href="ensemble/id/2/">Second Actor</a></td></tr>',
-        spacer + '<tr><th></th><td><a href="ensemble/id/2/">Second Actor</a></td></tr>',
-    )
-    expected = scraper.parse_page(KARLSRUHE_HTML, KARLSRUHE_URL, "production")
-    assert scraper.parse_page(html, KARLSRUHE_URL, "production") == expected
     html = KARLSRUHE_HTML.replace(
         "<tr><th>Bühne</th><td>Example Designer</td></tr>",
         spacer + "<tr><th></th><td>Example Designer</td></tr>",
     )
     members = scraper.parse_page(html, KARLSRUHE_URL, "production")["memberships"]
+    assert not members[3]["role_name"]
+    assert members[3]["type"] == "other"
+
+
+def test_explicit_blank_role_does_not_inherit_previous_voice() -> None:
+    html = KARLSRUHE_HTML.replace("<th>Regie</th>", "<th>Sopran</th>").replace(
+        "<tr><th>Bühne</th><td>Example Designer</td></tr>",
+        '<tr><th><b></b></th><td><a href="ensemble/staatskapelle/">Badische Staatskapelle</a></td></tr>'
+        '<tr><th><b></b></th><td><a href="ensemble/id/9/">Second Soprano</a></td></tr>',
+    )
+    members = ConfigurableScraper(load_config("karlsruhe")).parse_page(html, KARLSRUHE_URL, "production")["memberships"]
+    assert [(m["name"], m["role_name"], m["type"]) for m in members[2:5]] == [
+        ("Example Director", "Sopran", "singer"),
+        ("Badische Staatskapelle", "", "other"),
+        ("Second Soprano", "Sopran", "singer"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tag", "cast_type"), [("Schauspiel", "actor"), ("Oper", "singer"), ("Ballett", "dancer"), ("Konzert", "other")]
+)
+def test_department_tag_types_character_roles(tag: str, cast_type: str) -> None:
+    url = KARLSRUHE_URL
+    html = KARLSRUHE_HTML.replace("<th>Mit</th>", "<th>Hamlet</th>").replace(
+        "<tr><th>Licht</th>",
+        "<tr><th>Mitarbeit Konzeption</th><td>Example Helper</td></tr><tr><th>Uraufführung</th>"
+        "<td>1. Mai 1900, Wien</td></tr><tr><th>Licht</th>",
+    )
+    scraper = ConfigurableScraper(load_config("karlsruhe"))
+    scraper._programme = {url: {"tags": [tag]}}
+    members = {m["name"]: m for m in scraper.parse_page(html, url, "production")["memberships"]}
+    assert (members["First Actor"]["role_name"], members["First Actor"]["type"]) == ("Hamlet", cast_type)
+    assert members["Second Actor"]["type"] == cast_type
+    assert members["Example Helper"]["type"] == "other"
+    assert "1. Mai 1900, Wien" not in members
+
+
+def test_credit_continuation_without_separator_keeps_role() -> None:
+    html = KARLSRUHE_HTML.replace(
+        "<tr><th>Bühne</th><td>Example Designer</td></tr>",
+        "<tr><td></td><td>Second Director</td></tr>",
+    )
+    members = ConfigurableScraper(load_config("karlsruhe")).parse_page(html, KARLSRUHE_URL, "production")["memberships"]
     assert members[3]["role_name"] == "Regie"
     assert members[3]["type"] == "director"
+
+
+def test_soloist_and_ensemble_in_one_row_get_distinct_types() -> None:
+    html = KARLSRUHE_HTML.replace(
+        '<a href="ensemble/id/1/">First Actor</a>',
+        '<a href="ensemble/id/1/">First Actor</a><a href="ensemble/id/99/">Badische Staatskapelle</a>',
+    )
+    members = ConfigurableScraper(load_config("karlsruhe")).parse_page(html, KARLSRUHE_URL, "production")["memberships"]
+    assert [(member["name"], member["type"]) for member in members[:3]] == [
+        ("First Actor", "actor"),
+        ("Badische Staatskapelle", "other"),
+        ("Second Actor", "actor"),
+    ]
 
 
 def test_nonempty_credit_row_without_person_still_fails() -> None:
@@ -788,7 +855,7 @@ async def _local_venue() -> AsyncGenerator[tuple[str, dict, list[str]]]:
         host, port = runner.addresses[0]
         origin = f"http://{host}:{port}/"
         config = load_config("karlsruhe").model_dump(mode="json")
-        config.update(base_url=origin, request_delay=0)
+        config.update(base_url=origin, request_delay=0, adapter=None)
         config["listing"]["urls"] = [origin + "list"]
         yield origin, config, requests
     finally:

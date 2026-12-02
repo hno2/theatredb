@@ -19,10 +19,12 @@ from backend.models import (
     EntityType,
     ImportRun,
     Organization,
+    OrganizationSeason,
     Person,
     Production,
     ProductionMembership,
     ReconciliationCase,
+    SeasonProduction,
     Source,
     SourceRecord,
     Text,
@@ -99,6 +101,122 @@ def test_performance_dates_survive_uploads_and_review(db, theatre) -> None:
     assert rows(db, Production)[0].performance_dates == [*record["performance_dates"], "2026-05-03T20:00"]
     assert upload(theatre, updated)["unchanged"] == ["Play"]
     assert rows(db, Production)[0].id == production.id
+
+
+def test_ambiguous_credit_keeps_source_title_without_becoming_actor(db, theatre) -> None:
+    record = {
+        "title": "Play",
+        "url": "https://theatre.example/play",
+        "memberships": [{"name": "Example", "type": "other", "role_name": "Custom production duty"}],
+    }
+    upload(theatre, record)
+    membership = rows(db, ProductionMembership)[0]
+    assert membership.role_name == "custom production duty"
+    assert membership.character_name is None
+    assert rows(db, Person)[0].type == ["other"]
+
+
+@pytest.mark.parametrize(("kind", "character"), [("actor", "Hamlet"), ("singer", "Gretel"), ("dancer", "Clara Marie")])
+def test_inferred_performer_keeps_character_name(db, theatre, kind, character) -> None:
+    upload(
+        theatre,
+        {
+            "title": "Play",
+            "url": "https://theatre.example/play",
+            "memberships": [{"name": "Performer", "type": kind, "role_name": character}],
+        },
+    )
+    membership = rows(db, ProductionMembership)[0]
+    assert (membership.role_name, membership.character_name) == (kind, character)
+
+
+def scheduled_record(
+    title="Play", url="https://theatre.example/play", *, date="2026-10-03T19:30", status="EventScheduled"
+):
+    event = {"identifier": "id1", "start_date": date, "event_status": status}
+    if status == "EventRescheduled":
+        event["previous_start_date"] = "2026-10-03T18:00"
+    return {
+        "title": title,
+        "url": url,
+        "performance_dates": [] if status == "EventCancelled" else [date],
+        "schedule": {"covered_months": ["2026-10"], "events": [event]},
+        "season_entries": [{"season_start_year": 2026, "kind": "revival", "date": "2026-10-03"}],
+    }
+
+
+def test_schedule_corrections_preserve_other_sources_and_manual_dates(db, theatre) -> None:
+    record = scheduled_record()
+    assert upload(theatre, record)["created"] == ["Play"]
+    production = rows(db, Production)[0]
+    with Session(db) as session:
+        current = session.get(Production, production.id)
+        assert current is not None
+        current.performance_dates = [*current.performance_dates, "2026-10-04T20:00", "2025-10-03T19:30"]
+        session.add(current)
+        session.commit()
+    corrected = scheduled_record(date="2026-10-03T20:00", status="EventRescheduled")
+    assert upload(theatre, corrected, captured_at=CAPTURE + dt.timedelta(days=1))["merged"] == ["Play"]
+    assert rows(db, Production)[0].performance_dates == ["2025-10-03T19:30", "2026-10-03T20:00", "2026-10-04T20:00"]
+    upload(
+        theatre,
+        {"title": "Play", "url": "https://other.example/play", "performance_dates": ["2026-10-03T20:00"]},
+        source="other",
+    )
+    cancelled = scheduled_record(date="2026-10-03T20:00", status="EventCancelled")
+    upload(theatre, cancelled, captured_at=CAPTURE + dt.timedelta(days=2))
+    assert "2026-10-03T20:00" in rows(db, Production)[0].performance_dates
+    assert "2026-10-03T19:30" not in rows(db, Production)[0].performance_dates
+    assert upload(theatre, cancelled, captured_at=CAPTURE + dt.timedelta(days=2))["unchanged"] == ["Play"]
+    upload(theatre, record, captured_at=CAPTURE)
+    assert "2026-10-03T19:30" not in rows(db, Production)[0].performance_dates
+
+
+def test_cancelled_and_replaced_performances_remove_previous_source_dates(db, theatre) -> None:
+    upload(theatre, scheduled_record())
+    upload(theatre, scheduled_record(status="EventCancelled"), captured_at=CAPTURE + dt.timedelta(days=1))
+    assert rows(db, Production)[0].performance_dates == []
+    upload(theatre, scheduled_record(), captured_at=CAPTURE + dt.timedelta(days=2))
+    replacement = scheduled_record("Replacement", "https://theatre.example/replacement", status="EventRescheduled")
+    upload(theatre, replacement, captured_at=CAPTURE + dt.timedelta(days=3))
+    productions = {row.name: row.performance_dates for row in rows(db, Production)}
+    assert productions == {"Play": [], "Replacement": ["2026-10-03T19:30"]}
+
+
+def test_known_source_cancellation_is_not_blocked_by_description_review(db, theatre) -> None:
+    upload(theatre, {**scheduled_record(), "description": "Original description"})
+    changed = {**scheduled_record(status="EventCancelled"), "description": "Changed description"}
+    assert upload(theatre, changed, captured_at=CAPTURE + dt.timedelta(days=1))["review"] == ["Play"]
+    production = rows(db, Production)[0]
+    assert production.description == "Original description"
+    assert production.performance_dates == []
+    evidence = rows(db, SourceRecord, SourceRecord.entity_type == EntityType.PRODUCTION)[0].payload["schedule"]
+    assert evidence["events"][0]["event_status"] == "EventCancelled"
+
+
+def test_season_evidence_survives_review_without_replacing_original_premiere(db, theatre) -> None:
+    production = save(
+        db,
+        Production(name="Play", organization_id=theatre.id, premiere=dt.datetime(2024, 1, 5), description="Existing"),
+    )[0]
+    record = {**scheduled_record(), "description": "Different"}
+    assert upload(theatre, record)["review"] == ["Play"]
+    assert rows(db, SeasonProduction) == []
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    resolve_production_case(case["id"], revision=review["revision"], actor_id="test")
+    assert rows(db, Production)[0].premiere == dt.datetime(2024, 1, 5)
+    entry = rows(db, SeasonProduction)[0]
+    assert (entry.production_id, entry.season_start_year, entry.kind, entry.date) == (
+        production.id,
+        2026,
+        "revival",
+        dt.date(2026, 10, 3),
+    )
+    assert len(rows(db, OrganizationSeason)) == 1
+    clean = {**record, "description": "Existing"}
+    assert upload(theatre, clean)["unchanged"] == ["Play"]
+    assert len(rows(db, SeasonProduction)) == 1
 
 
 def test_orif_performances_are_persisted_idempotently(db, theatre) -> None:

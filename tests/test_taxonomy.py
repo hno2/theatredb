@@ -52,6 +52,19 @@ def test_legacy_tags_follow_source_but_manual_decisions_win(session):
     }
 
 
+def test_karlsruhe_department_tags_create_published_source_facets(session):
+    production = Production(
+        name="Gastprogramm", tags=["Digitaltheater", "Gastspiel", "Junges Staatstheater", "Konzert"]
+    )
+    session.add(production)
+    session.commit()
+    assert _assignments(session, production) == dict.fromkeys(
+        ["practice.digital", "context.gastspiel", "audience.jung", "form.konzert"],
+        (TagStatus.PUBLISHED, TagOrigin.SOURCE),
+    )
+    assert unmapped_source_tags(production.tags) == []
+
+
 def test_backfill_is_repeatable_preserves_source_tags_and_manual_decisions(session):
     production = Production(name="Alt", tags=[" Tanz ", "ua", "Unbekannt"])
     manual = Production(name="Redigiert", tags=["Schauspiel", "UA"])

@@ -46,6 +46,7 @@ credits:
     default_type: other
   - selector: main .text-white > .container > .row > div:nth-child(3) > p
     infer_type: false
+    default_type: actor
     actor_labels: [Mit]
     name:
       selector: span.fw-semibold

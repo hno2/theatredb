@@ -37,6 +37,7 @@ from backend.models import (
     Source,
     SourceCrawl,
 )
+from backend.production_import import ingest_records
 from backend.reconciliation import preview_case, propose_record, queue_duplicate
 from backend.reconciliation_jobs import enqueue_keep_both, execute_keep_both
 
@@ -114,6 +115,46 @@ def record_config(base: str) -> dict:
         },
         "request_delay": 0,
     }
+
+
+def test_full_schedule_adds_withdrawal_evidence_for_disappeared_productions(db) -> None:
+    source, theatre = setup_source(db)
+    old = {
+        "title": "Old play",
+        "url": "https://example.org/old",
+        "performance_dates": ["2026-10-03T19:30"],
+        "schedule": {
+            "covered_months": ["2026-10"],
+            "events": [{"identifier": "id1", "start_date": "2026-10-03T19:30"}],
+        },
+    }
+    ingest_records([old], organization_id=theatre.id, source_id=source.id, source_name=source.name, actor_id="test")
+    with Session(db) as session:
+        other = Organization(name="Another theatre")
+        session.add(other)
+        session.commit()
+        session.refresh(other)
+    ingest_records(
+        [{**old, "title": "Elsewhere", "url": "https://example.org/elsewhere"}],
+        organization_id=other.id,
+        source_id=source.id,
+        source_name=source.name,
+        actor_id="test",
+    )
+    new = {
+        "title": "New play",
+        "url": "https://example.org/new",
+        "schedule": {"covered_months": ["2026-10"], "events": []},
+    }
+    records = runner._include_schedule_withdrawals([new], source.id, theatre.id)
+    assert len(records) == 2
+    assert records[1]["url"] == old["url"]
+    assert records[1]["schedule"]["events"] == []
+    ingest_records(records, organization_id=theatre.id, source_id=source.id, source_name=source.name, actor_id="test")
+    assert next(row for row in rows(db, Production) if row.name == "Old play").performance_dates == []
+    assert next(row for row in rows(db, Production) if row.name == "Elsewhere").performance_dates == [
+        "2026-10-03T19:30"
+    ]
 
 
 @asynccontextmanager

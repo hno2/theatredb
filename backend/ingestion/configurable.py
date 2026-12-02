@@ -22,11 +22,11 @@ from selectolax.lexbor import SelectolaxError
 from tqdm import tqdm
 from tqdm.asyncio import tqdm as async_tqdm
 
-from backend.config import TEXT_TRANSLATION
+from backend.config import DEPARTMENT_PERFORMER_TYPES, NON_CREDIT_LABELS, TEXT_TRANSLATION
 from backend.crawling.http import Fetcher
 from backend.ingestion.scraper_utils import (
     extract_author_info,
-    infer_person_type,
+    known_person_type,
     normalize_person_name,
     parse_date_dmy,
     parse_duration_minutes,
@@ -101,8 +101,9 @@ class CreditRule(ConfigModel):
     url: FieldRule | None = None
     carry_role: bool = False
     infer_type: bool = True
-    default_type: NonEmptyText = "actor"
+    default_type: NonEmptyText = "other"
     actor_labels: list[str] = Field(default_factory=list)
+    ensemble_names: NonEmptyText | None = None
 
 
 class ListingRule(ConfigModel):
@@ -120,6 +121,7 @@ class ScraperConfig(ConfigModel):
     """Venue identity, extraction rules and polite request settings."""
 
     source_id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")]
+    adapter: Literal["karlsruhe"] | None = None
     organization_name: NonEmptyText
     base_url: HttpURL
     listing: ListingRule
@@ -150,7 +152,8 @@ class ScraperConfig(ConfigModel):
             *(credit.selector for credit in self.credits),
         ]:
             _validate_selector(selector)
-        for pattern in [self.listing.include, self.listing.exclude, *self.role_types]:
+        ensembles = [credit.ensemble_names for credit in self.credits]
+        for pattern in [self.listing.include, self.listing.exclude, *self.role_types, *ensembles]:
             _validate_pattern(pattern)
         return self
 
@@ -289,6 +292,7 @@ class ConfigurableScraper:
     def __init__(self, config: ScraperConfig) -> None:
         """Bind validated rules and validate listing origins before any requests."""
         self.config = config
+        self._programme: dict[str, dict] = {}
         self._http = Fetcher(config.base_url, delay=config.request_delay)
         for url in config.listing.urls:
             self.check_url(url)
@@ -332,33 +336,38 @@ class ConfigurableScraper:
                 raise ValueError("A person name must be text")
             record["name"] = normalize_person_name(name)
             return StagedMembership.model_validate(record).model_dump(mode="json")
-        record["memberships"] = self._memberships(tree, base)
+        record.update(self._programme.get(url, {}))
+        departments = {DEPARTMENT_PERFORMER_TYPES.get(tag) for tag in record.get("tags") or ()} - {None}
+        record["memberships"] = self._memberships(tree, base, departments.pop() if len(departments) == 1 else None)
         return StagedProduction.model_validate(record).model_dump(mode="json")
 
-    def _memberships(self, tree: HTMLParser, base: str) -> list[dict]:
+    def _memberships(self, tree: HTMLParser, base: str, department_type: str | None = None) -> list[dict]:
         members = []
         for group in self.config.credits:
             previous_role = ""
+            actor_labels = {label.casefold() for label in group.actor_labels}
             for row in tree.css(group.selector):
-                if not _clean_text(row.text(separator=" ", strip=True)).strip():
+                own_role = self._row_role(row, group, base)
+                if own_role is None:
+                    previous_role = ""
                     continue
-                role = extract_field(row, group.role, base)
-                if role is not None and not isinstance(role, str):
-                    raise ValueError("A credit role must be text")
-                role = role or (previous_role if group.carry_role else "")
-                previous_role = role
                 names = _strings(extract_field(row, group.name, base))
                 if not names:
                     raise ValueError(f"Credit row has no person name: {group.selector}")
+                role = own_role or (previous_role if group.carry_role else "")
+                previous_role = role
                 urls = _strings(extract_field(row, group.url, base)) if group.url else []
                 if urls and len(urls) != len(names):
                     raise ValueError(f"Ambiguous person/profile mapping in {group.selector}")
-                person_type = self._person_type(group, role)
-                role = "" if role.casefold() in {label.casefold() for label in group.actor_labels} else role
                 for index, name in enumerate(names):
+                    # A row can list both soloists and ensembles; only soloists inherit its role.
+                    pattern = group.ensemble_names
+                    ensemble = pattern is not None and re.search(pattern, name) is not None
+                    member_role = "" if ensemble and (not own_role or role.casefold() in actor_labels) else role
+                    person_type = self._person_type(group, member_role, None if ensemble else department_type)
                     member = {
                         "name": normalize_person_name(name),
-                        "role_name": role,
+                        "role_name": "" if member_role.casefold() in actor_labels else member_role,
                         "type": person_type,
                         "url": self.check_url(urls[index]) if urls else None,
                     }
@@ -366,14 +375,30 @@ class ConfigurableScraper:
                         members.append(member)
         return members
 
-    def _person_type(self, group: CreditRule, role: str) -> str:
+    @staticmethod
+    def _row_role(row: Node, group: CreditRule, base: str) -> str | None:
+        """Return a row's own role text, or None for separator and work-description rows that reset roles."""
+        if (
+            not _clean_text(row.text(separator=" ", strip=True)).strip()
+            or row.css_first("td:nth-child(2):empty") is not None
+        ):
+            return None
+        role = extract_field(row, group.role, base)
+        if role is not None and not isinstance(role, str):
+            raise ValueError("A credit role must be text")
+        return None if role and role.strip().casefold() in NON_CREDIT_LABELS else role or ""
+
+    def _person_type(self, group: CreditRule, role: str, department_type: str | None) -> str:
+        if role.casefold() in {label.casefold() for label in group.actor_labels}:
+            return department_type or "actor"
         if not group.infer_type:
             return group.default_type
         inferred = next(
             (kind for pattern, kind in self.config.role_types.items() if re.search(pattern, role, re.IGNORECASE)),
-            infer_person_type(role),
+            known_person_type(role),
         )
-        return group.default_type if inferred == "actor" else inferred
+        # Unknown labels are character names only when one department implies the performer type.
+        return inferred or (department_type if role and department_type else group.default_type)
 
     async def fetch(self, session: aiohttp.ClientSession, url: str) -> str:
         """Fetch one page with bounded redirects, retries, a timeout and a delay between requests."""
@@ -435,6 +460,11 @@ class ConfigurableScraper:
             return validate_records(records)
 
     async def _discover(self, session: aiohttp.ClientSession, limit: int | None) -> list[str]:
+        if self.config.adapter == "karlsruhe":
+            from backend.ingestion.karlsruhe import discover  # ruff: ignore[import-outside-top-level]
+
+            self._programme = await discover(self, session)
+            return list(self._programme)[:limit]
         with tqdm(desc="Listing pages", unit="page") as progress:
             return await self._discover_pages(session, limit, progress)
 
