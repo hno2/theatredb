@@ -1,4 +1,5 @@
 import json
+from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import Mock
@@ -7,6 +8,7 @@ from uuid import UUID
 
 import pyarrow as pa
 import pytest
+import streamlit as st
 from sqlmodel import Session, SQLModel, create_engine
 from streamlit.testing.v1 import AppTest
 
@@ -354,24 +356,104 @@ def test_collaborations_count_unique_productions_and_people_not_roles(credits) -
 
 
 def test_person_profile_has_linked_collaborations_and_biography(credits) -> None:
+    current, *_ = credits
+    current["tags"] = ["Drama"]
+    current["critics"] = ["Kritik"]
+    current["text"] = {"title": "Vorlage"}
+    director = {"id": "director", "name": "<Alex & Co>"}
+    current["memberships"].extend(
+        [{"person": director, "role_name": "director"}, {"person": director, "role_name": "Regie"}]
+    )
     app = AppTest.from_string(PERSON_SCRIPT)
     app.session_state.profile = {
         "id": "alice",
         "name": "Alex",
         "born": "1980-03-02",
-        "type": ["Regie"],
+        "type": ["actor", "director", "Eigene Rolle"],
         "nationality": "Österreich",
         "urls": ["https://person.example"],
     }
     app.run()
     assert not app.exception
-    assert [metric.value for metric in app.metric] == ["3", "2", "1"]
+    assert not app.metric
+    assert [tab.label for tab in app.tabs] == [
+        "Produktionen :grey-badge[3]",
+        "Zusammenarbeit :grey-badge[2]",
+        "Quellen & Nachweise :grey-badge[0]",
+    ]
+    assert "Mit Theatern :grey-badge[2]" in [item.value for item in app.subheader]
+    assert "Mit Personen :grey-badge[2]" in [item.value for item in app.subheader]
+    assert "Schauspiel · Regie · Eigene Rolle · Österreich" in [item.value for item in app.caption]
     assert any(element.value == "Geboren: 02.03.1980" for element in app.caption)
-    assert sum("Gemeinsame Produktionen: 2" in element.value for element in app.caption) == 2
+    assert sum("Gemeinsame Produktionen: :grey-badge[2]" in element.value for element in app.caption) == 2
+    cards = [
+        element.proto.body for element in app.get("html") if '<article class="production-card">' in element.proto.body
+    ]
+    current_card = next(card for card in cards if "id=current" in card)
+    assert "Heute" in current_card and ">Theater</a>" in current_card
+    assert "Regie: Alex, &lt;Alex &amp; Co&gt;" in current_card
+    assert current_card.count("&lt;Alex &amp; Co&gt;") == 1
+    assert "Premiere: 03.01.2026" in current_card
+    assert all(value not in current_card for value in ("90 Minuten", "Vorlage", "Schauspiel", "Musik", "Kritik"))
+    assert any("<span>Drama</span>" in element.proto.body for element in app.get("html"))
     html = "\n".join(element.value for element in app.markdown)
     assert "?kind=person&amp;id=bob" in html
     assert "?kind=person&amp;id=alice" not in html
     assert "?kind=production&amp;id=other" in html
+
+
+def test_person_productions_search_filter_sort_and_keep_missing_dates_last(credits) -> None:
+    current, other, away, _ = credits
+    current["tags"] = ["Drama"]
+    other.update(premiere=None, premiere_year=2023, tags=["Komödie"])
+    away.update(premiere="invalid", tags=["Drama"])
+    app = AppTest.from_string(PERSON_SCRIPT)
+    app.session_state.profile = {"id": "alice", "name": "Alex"}
+
+    def card_names() -> list[str]:
+        return [
+            next(name for name in ("Heute", "Gestern", "Anderswo") if f">{name}</a>" in html.proto.body)
+            for html in app.get("html")
+            if '<article class="production-card">' in html.proto.body
+        ]
+
+    app.run()
+    assert not app.exception
+    assert card_names() == ["Heute", "Gestern", "Anderswo"]
+    assert any("Ungültiges Premierendatum: invalid" in html.proto.body for html in app.get("html"))
+    app.button(key="production_order_person_alice_direction").click().run()
+    assert card_names() == ["Gestern", "Heute", "Anderswo"]
+    app.multiselect(key="production_tags_person_alice").set_value(["Drama"]).run()
+    assert card_names() == ["Heute", "Anderswo"]
+    app.text_input(key="production_search_person_alice").set_value("Anders").run()
+    assert card_names() == ["Anderswo"]
+    app.button(key="production_filters_person_alice__reset").click().run()
+    assert card_names() == ["Gestern", "Heute", "Anderswo"]
+    app.date_input(key="production_dates_person_alice").set_value((date(2023, 1, 1), date(2023, 12, 31))).run()
+    assert card_names() == ["Gestern"]
+    assert any("Premiere: 2023" in html.proto.body for html in app.get("html"))
+    assert not app.exception
+
+
+@pytest.mark.parametrize("tags", [None, ["Drama"]])
+def test_card_actions_share_last_row_with_content_or_tags(monkeypatch, tags) -> None:
+    def actions(production_id: str) -> None:
+        st.button("Action", key=production_id)
+
+    monkeypatch.setattr(organization, "render_card_actions", actions)
+    app = AppTest.from_string("""
+import streamlit as st
+from frontend.views.organization import render_production_card_content
+render_production_card_content("test", "<article>Content</article>", st.session_state.tags)
+""")
+    app.session_state.tags = tags
+    app.run()
+    assert not app.exception
+    row = app.main[0][1 if tags else 0]
+    assert row.proto.flex_container.direction == row.proto.flex_container.HORIZONTAL
+    assert len(row.get("button")) == 1
+    html = [element.proto.body for element in row.get("html")]
+    assert any(("<span>Drama</span>" if tags else "Content") in value for value in html)
 
 
 def test_empty_person_profile(credits) -> None:
@@ -381,7 +463,10 @@ def test_empty_person_profile(credits) -> None:
     app.session_state.profile = {"id": "alice", "name": "Alex", "born": "bad-date"}
     app.run()
     assert not app.exception
-    assert all(metric.value == "0" for metric in app.metric)
+    assert not app.metric
+    assert [tab.label for tab in app.tabs][:2] == ["Produktionen :grey-badge[0]", "Zusammenarbeit :grey-badge[0]"]
+    assert "Mit Theatern :grey-badge[0]" in [item.value for item in app.subheader]
+    assert "Mit Personen :grey-badge[0]" in [item.value for item in app.subheader]
     assert any("keine Produktionen" in element.value for element in app.info)
     assert any("Ungültiges Datum" in element.value for element in app.warning)
 

@@ -292,17 +292,21 @@ def production_card_heading(label: str, production_id: str) -> str:
 def render_production_card_content(production_id: str, content: str, tags: list[str] | None = None) -> None:
     """Share card styling and personal controls across production previews."""
     with st.container(key=f"production-card-{production_id}"):
-        st.html(_PRODUCTION_CARD_CSS + content)
-        with st.container(
-            horizontal=True, vertical_alignment="center", horizontal_alignment="left" if tags else "right"
-        ):
-            if tags:
+        if tags:
+            st.html(_PRODUCTION_CARD_CSS + content)
+            with st.container(horizontal=True, vertical_alignment="center"):
                 badges = "".join(f"<span>{escape(tag)}</span>" for tag in dict.fromkeys(tags))
                 st.html(f'<div class="production-card-tags">{badges}</div>')
-            render_card_actions(production_id)
+                render_card_actions(production_id)
+        else:
+            with st.container(horizontal=True, vertical_alignment="bottom", wrap=False):
+                st.html(_PRODUCTION_CARD_CSS + content)
+                render_card_actions(production_id)
 
 
-def render_production_card(production: dict, *, compact: bool = False, show_organization: bool = True) -> None:
+def render_production_card(
+    production: dict, *, compact: bool = False, show_organization: bool = True, person_profile: bool = False
+) -> None:
     """Make the card a detail link while keeping theatre links independently usable."""
     parts = [
         '<article class="production-card">',
@@ -313,26 +317,39 @@ def render_production_card(production: dict, *, compact: bool = False, show_orga
         label = theatre_label(organization["name"], organization.get("address_locality"))
         theatre = entity_anchor(label, "organization", organization["id"], path="detail")
         parts.append(f'<p class="production-card-theatre">{theatre}</p>')
-    parts.extend(_production_summary_html(production))
-    if description := production.get("description"):
-        copy = f'<p class="production-card-copy">{escape(description)}</p>'
-        parts.append(f"<details><summary>Beschreibung</summary>{copy}</details>" if compact else copy)
-    if critics := production.get("critics"):
-        reviews = "".join(f'<p class="production-card-copy">{escape(critic)}</p>' for critic in critics)
-        parts.append(f"<details><summary>Kritiken</summary>{reviews}</details>")
+    if person_profile:
+        parts.append(_production_premiere_html(production))
+        directors = {
+            str(person.get("id") or person["name"]): person["name"]
+            for membership in production.get("memberships") or []
+            if canonical_role(membership.get("role_name")) == "director"
+            and (person := membership.get("person") or {}).get("name")
+        }
+        if directors:
+            parts.append(f'<p class="production-card-meta">Regie: {escape(", ".join(directors.values()))}</p>')
+    else:
+        parts.extend(_production_summary_html(production))
+        if description := production.get("description"):
+            copy = f'<p class="production-card-copy">{escape(description)}</p>'
+            parts.append(f"<details><summary>Beschreibung</summary>{copy}</details>" if compact else copy)
+        if critics := production.get("critics"):
+            reviews = "".join(f'<p class="production-card-copy">{escape(critic)}</p>' for critic in critics)
+            parts.append(f"<details><summary>Kritiken</summary>{reviews}</details>")
     parts.append("</article>")
     render_production_card_content(str(production["id"]), "".join(parts), production.get("tags"))
 
 
-def _production_summary_html(production: dict) -> list[str]:
+def _production_premiere_html(production: dict) -> str:
     premiere = parse_date(production.get("premiere"))
     if premiere or production.get("premiere_year"):
-        date_line = f'<p class="production-card-meta">Premiere: {escape(premiere_label(production))}</p>'
-    elif production.get("premiere"):
-        date_line = f'<p role="alert">Ungültiges Premierendatum: {escape(production["premiere"])}</p>'
-    else:
-        date_line = '<p class="production-card-meta">Premiere nicht hinterlegt</p>'
-    parts = [date_line]
+        return f'<p class="production-card-meta">Premiere: {escape(premiere_label(production))}</p>'
+    if production.get("premiere"):
+        return f'<p role="alert">Ungültiges Premierendatum: {escape(production["premiere"])}</p>'
+    return '<p class="production-card-meta">Premiere nicht hinterlegt</p>'
+
+
+def _production_summary_html(production: dict) -> list[str]:
+    parts = [_production_premiere_html(production)]
     details = []
     if production.get("duration") is not None:
         details.append(f"{production['duration']} Minuten")
@@ -455,31 +472,28 @@ def filter_productions(
     return matching
 
 
-@st.fragment
-def render_production_list(productions: list[dict], organization_id: str) -> None:
-    """Filter while typing without rerendering the theatre's map and other tabs."""
-    st.subheader("Produktionen")
-    st.caption(
-        "Erfasste Produktionen, kein vollständiger Spielplan. Premieren sind keine aktuellen Aufführungstermine."
-    )
-    if not productions:
-        st.info("Für dieses Theater sind noch keine Produktionen erfasst.")
-        return
+def filter_and_sort_productions(
+    productions: list[dict],
+    scope_id: str,
+    *,
+    empty_message: str = "Keine Produktionen für diese Suche und Filter gefunden.",
+) -> tuple[list[dict], str]:
+    """Render the shared production filters and return ordered results and a pagination key."""
     search = st.text_input(
         "Produktionen durchsuchen",
         placeholder="Nach Titel suchen",
-        key=f"production_search_{organization_id}",
+        key=f"production_search_{scope_id}",
         type="search",
         live="500ms",
     ).strip()
     keys = {
-        "Altersempfehlung": f"production_ages_{organization_id}",
-        "Schlagworte": f"production_tags_{organization_id}",
-        "Premiere im Zeitraum": f"production_dates_{organization_id}",
-        "Person": f"production_person_{organization_id}",
+        "Altersempfehlung": f"production_ages_{scope_id}",
+        "Schlagworte": f"production_tags_{scope_id}",
+        "Premiere im Zeitraum": f"production_dates_{scope_id}",
+        "Person": f"production_person_{scope_id}",
     }
     toolbar = st.container(horizontal=True, vertical_alignment="top", gap="medium")
-    with toolbar, filter_panel(f"production_filters_{organization_id}", len(keys)) as grid:
+    with toolbar, filter_panel(f"production_filters_{scope_id}", len(keys)) as grid:
         ratings = sorted({row["suggested_min_age"] for row in productions if row.get("suggested_min_age") is not None})
         age_options = [f"Ab {age} Jahren" for age in ratings]
         if any(row.get("suggested_min_age") is None for row in productions):
@@ -529,17 +543,21 @@ def render_production_list(productions: list[dict], organization_id: str) -> Non
         }
         st.button(
             "Filter zurücksetzen",
-            key=f"production_filters_{organization_id}__reset",
-            disabled=not active,
+            key=f"production_filters_{scope_id}__reset",
+            disabled=not active and not search,
             icon=":material/clear:",
             on_click=reset_filters,
-            args=({key: "" if label == "Person" else [] for label, key in keys.items()},),
+            args=(
+                {
+                    **{key: "" if label == "Person" else [] for label, key in keys.items()},
+                    f"production_search_{scope_id}": "",
+                },
+            ),
         )
     with toolbar:
         sort_by, descending = render_sort(
-            THEATRE_PRODUCTION_SORTS, key=f"production_order_{organization_id}", label_visibility="collapsed"
+            THEATRE_PRODUCTION_SORTS, key=f"production_order_{scope_id}", label_visibility="collapsed"
         )
-    render_active_filters(active)
     if len(premiere_range) == 1:
         st.info("Bitte auch das Enddatum wählen. Der Zeitraumfilter ist noch nicht aktiv.")
     matching = filter_productions(productions, search, person, ages, premiere_range, tags)
@@ -548,11 +566,27 @@ def render_production_list(productions: list[dict], organization_id: str) -> Non
     ordered = [row for _, row in dated] + sorted(undated, key=lambda row: row["name"].casefold())
     if sort_by == "name":
         ordered.sort(key=lambda row: row["name"].casefold(), reverse=descending)
+    render_active_filters(active)
     st.caption(f"{len(matching)} von {len(productions)} Produktionen")
     if not matching:
-        st.info("Keine Produktionen für diese Suche und Filter gefunden.")
+        st.info(empty_message)
+    page_key = f"theatre_page_{scope_id}_{search}_{person}_{ages}_{premiere_range}_{tags}_{sort_by}_{descending}"
+    return ordered, page_key
+
+
+@st.fragment
+def render_production_list(productions: list[dict], organization_id: str) -> None:
+    """Filter while typing without rerendering the theatre's map and other tabs."""
+    st.subheader("Produktionen")
+    st.caption(
+        "Erfasste Produktionen, kein vollständiger Spielplan. Premieren sind keine aktuellen Aufführungstermine."
+    )
+    if not productions:
+        st.info("Für dieses Theater sind noch keine Produktionen erfasst.")
         return
-    page_key = f"theatre_page_{organization_id}_{search}_{person}_{ages}_{premiere_range}_{tags}_{sort_by}_{descending}"
+    ordered, page_key = filter_and_sort_productions(productions, organization_id)
+    if not ordered:
+        return
     page = st.pagination((len(ordered) + 11) // 12, key=page_key) if len(ordered) > 12 else 1
     with st.container(gap="medium"):
         for production in ordered[(page - 1) * 12 : page * 12]:

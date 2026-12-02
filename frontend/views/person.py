@@ -1,5 +1,6 @@
 import streamlit as st
 
+from backend.config import role_label
 from backend.entity_management import get_people_productions
 from backend.orif import orif_documents
 from frontend.views.helpers import (
@@ -11,6 +12,7 @@ from frontend.views.helpers import (
 )
 from frontend.views.organization import (
     domain_date_label,
+    filter_and_sort_productions,
     parse_date,
     render_production_card,
     render_sources,
@@ -40,9 +42,9 @@ def collaboration_groups(productions: list[dict], person_id: str) -> tuple[dict[
 def render_person_header(data: dict) -> None:
     """Show biographical data without inventing missing dates or links."""
     render_entity_title(data["name"], "person", data.get("id"))
-    context = [*(data.get("type") or []), data.get("nationality")]
+    context = [*(role_label(role) for role in data.get("type") or []), data.get("nationality")]
     if any(context):
-        st.text(" · ".join(filter(None, context)))
+        st.caption(" · ".join(filter(None, context)))
     for field, label in (("born", "Geboren"), ("died", "Gestorben")):
         if data.get(field):
             value = parse_date(data[field])
@@ -62,20 +64,30 @@ def render_person(data: dict) -> None:
     render_person_header(data)
     productions = get_people_productions([str(data["id"])])
     theatres, people = collaboration_groups(productions, str(data["id"]))
-    metrics = [("Produktionen", len(productions)), ("Theater", len(theatres)), ("Mitwirkende", len(people))]
-    for column, (label, value) in zip(st.columns(3), metrics, strict=True):
-        column.metric(label, value)
-    production_tab, collaboration_tab, source_tab = st.tabs(["Produktionen", "Zusammenarbeit", "Quellen & Nachweise"])
+    production_tab, collaboration_tab, source_tab = st.tabs(
+        [
+            f"Produktionen :grey-badge[{len(productions)}]",
+            f"Zusammenarbeit :grey-badge[{len(theatres)}]",
+            f"Quellen & Nachweise :grey-badge[{len(data.get('sources') or [])}]",
+        ]
+    )
     with production_tab:
         st.subheader("Produktionen")
         if not productions:
             st.info("Für diese Person sind noch keine Produktionen erfasst.")
-        for production in productions:
-            render_production_card(production)
+        else:
+            ordered, page_key = filter_and_sort_productions(
+                productions,
+                f"person_{data['id']}",
+                empty_message="Keine passenden Produktionen. Setze die Filter zurück, um alle Produktionen zu sehen.",
+            )
+            page = st.pagination((len(ordered) + 11) // 12, key=page_key) if len(ordered) > 12 else 1
+            for production in ordered[(page - 1) * 12 : page * 12]:
+                render_production_card(production, person_profile=True)
     with collaboration_tab:
         st.caption("Gezählt werden unterschiedliche erfasste Produktionen, unabhängig von der Anzahl der Rollen.")
         for heading, kind, groups in (("Mit Theatern", "organization", theatres), ("Mit Personen", "person", people)):
-            st.subheader(heading)
+            st.subheader(f"{heading} :grey-badge[{len(groups)}]")
             if not groups:
                 st.info("Noch keine gemeinsamen Produktionen erfasst.")
             for entity_id, group in sorted(
@@ -83,7 +95,7 @@ def render_person(data: dict) -> None:
             ):
                 with st.container(border=True):
                     entity_link(group["name"], kind, entity_id)
-                    st.caption(f"Gemeinsame Produktionen: {len(group['productions'])}")
+                    st.caption(f"Gemeinsame Produktionen: :grey-badge[{len(group['productions'])}]")
                     with st.expander("Produktionen anzeigen"):
                         for production in group["productions"]:
                             entity_link(production["name"], "production", production["id"])

@@ -313,13 +313,66 @@ def test_card_actions_hidden_when_anonymous_and_filled_when_set(app_db):
     app.run()
     want = app.button(key=f"card_{user}_{target}_want")
     assert want.proto.type == "tertiary"
+    style = app.get("html")[0].proto.body
+    assert "_seen " not in style and "_want " not in style and "_rating " not in style
     want.click().run()
-    assert app.button(key=f"card_{user}_{target}_want").proto.type == "primary"
+    assert app.button(key=f"card_{user}_{target}_want").proto.type == "tertiary"
+    style = app.get("html")[0].proto.body
+    assert "_want " in style
+    assert "_rating " not in style
     app.feedback[0].set_value(2)
     app.button[-1].click().run()  # opinion form submit
     assert not app.exception
+    rating = next(item for item in app.get("popover") if item.proto.popover.help == "3 von 5 Sternen")
+    assert rating.proto.popover.type == "tertiary"
+    style = app.get("html")[0].proto.body
+    assert "_rating " in style
+    app.button(key=f"card_{user}_{target}_want").click().run()
+    style = app.get("html")[0].proto.body
+    assert "_want " not in style
     with Session(app_db) as session:
         assert library.status(session, user, "production", target)["rating"] == 3
+
+
+def test_seen_card_action_remains_tertiary_after_visit(app_db):
+    with Session(app_db) as session:
+        production = Production(name="Staging")
+        session.add(production)
+        session.commit()
+        target = production.id
+        user = _user(session)
+    app = AppTest.from_string(CARD)
+    app.session_state.target = target
+    app.session_state.who = auth.Principal(user, "Reader", is_admin=False)
+    app.run()
+    assert any(item.proto.popover.help == "Gesehen" for item in app.get("popover"))
+    with Session(app_db) as session:
+        library.add_visit(session, user, "production", target, "watched", None, today=TODAY)
+        session.commit()
+    app.run()
+    assert not app.exception
+    seen = next(item for item in app.get("popover") if item.proto.popover.help == "1 mal gesehen")
+    assert seen.proto.popover.type == "tertiary"
+    assert "_seen " in app.get("html")[0].proto.body
+
+
+def test_review_without_rating_fills_star(app_db):
+    with Session(app_db) as session:
+        production = Production(name="Staging")
+        session.add(production)
+        session.commit()
+        target = production.id
+        user = _user(session)
+        library.set_opinion(session, user, "production", target, None, "Schön")
+        session.commit()
+    app = AppTest.from_string(CARD)
+    app.session_state.target = target
+    app.session_state.who = auth.Principal(user, "Reader", is_admin=False)
+    app.run()
+    assert not app.exception
+    rating = next(item for item in app.get("popover") if item.proto.popover.help == "Bewerten")
+    assert rating.proto.popover.type == "tertiary"
+    assert "_rating " in app.get("html")[0].proto.body
 
 
 WHO = """
