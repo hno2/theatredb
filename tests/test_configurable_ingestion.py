@@ -396,6 +396,25 @@ def test_person_rules_do_not_use_modal_or_footer_text(site: str, html: str, url:
     assert "Unrelated" not in person["description"]
 
 
+@pytest.mark.parametrize("biography", ["", " \n ", "<p>&nbsp;</p>", "<p>Horn</p>"])
+def test_karlsruhe_profiles_without_biographies(biography: str) -> None:
+    scraper = ConfigurableScraper(load_config("karlsruhe"))
+    url = scraper.config.base_url + "ensemble/id/4072/"
+    html = (
+        '<main><h1>Paul Wolf</h1><div class="col-sm-12 col-md-7">'
+        f"{biography}<table><caption>Rollen und Produktionen</caption>"
+        '<tr><th>Horn</th><td><a href="/programm/info/3194/">4. Kammerkonzert</a></td></tr>'
+        "</table></div></main>"
+        "<footer><p>Unrelated footer text that must never be treated as a biography.</p></footer>"
+    )
+    person = scraper.parse_page(html, url, "person")
+    assert person["name"] == "Paul Wolf"
+    assert person["url"] == url
+    assert person["description"] is None
+    with pytest.raises(ValueError, match="Required selector 'main h1'"):
+        scraper.parse_page(html.replace("<h1>Paul Wolf</h1>", ""), url, "person")
+
+
 @pytest.mark.parametrize("biography", ["", " \n ", "<p>&nbsp;</p>"])
 def test_badische_landesbuehne_profiles_without_biographies(biography: str) -> None:
     scraper = ConfigurableScraper(load_config("badische-landesbuehne"))

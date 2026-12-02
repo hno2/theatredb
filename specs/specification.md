@@ -12,8 +12,10 @@ administrative tools for imports, review, and data maintenance.
   Production details link back using the theatre name alone, show description
   and cast together, and preview up to five related productions per group (same
   text, theatre, or director). The same-text list expands when more are available.
-  Text credits sit under the title unless grouped with the same person's roles
-  in the cast list. Related rows open
+  Cast credits are grouped by task, with linked people on one line and character
+  names in parentheses. Character names shared by everyone in a multi-person
+  task group are omitted. Text credits sit under the title unless included
+  with that person in the cast list. Related rows open
   individual productions; separate links open the theatre or director’s
   production list. The same-text and same-director cards include premiere
   counts and charts below their lists, with production titles on hover.
@@ -66,6 +68,10 @@ administrative tools for imports, review, and data maintenance.
   observations do not rewrite entities or credits; newer snapshots still
   advance observation timestamps. Embedded NULs are removed from text values
   with warnings, but NULs in source IDs reject the import.
+- Production character names `Spiel`, `Ensemble`, `diverse Rollen`,
+  `verschiedene`, `verschiedene Rollen`, and `Hauptrolle` are stored as empty
+  (case-insensitive, ignoring surrounding whitespace). Task names and raw source
+  observations remain unchanged. Existing character labels are backfilled.
 - Theapolis intentionally merges people with exactly matching names,
   including records from earlier imports, unless the group has several distinct
   Theapolis profiles. This can merge different people who share a name. Texts
