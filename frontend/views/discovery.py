@@ -3,6 +3,7 @@ import streamlit as st
 from backend.config import DISCOVERY_KINDS
 from backend.entity_management import catalog_page, verified_organization_filter
 from backend.models import Production
+from frontend.management.filters import reset_filters
 from frontend.views.helpers import entity_link, theatre_city
 from frontend.views.organization import render_production_card
 from frontend.views.settings import verified_only
@@ -72,9 +73,17 @@ def render_discovery(initial_kind: str = "organization") -> None:
             )
         else:
             st.info(
-                "Keine Einträge gefunden. Versuche einen anderen Suchbegriff."
+                "Keine passenden Einträge. Setze die Filter zurück, um die Suche zu erweitern."
                 if query
-                else "Noch keine Einträge erfasst."
+                else "Noch keine Einträge erfasst. Schau später wieder vorbei."
+            )
+        if query or only_verified:
+            st.button(
+                "Filter zurücksetzen",
+                key=f"discovery_reset_{kind}",
+                icon=":material/clear:",
+                on_click=reset_filters,
+                args=({f"discovery_search_{kind}": "", **({"verified_only": False} if only_verified else {})},),
             )
     for entry in entries:
         if kind == "production":
