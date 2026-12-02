@@ -680,8 +680,17 @@ def render_organization(data: dict) -> None:
     st.space("small")
     render_location(data)
     st.divider()
+    season_years = {
+        row["season_start_year"]
+        for row in [*(data.get("season_people") or []), *(data.get("season_productions") or [])]
+    }
     production_tab, season_tab, house_tab, source_tab = st.tabs(
-        ["Produktionen", "Spielzeiten", "Spielstätten & Menschen", "Quellen & Nachweise"]
+        [
+            f"Produktionen :grey-badge[{len(productions)}]",
+            f"Spielzeiten :grey-badge[{len(season_years)}]",
+            "Spielstätten & Menschen",
+            f"Quellen & Nachweise :grey-badge[{len(sources)}]",
+        ]
     )
     with production_tab:
         render_production_list(productions, str(data["id"]))
@@ -718,8 +727,8 @@ def render_quality_summary(data: dict) -> None:
 
 def render_house(data: dict) -> None:
     """Show recorded venues and memberships without claiming current employment."""
-    st.subheader("Spielstätten")
     venues = data.get("venues") or []
+    st.subheader(f"Spielstätten :grey-badge[{sum(len(venue) for venue in venues)}]")
     if not venues:
         st.info("Noch keine Spielstätten hinterlegt.")
     for venue in venues:
@@ -727,9 +736,10 @@ def render_house(data: dict) -> None:
             with st.container(border=True):
                 st.text(name)
                 st.caption(f"Plätze: {seats}" if seats else "Platzzahl nicht hinterlegt")
-    st.subheader("Menschen am Theater")
-    st.caption("Erfasste Zugehörigkeiten, keine vollständige oder automatisch aktuelle Ensembleliste.")
     memberships = data.get("memberships") or []
+    people = {person["id"] for membership in memberships if (person := membership.get("person") or {}).get("id")}
+    st.subheader(f"Menschen am Theater :grey-badge[{len(people)}]")
+    st.caption("Erfasste Zugehörigkeiten, keine vollständige oder automatisch aktuelle Ensembleliste.")
     if not memberships:
         st.info("Noch keine Zugehörigkeiten hinterlegt.")
     for membership in memberships:
@@ -752,16 +762,16 @@ def render_seasons(data: dict) -> None:
         key=f"public_season_{data['id']}",
     )
     st.caption("Nur ausdrücklich erfasste Einträge; keine vollständige Spielplan- oder Ensembleliste.")
-    st.subheader("Produktionen")
     season_productions = [row for row in productions if row["season_start_year"] == year]
+    st.subheader(f"Produktionen :grey-badge[{len(season_productions)}]")
     if not season_productions:
         st.info("Keine Produktionen für diese Spielzeit erfasst.")
     for row in season_productions:
         entity_link(row["name"], "production", row["production_id"])
         label = "Premiere" if row["kind"] == "premiere" else "Wiederaufnahme"
         st.caption(f"{label} · {date.fromisoformat(row['date']):%d.%m.%Y}" if row["date"] else label)
-    st.subheader("Ensemble & Leitung")
     season_people = [row for row in people if row["season_start_year"] == year]
+    st.subheader(f"Ensemble & Leitung :grey-badge[{len(season_people)}]")
     if not season_people:
         st.info("Keine Personen für diese Spielzeit erfasst.")
     for row in season_people:

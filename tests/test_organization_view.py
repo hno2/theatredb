@@ -136,6 +136,12 @@ def test_profile_has_map_address_and_readable_sources(profile: ProfileFixture) -
     assert not app.exception
     assert app.title[0].value == "Bühne & Haus"
     assert [metric.value for metric in app.metric] == ["4", "2", "1"]
+    assert [tab.label for tab in app.tabs] == [
+        "Produktionen :grey-badge[4]",
+        "Spielzeiten :grey-badge[0]",
+        "Spielstätten & Menschen",
+        "Quellen & Nachweise :grey-badge[1]",
+    ]
     assert len(app.get("deck_gl_json_chart")) == 1
     text = [element.value for element in app.text]
     assert "Theaterstraße 1" in text
@@ -161,6 +167,20 @@ def test_theatre_production_tags_are_pills_and_filterable(profile: ProfileFixtur
     tags.set_value(["Drama"]).run()
     assert not app.exception
     assert [call.args[2] for call in links.call_args_list] == ["new"]
+
+
+def test_season_tab_counts_distinct_recorded_years(profile: ProfileFixture) -> None:
+    app, data, _ = profile
+    data["season_people"] = [
+        {"season_start_year": 2025, "person_id": "p1", "name": "Alex", "ensemble": True, "functions": []},
+        {"season_start_year": 2024, "person_id": "p2", "name": "Bea", "ensemble": True, "functions": []},
+    ]
+    data["season_productions"] = [
+        {"season_start_year": 2025, "production_id": "p", "name": "Stück", "kind": "premiere", "date": None}
+    ]
+    app.run()
+    assert not app.exception
+    assert app.tabs[1].label == "Spielzeiten :grey-badge[2]"
 
 
 def test_theatre_filters_use_shared_panel_and_reset(profile: ProfileFixture) -> None:
@@ -403,6 +423,8 @@ def test_theatre_shows_venues_memberships_and_credit_summary(profile: ProfileFix
     assert "Platzzahl nicht hinterlegt" in captions
     assert "Beginn: 02.01.2020 · Ende: 04.03.2025" in captions
     assert "Regie: **Alex**" in [element.value for element in app.markdown]
+    assert "Spielstätten :grey-badge[2]" in [item.value for item in app.subheader]
+    assert "Menschen am Theater :grey-badge[1]" in [item.value for item in app.subheader]
     assert any(call.args == ("Alex", "person", "director") for call in links.call_args_list)
     assert any("ohne verknüpfte Person" in element.value for element in app.warning)
     assert any("Ungültiges Datum" in element.value for element in app.warning)

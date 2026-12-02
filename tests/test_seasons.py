@@ -156,9 +156,17 @@ render_seasons(st.session_state.profile)
     app.session_state.profile = {"id": str(house), "season_people": people, "season_productions": productions}
     app.run()
     assert not app.exception
+    assert [item.value for item in app.subheader] == [
+        "Produktionen :grey-badge[1]",
+        "Ensemble & Leitung :grey-badge[0]",
+    ]
     assert any("Wiederaufnahme" in item.value and "01.09.2026" in item.value for item in app.caption)
     app.selectbox[0].select("2025/26").run()
     assert not app.exception
+    assert [item.value for item in app.subheader] == [
+        "Produktionen :grey-badge[0]",
+        "Ensemble & Leitung :grey-badge[1]",
+    ]
     assert any("Intendanz" in item.value for item in app.caption)
 
 
