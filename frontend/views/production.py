@@ -345,8 +345,10 @@ def render_production(data: dict) -> None:
         st.subheader("Kritiken")
         for critic in critics:
             st.markdown(critic)
-    with st.expander("Technische Angaben"):
-        render_orif_download(next(iter(orif_documents([data])), None), data["name"], str(data["id"]))
-        st.json(data)
+    details = st.expander("Technische Angaben", key=f"production_technical_{data['id']}", on_change="rerun")
+    if details.open:
+        with details:
+            render_orif_download(next(iter(orif_documents([data])), None), data["name"], str(data["id"]))
+            st.json(data)
     if sources:
         render_sources(sources, compact=True)
