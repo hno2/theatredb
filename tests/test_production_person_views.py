@@ -158,6 +158,11 @@ def test_production_profile_shows_theatre_navigation_facts_and_cast_without_tabs
     assert "?kind=production&amp;id=away" not in html
     assert "?kind=production&amp;id=no-cast" in html
     assert "?kind=person&amp;id=alice" in html
+    assert not app.json
+    assert not app.get("download_button")
+    app.session_state["production_technical_current"] = True
+    app.run()
+    assert not app.exception
     assert json.loads(app.json[0].value) == current
     assert app.get("download_button")[0].proto.label == "Open Repertoire (ORIF) herunterladen"
 
@@ -381,11 +386,9 @@ def test_person_profile_has_linked_collaborations_and_biography(credits) -> None
         "Zusammenarbeit :grey-badge[2]",
         "Quellen & Nachweise :grey-badge[0]",
     ]
-    assert "Mit Theatern :grey-badge[2]" in [item.value for item in app.subheader]
-    assert "Mit Personen :grey-badge[2]" in [item.value for item in app.subheader]
+    assert "Mit Theatern :grey-badge[2]" not in [item.value for item in app.subheader]
     assert "Schauspiel · Regie · Eigene Rolle · Österreich" in [item.value for item in app.caption]
     assert any(element.value == "Geboren: 02.03.1980" for element in app.caption)
-    assert sum("Gemeinsame Produktionen: :grey-badge[2]" in element.value for element in app.caption) == 2
     cards = [
         element.proto.body for element in app.get("html") if '<article class="production-card">' in element.proto.body
     ]
@@ -396,6 +399,15 @@ def test_person_profile_has_linked_collaborations_and_biography(credits) -> None
     assert "Premiere: 03.01.2026" in current_card
     assert all(value not in current_card for value in ("90 Minuten", "Vorlage", "Schauspiel", "Musik", "Kritik"))
     assert any("<span>Drama</span>" in element.proto.body for element in app.get("html"))
+    app.session_state["person_tabs_alice"] = "Zusammenarbeit :grey-badge[2]"
+    app.run()
+    assert not app.exception
+    assert "Mit Theatern :grey-badge[2]" in [item.value for item in app.subheader]
+    assert "Mit Personen :grey-badge[2]" in [item.value for item in app.subheader]
+    assert sum("Gemeinsame Produktionen: :grey-badge[2]" in element.value for element in app.caption) == 2
+    app.session_state["collaboration_alice_person_bob"] = True
+    app.run()
+    assert not app.exception
     html = "\n".join(element.value for element in app.markdown)
     assert "?kind=person&amp;id=bob" in html
     assert "?kind=person&amp;id=alice" not in html
@@ -435,6 +447,35 @@ def test_person_productions_search_filter_sort_and_keep_missing_dates_last(credi
     assert not app.exception
 
 
+def test_person_collaborations_are_lazy_and_paged(credits) -> None:
+    current, _, _, fetch = credits
+    fetch.return_value = [
+        {
+            **current,
+            "id": f"production-{index}",
+            "organization": {"id": f"theatre-{index}", "name": f"Theatre {index:02}"},
+            "memberships": [{"person": {"id": f"collaborator-{index}", "name": f"Person {index:02}"}}],
+        }
+        for index in range(30)
+    ]
+    app = AppTest.from_string(PERSON_SCRIPT)
+    app.session_state.profile = {"id": "alice", "name": "Alex"}
+    app.run()
+    assert not app.exception
+    assert "collaborator-" not in "\n".join(element.value for element in app.markdown)
+    app.session_state["person_tabs_alice"] = "Zusammenarbeit :grey-badge[30]"
+    app.run()
+    assert not app.exception
+    html = "\n".join(element.value for element in app.markdown)
+    assert "id=collaborator-0" in html
+    assert "id=collaborator-12" not in html
+    app.pagination(key="collaborations_alice_person").set_value(2).run()
+    assert not app.exception
+    html = "\n".join(element.value for element in app.markdown)
+    assert "id=collaborator-12" in html
+    assert "id=collaborator-0" not in html
+
+
 @pytest.mark.parametrize("tags", [None, ["Drama"]])
 def test_card_actions_share_last_row_with_content_or_tags(monkeypatch, tags) -> None:
     def actions(production_id: str) -> None:
@@ -465,10 +506,13 @@ def test_empty_person_profile(credits) -> None:
     assert not app.exception
     assert not app.metric
     assert [tab.label for tab in app.tabs][:2] == ["Produktionen :grey-badge[0]", "Zusammenarbeit :grey-badge[0]"]
-    assert "Mit Theatern :grey-badge[0]" in [item.value for item in app.subheader]
-    assert "Mit Personen :grey-badge[0]" in [item.value for item in app.subheader]
     assert any("keine Produktionen" in element.value for element in app.info)
     assert any("Ungültiges Datum" in element.value for element in app.warning)
+    app.session_state["person_tabs_alice"] = "Zusammenarbeit :grey-badge[0]"
+    app.run()
+    assert not app.exception
+    assert "Mit Theatern :grey-badge[0]" in [item.value for item in app.subheader]
+    assert "Mit Personen :grey-badge[0]" in [item.value for item in app.subheader]
 
 
 def test_people_productions_query_is_scoped_distinct_and_detached(monkeypatch) -> None:

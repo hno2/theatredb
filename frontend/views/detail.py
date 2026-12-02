@@ -46,7 +46,7 @@ if params.get("id"):
             data = (
                 load_organization_profile(params["id"], verified_only=verified_only())
                 if kind == "organization"
-                else get_entity_graph(model, params["id"])
+                else get_entity_graph(model, params["id"], max_depth=1 if kind == "person" else 3)
             )
         except ValueError:
             if kind == "production":

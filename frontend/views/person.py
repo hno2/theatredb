@@ -69,39 +69,64 @@ def render_person(data: dict) -> None:
             f"Produktionen :grey-badge[{len(productions)}]",
             f"Zusammenarbeit :grey-badge[{len(theatres)}]",
             f"Quellen & Nachweise :grey-badge[{len(data.get('sources') or [])}]",
-        ]
+        ],
+        key=f"person_tabs_{data['id']}",
+        on_change="rerun",
     )
-    with production_tab:
-        st.subheader("Produktionen")
-        if not productions:
-            st.info("Für diese Person sind noch keine Produktionen erfasst.")
-        else:
-            ordered, page_key = filter_and_sort_productions(
-                productions,
-                f"person_{data['id']}",
-                empty_message="Keine passenden Produktionen. Setze die Filter zurück, um alle Produktionen zu sehen.",
-            )
-            page = st.pagination((len(ordered) + 11) // 12, key=page_key) if len(ordered) > 12 else 1
-            for production in ordered[(page - 1) * 12 : page * 12]:
-                render_production_card(production, person_profile=True)
-    with collaboration_tab:
-        st.caption("Gezählt werden unterschiedliche erfasste Produktionen, unabhängig von der Anzahl der Rollen.")
-        for heading, kind, groups in (("Mit Theatern", "organization", theatres), ("Mit Personen", "person", people)):
-            st.subheader(f"{heading} :grey-badge[{len(groups)}]")
-            if not groups:
-                st.info("Noch keine gemeinsamen Produktionen erfasst.")
-            for entity_id, group in sorted(
-                groups.items(), key=lambda item: (-len(item[1]["productions"]), item[1]["name"])
-            ):
-                with st.container(border=True):
-                    entity_link(group["name"], kind, entity_id)
-                    st.caption(f"Gemeinsame Produktionen: :grey-badge[{len(group['productions'])}]")
-                    with st.expander("Produktionen anzeigen"):
+    if production_tab.open:
+        with production_tab:
+            _render_productions(productions, str(data["id"]))
+    if collaboration_tab.open:
+        with collaboration_tab:
+            _render_collaborations(theatres, people, str(data["id"]))
+    if source_tab.open:
+        with source_tab:
+            render_sources(data.get("sources") or [])
+    details = st.expander("Technische Angaben", key=f"person_technical_{data['id']}", on_change="rerun")
+    if details.open:
+        with details:
+            st.caption("Interne Kennung dieses Eintrags")
+            st.code(str(data["id"]), language=None)
+            render_orif_download(orif_documents(productions), data["name"], str(data["id"]))
+
+
+def _render_productions(productions: list[dict], person_id: str) -> None:
+    st.subheader("Produktionen")
+    if not productions:
+        st.info("Für diese Person sind noch keine Produktionen erfasst.")
+    else:
+        ordered, page_key = filter_and_sort_productions(
+            productions,
+            f"person_{person_id}",
+            empty_message="Keine passenden Produktionen. Setze die Filter zurück, um alle Produktionen zu sehen.",
+        )
+        page = st.pagination((len(ordered) + 11) // 12, key=page_key) if len(ordered) > 12 else 1
+        for production in ordered[(page - 1) * 12 : page * 12]:
+            render_production_card(production, person_profile=True)
+
+
+def _render_collaborations(theatres: dict[str, dict], people: dict[str, dict], person_id: str) -> None:
+    st.caption("Gezählt werden unterschiedliche erfasste Produktionen, unabhängig von der Anzahl der Rollen.")
+    for heading, kind, groups in (("Mit Theatern", "organization", theatres), ("Mit Personen", "person", people)):
+        st.subheader(f"{heading} :grey-badge[{len(groups)}]")
+        if not groups:
+            st.info("Noch keine gemeinsamen Produktionen erfasst.")
+        ordered = sorted(groups.items(), key=lambda item: (-len(item[1]["productions"]), item[1]["name"]))
+        page = (
+            st.pagination((len(ordered) + 11) // 12, key=f"collaborations_{person_id}_{kind}")
+            if len(ordered) > 12
+            else 1
+        )
+        for entity_id, group in ordered[(page - 1) * 12 : page * 12]:
+            with st.container(border=True):
+                entity_link(group["name"], kind, entity_id)
+                st.caption(f"Gemeinsame Produktionen: :grey-badge[{len(group['productions'])}]")
+                details = st.expander(
+                    "Produktionen anzeigen",
+                    key=f"collaboration_{person_id}_{kind}_{entity_id}",
+                    on_change="rerun",
+                )
+                if details.open:
+                    with details:
                         for production in group["productions"]:
                             entity_link(production["name"], "production", production["id"])
-    with source_tab:
-        render_sources(data.get("sources") or [])
-    with st.expander("Technische Angaben"):
-        st.caption("Interne Kennung dieses Eintrags")
-        st.code(str(data["id"]), language=None)
-        render_orif_download(orif_documents(productions), data["name"], str(data["id"]))
