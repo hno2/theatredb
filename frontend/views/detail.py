@@ -3,8 +3,8 @@ from urllib.parse import urlencode
 import streamlit as st
 
 from backend.config import DISCOVERY_KINDS
-from backend.entity_management import get_entity_graph, get_production_taxonomy
 from backend.models import Text
+from frontend.public_data import get_entity_graph, get_production_taxonomy
 from frontend.views.catalog import CATALOG_ROUTES, CATALOGS
 from frontend.views.discovery import render_discovery
 from frontend.views.organization import load_organization_profile, render_organization

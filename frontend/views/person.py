@@ -1,7 +1,7 @@
 import streamlit as st
 
-from backend.entity_management import get_people_productions
 from backend.orif import orif_documents
+from frontend.public_data import get_people_productions
 from frontend.views.helpers import (
     entity_link,
     production_people,

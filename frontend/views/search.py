@@ -4,8 +4,8 @@ from urllib.parse import urlencode
 
 import streamlit as st
 
-from backend.entity_management import catalog_page
 from backend.search import SearchError, catalog_search_params, parse_search
+from frontend.public_data import catalog_page
 from frontend.views.catalog import CATALOG_ROUTES, CATALOGS, _render_entries
 
 
@@ -29,7 +29,9 @@ def render_search() -> None:
         return
     try:
         parse_search(query)
-        groups = {kind: catalog_page(model, query, [], limit=6, relevance=True) for kind, (model, *_) in CATALOGS.items()}
+        groups = {
+            kind: catalog_page(model, query, [], limit=6, relevance=True) for kind, (model, *_) in CATALOGS.items()
+        }
     except SearchError as error:
         st.error(str(error))
         return
