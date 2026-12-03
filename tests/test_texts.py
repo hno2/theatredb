@@ -360,7 +360,7 @@ def test_migration_backfills_titles_languages_relations_and_source_authors(tmp_p
             sql("INSERT INTO textcontribution (id,text_id,person_id,role) VALUES (:id,:text,:person,'source author')"),
             {"id": uuid.uuid4().hex, "text": first, "person": person},
         )
-        command.upgrade(config, "head")
+        command.upgrade(config, "0023")
         assert "language" not in {column["name"] for column in inspect(connection).get_columns("text")}
     with Session(engine) as migrated:
         assert len(migrated.exec(select(Text)).all()) == 3

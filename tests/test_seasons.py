@@ -3,7 +3,7 @@ from uuid import UUID
 
 import pytest
 from alembic import command
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect
 from sqlmodel import Session, SQLModel, create_engine, select
 from streamlit.testing.v1 import AppTest
 
@@ -254,11 +254,9 @@ def test_organization_tabs_bulk_add_and_remove(seasons):
 def test_migration_creates_season_tables():
     engine = create_engine("sqlite://")
     with engine.begin() as connection:
-        for table in ("organization", "person", "production"):
-            connection.execute(text(f"CREATE TABLE {table} (id CHAR(32) PRIMARY KEY)"))
         migration = user_management.alembic_config(connection)
-        command.stamp(migration, "0018")
-        command.upgrade(migration, "head")
+        command.upgrade(migration, "0018")
+        command.upgrade(migration, "0020")
         assert {"organizationseason", "seasonperson", "seasonproduction"} <= set(inspect(connection).get_table_names())
     engine.dispose()
 

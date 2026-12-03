@@ -224,9 +224,11 @@ def test_ingestion_history_migration_matches_models(tmp_path):
     with engine.begin() as connection:
         config = user_management.alembic_config(connection)
         command.upgrade(config, "2fbde2f2ab45")
-        command.upgrade(config, "head")
+        command.upgrade(config, "0018")
         assert "ingestionrun" in inspect(connection).get_table_names()
-        command.check(config)
+        assert {column["name"] for column in inspect(connection).get_columns("ingestionrun")} == set(
+            SQLModel.metadata.tables["ingestionrun"].columns.keys()
+        )
         command.downgrade(config, "2fbde2f2ab45")
         assert "ingestionrun" not in inspect(connection).get_table_names()
     engine.dispose()

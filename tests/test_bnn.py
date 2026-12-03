@@ -278,18 +278,18 @@ def test_import_is_idempotent_updates_by_id_and_preserves_classification():
 
 def test_critique_migration_preserves_existing_source_and_matches_model(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'migration.db'}")
-    SQLModel.metadata.create_all(
-        engine, tables=[table for table in SQLModel.metadata.sorted_tables if table.name != "critique"]
-    )
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0020")
     with Session(engine) as session:
         session.add(Source(name="Existing"))
         session.commit()
     with engine.begin() as connection:
         config = alembic_config(connection)
-        command.stamp(config, "0020")
-        command.upgrade(config, "head")
-        command.check(config)
+        command.upgrade(config, "f68d712b6aeb")
         assert "critique" in inspect(connection).get_table_names()
+        assert {column["name"] for column in inspect(connection).get_columns("critique")} == set(
+            SQLModel.metadata.tables["critique"].columns.keys()
+        )
         command.downgrade(config, "0020")
         assert "critique" not in inspect(connection).get_table_names()
     with Session(engine) as session:

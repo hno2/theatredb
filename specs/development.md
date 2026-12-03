@@ -112,6 +112,23 @@ uv run --all-groups pytest
 uv run --all-groups prek --all-files
 ```
 
+CI also runs PostgreSQL integration tests against a disposable PostgreSQL 19
+service. SQLite remains useful for fast, isolated tests and its explicit
+fallback paths; it cannot validate PostgreSQL migrations, search or the queue.
+To run those integrations locally, start a disposable PostgreSQL instance,
+set `THEATERDB_DATABASE_URL` to a dedicated empty test database and run:
+
+```bash
+export THEATERDB_TEST_POSTGRES=1
+uv run --all-groups python -m backend.db migrate
+uv run --all-groups pytest
+```
+
+The test user must be allowed to create and drop databases. Migration and
+queue tests create and remove their own databases; search tests use the
+configured database inside rolled-back transactions. Never point tests at a
+production database. Stop and remove the disposable instance afterward.
+
 For responsive UI checks, use viewport widths of 390, 640, 768 and 1280 pixels.
 Catalog filters sit above search; catalog and production content grids reflow
 based on available width. Personal actions on text and production pages stack

@@ -14,6 +14,19 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: theaterdb_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d theaterdb_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - name: Check out repository and PR history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,4 +52,9 @@ jobs:
 
       - name: Run all tests
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: uv run --locked --all-groups pytest
+        env:
+          THEATERDB_TEST_POSTGRES: "1"
+          THEATERDB_DATABASE_URL: postgresql+psycopg://postgres:test@localhost:5432/theaterdb_test
+        run: |
+          uv run --locked --all-groups python -m backend.db migrate
+          uv run --locked --all-groups pytest

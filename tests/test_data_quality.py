@@ -351,7 +351,7 @@ def test_quality_migration_preserves_existing_data_and_audit(monkeypatch) -> Non
             ),
             {"id": audit_id.hex, "entity_id": str(org_id)},
         )
-        command.upgrade(migration, "head")
+        command.upgrade(migration, "0023")
         row = connection.execute(
             text(
                 "SELECT name, address_locality, latitude, longitude, general_verified_at, history_from_season, update_scope "
