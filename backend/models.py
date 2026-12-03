@@ -321,6 +321,8 @@ class SourceMixin:
 class ReconciliationCase(SQLModel, table=True):
     """Persistent proposals for importing records or merging existing duplicates."""
 
+    __table_args__ = (Index("ix_reconciliationcase_status_created_id", "status", "created_at", "id"),)
+
     id: uuid.UUID = Field(default_factory=uuid.uuid7, primary_key=True)
     key: str = Field(unique=True, index=True)
     entity_type: EntityType = Field(index=True)
@@ -684,6 +686,8 @@ class SeasonProduction(SQLModel, table=True):
 
 class Text(SourceMixin, DomainModel, table=True):
     """Represents a text, such as a play, that can be used in productions."""
+
+    __table_args__ = (Index("ix_text_title_id", "title", "id"),)
 
     _entity_type: ClassVar[EntityType] = EntityType.TEXT
     date_fields: ClassVar[tuple[str, ...]] = ("created", "published")

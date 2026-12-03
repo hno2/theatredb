@@ -18,6 +18,11 @@ THEATERDB_DEV_RELOAD=1
 
 Install project dependencies, start PostgreSQL, then start the app:
 
+**Existing PostgreSQL 18 databases must be upgraded first.** Changing the Docker
+image does not upgrade its data files. Follow the
+[major-version upgrade guidance](specs/development.md#postgresql-major-version-upgrade)
+before running these commands against an existing `db_data` directory.
+
 ```bash
 uv sync --all-groups
 docker compose up -d --wait db
