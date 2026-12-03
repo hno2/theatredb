@@ -10,7 +10,14 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from streamlit.proto.Block_pb2 import Block
 from streamlit.testing.v1 import AppTest
 
-from backend.entity_management import catalog_page, catalog_suggestions, catalog_summary, json_field_filter
+from backend import library
+from backend.entity_management import (
+    catalog_page,
+    catalog_suggestions,
+    catalog_summary,
+    get_people_productions,
+    json_field_filter,
+)
 from backend.models import Organization, Person, Production, ProductionMembership, Text, TextContribution, TextTitle
 from backend.taxonomy import backfill_source_tags, set_production_tags, sync_vocabulary
 from backend.user_management import get_session
@@ -846,3 +853,59 @@ render_production_card({
     assert "<summary>Beschreibung</summary>" in card and "<summary>Kritiken</summary>" in card
     assert "<script>" not in card and "<img" not in card
     assert "&lt;script&gt;" in card and "&lt;img" in card
+
+
+@pytest.mark.parametrize(
+    ("tags", "kind"),
+    [
+        ([" Schauspiel "], "play"),
+        (["Operette"], "opera"),
+        (["Musical"], "musical"),
+        (["Konzert"], "concert"),
+        (["Ballett"], "dance"),
+        (["Schauspiel", "Jugendtheater"], "youth"),
+        (["unbekannt"], None),
+        ([], None),
+    ],
+)
+def test_production_card_type_accent(tags, kind):
+    app = AppTest.from_string(
+        f"""
+from frontend.views.organization import render_production_card
+render_production_card({{"id": "test", "name": "Test", "tags": {tags!r}}})
+"""
+    ).run()
+    assert not app.exception
+    html = next(item.proto.body for item in app.get("html") if '<article class="production-card">' in item.proto.body)
+    if kind:
+        assert f'<span class="production-type-{kind}" hidden></span>' in html
+    else:
+        assert '<span class="production-type-' not in html
+
+
+def test_published_card_type_overrides_source_and_is_visible(catalog_db):
+    with get_session() as session:
+        sync_vocabulary(session)
+        production = session.exec(select(Production).where(Production.name == "Hamlet später")).one()
+        person = session.exec(select(Person).where(Person.name == "Z Person")).one()
+        session.add(ProductionMembership(person_id=person.id, production_id=production.id, role_name="actor"))
+        set_production_tags(session, production.id, {"form.oper"}, "editor")
+        session.commit()
+        production_id = str(production.id)
+        person_id = str(person.id)
+        stagings = library.stagings(session, production.text_id)
+    rows, _ = catalog_page(Production, "", [], limit=12)
+    row = next(row for row in rows if row["id"] == production_id)
+    assert "Oper & Operette" in row["card_tags"]
+    assert "Schauspiel" not in row["card_tags"]
+    person_row = next(row for row in get_people_productions([person_id]) if row["id"] == production_id)
+    staging = next(row for row in stagings if str(row["id"]) == production_id)
+    assert person_row["card_tags"] == staging["card_tags"] == row["card_tags"]
+    app = AppTest.from_string(f"""
+from frontend.views.organization import render_production_card
+render_production_card({row!r})
+""").run()
+    assert not app.exception
+    card = _production_cards(app)[0]
+    assert 'class="production-type-opera"' in card
+    assert "<span>Oper &amp; Operette</span>" in card

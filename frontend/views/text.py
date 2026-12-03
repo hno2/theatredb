@@ -113,7 +113,7 @@ def _render_staging(row: dict, text_title: str = "") -> None:
     label = row["premiere"] if row["status"] != "unknown" else _("Date unknown")
     color = STATUS_COLORS[row["status"]][0]
     parts.append(f'<span class="production-card-premiere {color}">{escape(label)}</span></article>')
-    render_production_card_content(str(row["id"]), "".join(parts))
+    render_production_card_content(str(row["id"]), "".join(parts), row.get("card_tags"))
 
 
 def render_stagings(rows: list[dict], *, only_current: bool = False) -> None:

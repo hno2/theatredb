@@ -130,6 +130,18 @@ TEXT_GENRES = {
     "film": "Film",
     "other": "Andere",
 }
+# Priority is deliberate: a young-audience production may also have a form tag.
+PRODUCTION_CARD_COLORS = {
+    "youth": (
+        "#b86a18",
+        ("Kinder & Jugendliche", "Kinder- und Jugendtheater", "Kindertheater", "Jugendtheater", "Jugend"),
+    ),
+    "musical": ("#b14879", ("Musical",)),
+    "opera": ("#873f87", ("Oper & Operette", "Oper/Operette", "Oper", "Operette")),
+    "concert": ("#287c80", ("Konzert & Oratorium", "Konzert/Oratorium", "Konzert", "Oratorium")),
+    "dance": ("#4774a8", ("Tanz", "Ballett", "Ballet", "Tanztheater")),
+    "play": ("#a05542", ("Schauspiel",)),
+}
 ROLE_ALIASES = {alias.casefold(): role for role, (_, aliases, _) in ROLE_CONFIG.items() for alias in (role, *aliases)}
 ROLE_TYPE_PATTERNS = [
     (re.compile(pattern, re.IGNORECASE), role) for role, (_, _, pattern) in ROLE_CONFIG.items() if pattern
@@ -182,6 +194,7 @@ PRODUCTION_FIELD_LABELS = {
     "name": "Titel",
     "premiere": "Premiere",
     "performance_dates": "Vorstellungstermine",
+    "performance_venues": "Spielorte je Vorstellung",
     "description": "Beschreibung",
     "duration": "Dauer (Min.)",
     "suggested_min_age": "Altersempfehlung",

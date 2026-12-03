@@ -23,6 +23,7 @@ from backend.models import (
     Text,
     User,
 )
+from backend.taxonomy import production_card_tags
 from backend.texts import work_family
 
 TARGETS: dict[str, type[Text | Production]] = {"text": Text, "production": Production}
@@ -281,6 +282,7 @@ def stagings(session: Session, text_id: uuid.UUID, *, today: dt.date | None = No
         .outerjoin(Organization, col(Organization.id) == Production.organization_id)
         .where(col(Production.text_id).in_(family))
     ).all()
+    card_tags = production_card_tags(session, [production for production, _ in rows])
     result = []
     for production, organization in rows:
         status, label, start = "unknown", "Datum unbekannt", None
@@ -297,6 +299,7 @@ def stagings(session: Session, text_id: uuid.UUID, *, today: dt.date | None = No
             {
                 "id": production.id,
                 "name": production.name,
+                "card_tags": card_tags[production.id],
                 "theatre": organization.name if organization else None,
                 "city": organization.address_locality if organization else None,
                 "organization_id": organization.id if organization else None,

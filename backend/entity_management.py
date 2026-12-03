@@ -22,7 +22,7 @@ from backend.reconciliation import resolve_id
 from backend.scd2 import add_scd2_event
 from backend.search import SearchModel, configure_search, public_search_filters, public_search_rank
 from backend.seasons import season_entries
-from backend.taxonomy import production_tags
+from backend.taxonomy import production_card_tags, production_tags
 from backend.user_management import get_session
 
 from .models import (
@@ -397,9 +397,11 @@ def get_people_productions(person_ids: list[str]) -> list[dict[str, Any]]:
             )
             .order_by(col(Production.name), col(Production.id))
         ).all()
+        card_tags = production_card_tags(session, productions)
         return [
             {
                 **_snapshot(production),
+                "card_tags": card_tags[production.id],
                 "organization": _public_snapshot(production.organization) if production.organization else None,
                 "memberships": [
                     {**_snapshot(membership), "person": _snapshot(membership.person)}
@@ -519,9 +521,13 @@ def catalog_page(
                 .limit(limit)
                 .offset(offset)
             ).all()
+            card_tags = production_card_tags(session, [row for row in rows if isinstance(row, Production)])
             return [
                 _public_snapshot(row)
-                | {"organization": _public_snapshot(row.organization) if row.organization else None}
+                | {
+                    "organization": _public_snapshot(row.organization) if row.organization else None,
+                    "card_tags": card_tags[row.id],
+                }
                 for row in rows
                 if isinstance(row, Production)
             ], total

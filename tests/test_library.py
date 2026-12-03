@@ -162,7 +162,9 @@ def test_stagings_cover_family_and_label_premieres(session):
                 source_text_id=original.id, derived_text_id=translation.id, relation=LineageRelation.TRANSLATION
             ),
             TextLineage(source_text_id=original.id, derived_text_id=based_on.id, relation=LineageRelation.BASED_ON),
-            Production(name="Soon", text_id=translation.id, organization_id=theatre.id, premiere="2027-01-10"),
+            Production(
+                name="Soon", text_id=translation.id, organization_id=theatre.id, premiere="2027-01-10", tags=["Oper"]
+            ),
             Production(name="Recent", text_id=original.id, premiere="2026-10-01"),
             Production(name="Year", text_id=original.id, premiere="2026"),
             Production(name="Old", text_id=original.id, premiere="2019-03-01"),
@@ -180,6 +182,7 @@ def test_stagings_cover_family_and_label_premieres(session):
         ("Undated", "unknown"),
     ]
     assert rows[0]["theatre"] == "Schauspiel"
+    assert rows[0]["card_tags"] == ["Oper"]
     assert rows[0]["organization_id"] == theatre.id
     assert (rows[0]["latitude"], rows[0]["longitude"]) == (0, 0)
     assert rows[-1]["organization_id"] is None

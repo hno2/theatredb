@@ -406,6 +406,29 @@ def production_tags(session: Session, production_id: uuid.UUID) -> list[dict[str
     ]
 
 
+def production_card_tags(session: Session, productions: Iterable[Production]) -> dict[uuid.UUID, list[str]]:
+    """Use published taxonomy for cards, falling back to source tags before review."""
+    productions = list(productions)
+    assignments: dict[uuid.UUID, list[tuple[ProductionTag, Tag]]] = defaultdict(list)
+    for ids in batched((production.id for production in productions), 500, strict=False):
+        rows = session.exec(
+            select(ProductionTag, Tag)
+            .join(Tag, col(Tag.code) == col(ProductionTag.tag_code))
+            .where(col(ProductionTag.production_id).in_(ids))
+        )
+        for assignment, tag in rows:
+            assignments[assignment.production_id].append((assignment, tag))
+    return {
+        production.id: (
+            [tag.label for assignment, tag in assignments[production.id] if assignment.status == TagStatus.PUBLISHED]
+            + unmapped_source_tags(production.tags or [])
+            if assignments[production.id]
+            else production.tags or []
+        )
+        for production in productions
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     """Maintain the controlled vocabulary and legacy source mapping."""
     from backend.user_management import get_session, init_db  # ruff: ignore[import-outside-top-level]

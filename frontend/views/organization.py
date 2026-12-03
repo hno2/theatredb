@@ -13,7 +13,7 @@ from uuid import UUID
 import pandas as pd
 import streamlit as st
 
-from backend.config import PERFORMER_ROLES, canonical_role, role_label
+from backend.config import PERFORMER_ROLES, PRODUCTION_CARD_COLORS, canonical_role, role_label
 from backend.data_quality import public_summary
 from backend.date_precision import DatePrecision, date_interval, format_date, intervals_overlap
 from backend.date_precision import parse_date as parse_domain_date
@@ -40,12 +40,12 @@ _PRODUCTION_CARD_CSS = """
 <style>
 [class*="st-key-production-card-"] {
     padding: 1rem; height: 100%; box-sizing: border-box; gap: .25rem; justify-content: space-between;
-    border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 2px;
+    border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-left-width: 5px; border-radius: 2px;
 }
 [class*="st-key-production-card-"] button { min-height: 0; padding: 0; line-height: 1; }
 [class*="st-key-production-card-"]:has(.production-card-title a:hover),
 [class*="st-key-production-card-"]:has(.production-card-title a:focus-visible) {
-    border-color: currentColor;
+    border-top-color: currentColor; border-right-color: currentColor; border-bottom-color: currentColor;
 }
 .production-card { position: relative; }
 .production-card-title { display: flex; align-items: start; gap: 1rem; margin-bottom: .75rem; }
@@ -73,6 +73,15 @@ _PRODUCTION_CARD_CSS = """
 .production-card-premiere.green { color: #1d5c4a; background: #1d5c4a20; }
 </style>
 """
+
+_PRODUCTION_CARD_CSS += (
+    "<style>"
+    + "".join(
+        f'[class*="st-key-production-card-"]:has(.production-type-{kind}) {{ border-left-color: {color}; }}'
+        for kind, (color, _) in PRODUCTION_CARD_COLORS.items()
+    )
+    + "</style>"
+)
 
 
 THEATRE_PRODUCTION_SORTS = {"premiere": ("Premiere", True), "name": ("Titel", False)}
@@ -290,10 +299,26 @@ def production_card_heading(label: str, production_id: str) -> str:
     )
 
 
-def render_production_card_content(production_id: str, content: str, tags: list[str] | None = None) -> None:
+def render_production_card_content(
+    production_id: str, content: str, tags: list[str] | None = None, *, card_tags: list[str] | None = None
+) -> None:
     """Share card styling and personal controls across production previews."""
+    normalized = {" ".join(tag.casefold().split()) for tag in (card_tags if card_tags is not None else tags or [])}
+    kind = next(
+        (
+            kind
+            for kind, (_, aliases) in PRODUCTION_CARD_COLORS.items()
+            if normalized.intersection(a.casefold() for a in aliases)
+        ),
+        None,
+    )
+    if kind and card_tags is not None:
+        aliases = {alias.casefold() for alias in PRODUCTION_CARD_COLORS[kind][1]}
+        if not any(" ".join(tag.casefold().split()) in aliases for tag in tags or []):
+            tags = [*(tags or []), next(tag for tag in card_tags if " ".join(tag.casefold().split()) in aliases)]
     with st.container(key=f"production-card-{production_id}"):
-        st.html(_PRODUCTION_CARD_CSS + content)
+        marker = f'<span class="production-type-{kind}" hidden></span>' if kind else ""
+        st.html(_PRODUCTION_CARD_CSS + content + marker)
         with st.container(
             horizontal=True, vertical_alignment="center", horizontal_alignment="left" if tags else "right"
         ):
@@ -322,7 +347,9 @@ def render_production_card(production: dict, *, compact: bool = False, show_orga
         reviews = "".join(f'<p class="production-card-copy">{escape(critic)}</p>' for critic in critics)
         parts.append(f"<details><summary>Kritiken</summary>{reviews}</details>")
     parts.append("</article>")
-    render_production_card_content(str(production["id"]), "".join(parts), production.get("tags"))
+    render_production_card_content(
+        str(production["id"]), "".join(parts), production.get("tags"), card_tags=production.get("card_tags")
+    )
 
 
 def _production_summary_html(production: dict) -> list[str]:
