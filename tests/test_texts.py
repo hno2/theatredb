@@ -219,6 +219,19 @@ def test_authors_disambiguate_families_or_open_one_review_case(session):
         ("Ein Sommernachtstraum", "Sommernachtstraum"),
         ("Die Möwe", "Möwe"),
         ("Die Möwe", "Mowe"),
+        ("Der Sturm", "Sturm!"),
+        ("Die Lücke", "Luecke"),
+        ("DIE.LÜ-CKE.;!*", "lu ecke!"),
+        ("Die Äpfel", "Aepfel.*"),
+        ("Das Öl", "Oel;!"),
+        ("Die Straße", "Strasse!*"),
+        ("Die Strasse", "Straße!"),
+        ('"Der Sturm"', "Sturm!"),
+        ("„Die Lücke“", "“Luecke!”"),
+        ("»Die Straße«", '"Strasse!"'),
+        ("«Die Straße»", "„Strasse!“"),
+        ("\u201aDie Lücke\u2018", "'Luecke!*'"),
+        ("\u2018Die Straße\u2019", "“STRASSE!”"),
         ("A Summernights Dream", "The summernights dream"),
         ("The Summernights Dream", "summernights dream"),
         ("Ein Sommer-Nachts Traum", "Sommernachtstraum"),
@@ -235,9 +248,12 @@ def test_greedy_title_matching_reuses_author_and_preserves_titles(session, origi
 
 
 @pytest.mark.parametrize("authors", [[], ["Other Author"], ["Author", "Coauthor"]])
-def test_greedy_title_matching_requires_complete_nonempty_author_set(session, authors):
-    first = resolve_text(session, "Ein Sommernachtstraum", ["Author"])
-    other = resolve_text(session, "Sommernachtstraum", authors)
+@pytest.mark.parametrize(
+    ("original", "variant"), [("Ein Sommernachtstraum", "Sommernachtstraum"), ("Die Lücke", "Luecke!*")]
+)
+def test_greedy_title_matching_requires_complete_nonempty_author_set(session, authors, original, variant):
+    first = resolve_text(session, original, ["Author"])
+    other = resolve_text(session, variant, authors)
     assert isinstance(first, Text) and isinstance(other, Text)
     assert first.id != other.id
 

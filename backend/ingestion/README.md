@@ -327,6 +327,9 @@ metadata starts from the linked text's title, not the production display title.
 Shared title matching also ignores a leading German/English article, case,
 accents, punctuation, and spaces: `Ein Sommernachtstraum` matches
 `Sommer-Nachts Traum`, and `A Summernights Dream` matches `The Summernights Dream`.
+German umlauts also match `ae/oe/ue` spellings, and `ß` matches `ss`;
+articles and punctuation combine with this rule (`Die Lücke` matches `Luecke.;!*`).
+German/English quotation marks are ignored for matching too; stored titles stay intact.
 These broader matches require identical, complete, non-empty author identities.
 Title variants are retained; stored display titles do not have their articles stripped.
 The same rules apply to publisher imports and Theapolis text consolidation.

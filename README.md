@@ -83,7 +83,10 @@ texts, and valid people remain; deletion history is retained.
 Theatre JSON and publisher imports share title matching that ignores leading
 German/English articles, case, accents, punctuation, and spaces. For example,
 `Ein Sommernachtstraum` matches `Sommer-Nachts Traum`, and `A Summernights Dream`
-matches `The Summernights Dream`. Broader matches require identical, complete,
+matches `The Summernights Dream`. German umlauts also match `ae/oe/ue` spellings,
+and `ß` matches `ss`: `Der Sturm` matches `Sturm!`, and `Die Lücke` matches `Luecke`.
+German/English quotation marks are ignored for matching; stored spellings stay intact.
+Broader matches require identical, complete,
 non-empty author identities; stored display titles and title variants are retained.
 
 Preview equivalent-title duplicates already in the database:

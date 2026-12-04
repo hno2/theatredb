@@ -15,13 +15,14 @@ _ARTICLE = re.compile(r"^(?:der|die|das|den|dem|des|ein|eine|einen|einem|einer|e
 
 
 def text_title_key(title: str) -> str:
-    """Ignore a leading German/English article, case, accents, punctuation and spacing."""
+    """Ignore articles, case, accents, punctuation and spacing; fold umlaut spellings."""
     title = unicodedata.normalize("NFKC", title).casefold()
     title = " ".join(re.sub(r"[^\w\s]", " ", title).split())
     title = _ARTICLE.sub("", title, count=1)
-    return "".join(
+    title = "".join(
         char for char in unicodedata.normalize("NFKD", title) if not char.isspace() and not unicodedata.combining(char)
     )
+    return title.replace("ae", "a").replace("oe", "o").replace("ue", "u")
 
 
 def text_author_ids(session: Session, text_ids: set[uuid.UUID] | None = None) -> dict[uuid.UUID, set[uuid.UUID]]:

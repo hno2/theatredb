@@ -82,18 +82,27 @@ def test_shared_staging_year_survives_upload(db, theatre) -> None:
     assert production.premiere_precision == "year"
 
 
-def test_json_uploads_reuse_greedy_text_titles_with_same_author(db, theatre) -> None:
-    for index, title in enumerate(("Ein Sommernachtstraum", "Sommer-Nachts Traum")):
+@pytest.mark.parametrize(
+    "titles",
+    [
+        ("Ein Sommernachtstraum", "Sommer-Nachts Traum"),
+        ("Der Sturm", "Sturm!"),
+        ("Die Lücke", "Luecke.;!*"),
+    ],
+)
+def test_json_uploads_reuse_greedy_text_titles_with_same_author(db, theatre, titles) -> None:
+    for index, title in enumerate(titles):
         upload(
             theatre,
             {
-                "title": f"Production {index}",
+                "title": ("North staging", "South edition")[index],
                 "url": f"https://theatre.example/title-{index}",
                 "author": "William Shakespeare",
                 "text": {"title": title, "authors": ["William Shakespeare"]},
             },
         )
     assert len(rows(db, Text)) == 1
+    assert len(rows(db, Production)) == 2
     assert len({row.text_id for row in rows(db, Production)}) == 1
 
 

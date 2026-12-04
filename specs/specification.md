@@ -103,7 +103,10 @@ administrative tools for imports, review, and data maintenance.
   establish a match.
 - Shared text matching in theatre JSON, publisher, and Theapolis imports ignores
   leading German/English articles (`der/die/das`, inflected forms of `ein`,
-  `a/an/the`), case, accents, punctuation, and whitespace. Broader title equivalence
+  `a/an/the`), case, accents, punctuation (including German/English quotation
+  marks), and whitespace. German umlauts match
+  `ae/oe/ue` spellings, and `ß` matches `ss`, including in combination with article
+  and punctuation normalization. Broader title equivalence
   requires identical, complete, non-empty author identities. Display titles remain
   intact and attested variants are retained. `python -m backend.db normalize-texts`
   previews equivalent-title duplicates; `--apply` atomically merges compatible

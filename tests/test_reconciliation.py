@@ -787,15 +787,25 @@ def test_bulk_people_skips_conflicting_metadata_and_source_ids(db, source) -> No
     assert count(db, Person) == 4
 
 
-def test_bulk_text_cli_is_read_only_until_apply_and_keeps_authors_and_titles(db, source, capsys) -> None:
+@pytest.mark.parametrize(
+    ("original", "variant"),
+    [
+        ("Ein Sommernachtstraum", "Sommer-Nachts Traum"),
+        ("Der Sturm", "Sturm!"),
+        ("Die Lücke", "LU ECKE.;!*"),
+    ],
+)
+def test_bulk_text_cli_is_read_only_until_apply_and_keeps_authors_and_titles(
+    db, source, capsys, original, variant
+) -> None:
     author, other_author, first, second, unrelated, anonymous, production = save(
         db,
         Person(name="Author"),
         Person(name="Other Author"),
-        Text(title="Ein Sommernachtstraum"),
-        Text(title="Sommer-Nachts Traum"),
-        Text(title="Sommernachtstraum"),
-        Text(title="Ein Sommernachtstraum"),
+        Text(title=original),
+        Text(title=variant),
+        Text(title=variant),
+        Text(title=original),
         Production(name="Stage"),
     )
     save(
@@ -835,8 +845,8 @@ def test_bulk_text_cli_is_read_only_until_apply_and_keeps_authors_and_titles(db,
         assert session.exec(select(SourceRecord)).one().entity_id == target_id
         assert session.exec(select(EntityRedirect)).one().target_id == target_id
         assert {row.title for row in session.exec(select(TextTitle).where(TextTitle.text_id == target_id))} == {
-            "Ein Sommernachtstraum",
-            "Sommer-Nachts Traum",
+            original,
+            variant,
         }
     assert normalize_texts(apply=True) == {"merged": 0, "groups": [], "skipped": []}
 
