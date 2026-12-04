@@ -4,6 +4,7 @@ import re
 import unicodedata
 import uuid
 from collections import defaultdict
+from itertools import batched
 
 from sqlmodel import Session, col, select
 
@@ -25,23 +26,26 @@ def text_title_key(title: str) -> str:
 
 def text_author_ids(session: Session, text_ids: set[uuid.UUID] | None = None) -> dict[uuid.UUID, set[uuid.UUID]]:
     """Return complete direct author sets, never treating other contributors as authors."""
-    statement = select(TextContribution.text_id, TextContribution.person_id, TextContribution.role)
-    if text_ids is not None:
-        statement = statement.where(col(TextContribution.text_id).in_(text_ids))
     authors: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
-    for text_id, person_id, role in session.exec(statement):
-        if canonical_role(role) == "author":
-            authors[text_id].add(person_id)
+    batches = batched(text_ids, 500, strict=False) if text_ids is not None else (None,)
+    for batch in batches:
+        statement = select(TextContribution.text_id, TextContribution.person_id, TextContribution.role)
+        if batch is not None:
+            statement = statement.where(col(TextContribution.text_id).in_(batch))
+        for text_id, person_id, role in session.exec(statement):
+            if canonical_role(role) == "author":
+                authors[text_id].add(person_id)
     return authors
 
 
 def text_title_keys(session: Session, texts: list[Text]) -> dict[uuid.UUID, set[str]]:
     """Include attested title variants as well as primary titles from bulk imports."""
     keys = {text.id: {text_title_key(text.title)} for text in texts}
-    for text_id, title in session.exec(
-        select(TextTitle.text_id, TextTitle.title).where(col(TextTitle.text_id).in_(keys))
-    ):
-        keys[text_id].add(text_title_key(title))
+    for batch in batched(keys, 500, strict=False):
+        for text_id, title in session.exec(
+            select(TextTitle.text_id, TextTitle.title).where(col(TextTitle.text_id).in_(batch))
+        ):
+            keys[text_id].add(text_title_key(title))
     return keys
 
 

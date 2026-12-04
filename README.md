@@ -101,6 +101,7 @@ uv run python -m backend.db normalize-texts --apply
 The default is read-only. Applying merges is atomic and retains references, title
 variants, source records, redirects, and audit history. Conflicting metadata/source
 IDs, translators/adapters, languages, or source-work lineage are reported and skipped.
+Author/title lookups are batched to stay within database parameter limits on large catalogs.
 Different works by the same author can still have equivalent titles; inspect the dry run.
 
 ### Read-only API

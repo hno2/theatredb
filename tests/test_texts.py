@@ -1,3 +1,4 @@
+import sqlite3
 import uuid
 
 import pytest
@@ -18,6 +19,7 @@ from backend.models import (
     TextTitle,
 )
 from backend.reconciliation import merge_entities, preview_entity_merge
+from backend.text_identity import duplicate_text_groups, text_author_ids, text_title_keys
 from backend.texts import (
     CreditPeople,
     add_lineage,
@@ -265,6 +267,38 @@ def test_greedy_title_matching_uses_attested_title_variants(session):
     add_title(session, first, "Ein Sommernachtstraum")
     again = resolve_text(session, "Sommer-Nachts Traum", ["Author"])
     assert isinstance(again, Text) and again.id == first.id
+
+
+def test_text_identity_queries_stay_within_database_parameter_limits(session):
+    texts = [Text(id=uuid.UUID(int=index), title=f"Work {index}") for index in range(1, 1003)]
+    first, last = texts[0], texts[-1]
+    first.title, last.title = "The Dream", "Dream"
+    author, translator = Person(name="Author"), Person(name="Translator")
+    session.add_all([first, last, author, translator])
+    session.flush()
+    session.add_all(
+        [
+            TextContribution(text_id=first.id, person_id=author.id, role="Autor"),
+            TextContribution(text_id=last.id, person_id=author.id, role="author"),
+            TextContribution(text_id=first.id, person_id=translator.id, role="translator"),
+        ]
+    )
+    add_title(session, first, "Ein Traum")
+    add_title(session, last, "Traum")
+    session.flush()
+    connection = session.connection().connection.driver_connection
+    assert isinstance(connection, sqlite3.Connection)
+    original_limit = connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    try:
+        assert duplicate_text_groups(session, texts) == [{first.id, last.id}]
+        keys = text_title_keys(session, texts)
+        assert len(keys) == len(texts)
+        assert keys[first.id] == keys[last.id] == {"dream", "traum"}
+        assert text_author_ids(session) == {first.id: {author.id}, last.id: {author.id}}
+        assert text_author_ids(session, set()) == {}
+        assert text_title_keys(session, []) == {}
+    finally:
+        connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, original_limit)
 
 
 @pytest.mark.parametrize(
