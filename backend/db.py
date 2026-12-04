@@ -1,6 +1,7 @@
 """Database maintenance: apply migrations, create revisions, show status or fully reset the database."""
 
 import argparse
+import json
 import sys
 
 from alembic import command
@@ -15,6 +16,20 @@ from backend import user_management
 def _migrate(_: argparse.Namespace) -> int:
     user_management.init_db()
     print("Database is at the latest migration.")
+    return 0
+
+
+def _normalize_people(args: argparse.Namespace) -> int:
+    from backend.reconciliation import normalize_people  # ruff: ignore[import-outside-top-level]
+
+    print(json.dumps({"applied": args.apply, **normalize_people(apply=args.apply)}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _normalize_texts(args: argparse.Namespace) -> int:
+    from backend.reconciliation import normalize_texts  # ruff: ignore[import-outside-top-level]
+
+    print(json.dumps({"applied": args.apply, **normalize_texts(apply=args.apply)}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -85,6 +100,12 @@ def main(argv: list[str] | None = None) -> int:
     revision.add_argument("-m", "--message", required=True)
     revision.set_defaults(run=_revision)
     commands.add_parser("status", help="Show migration state and model drift").set_defaults(run=_status)
+    people = commands.add_parser("normalize-people", help="Preview name cleanup and compatible duplicate merges")
+    people.add_argument("--apply", action="store_true", help="Persist cleanup and merges (default: dry run)")
+    people.set_defaults(run=_normalize_people)
+    texts = commands.add_parser("normalize-texts", help="Preview equivalent-title merges with identical authors")
+    texts.add_argument("--apply", action="store_true", help="Persist merges (default: dry run)")
+    texts.set_defaults(run=_normalize_texts)
     reset = commands.add_parser("reset", help="Drop all data and recreate the schema")
     reset.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
     reset.set_defaults(run=_reset)

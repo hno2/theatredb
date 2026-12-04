@@ -324,6 +324,17 @@ An author-only upload preserves an already linked specific text, even when the
 production's display title differs. Translator refinement without explicit text
 metadata starts from the linked text's title, not the production display title.
 
+Shared title matching also ignores a leading German/English article, case,
+accents, punctuation, and spaces: `Ein Sommernachtstraum` matches
+`Sommer-Nachts Traum`, and `A Summernights Dream` matches `The Summernights Dream`.
+These broader matches require identical, complete, non-empty author identities.
+Title variants are retained; stored display titles do not have their articles stripped.
+The same rules apply to publisher imports and Theapolis text consolidation.
+For existing records, `uv run python -m backend.db normalize-texts` is a read-only
+preview; after a backup and pausing workers, add `--apply` for audited atomic merges.
+Conflicting metadata/source IDs, translators/adapters, known languages, or
+source-work lineage are reported and skipped.
+
 ## Publisher metadata
 
 `backend.ingestion.publishers.ingest_text_metadata(session, source_name, records)`
@@ -628,7 +639,7 @@ source observation. The importer logs name variants rather than aborting.
 Archive imports link a legacy director/creator ID to a numeric profile ID when
 both feeds agree on the production, credit name, role and Theapolis profile URL
 without ambiguity. Explicit feed aliases take precedence. Remaining separate
-people are merged by exact name (see below). No new download is needed for
+people are merged by normalized name (see below). No new download is needed for
 this matching when the archive already has both feeds.
 The legacy `download --json` interchange export remains director/creator-only;
 use the archive workflow for full API credits.
@@ -725,12 +736,13 @@ positive profile-cache entries are refreshed once to include biography data.
 Old exports remain importable and gain premiere tags from their raw source
 metadata; new exports validate those tags and descriptions against staged JSON.
 
-Every import merges Theapolis people with the exact same name (director,
+Every import merges Theapolis people with equivalent names (ignoring case,
+accents, hyphens, and whitespace; director,
 creator and profile records alike), unless the group contains two or more
 distinct Theapolis profiles: those are treated as homonyms and left apart.
 The survivor is the record linked to the Theapolis profile, so its URL stays.
-Texts are merged when their normalized title (case, whitespace and punctuation
-ignored) and their non-empty author set match; the merged text keeps the best
+Texts are merged when their normalized title (leading German/English article,
+case, accents, whitespace and punctuation ignored) and their complete non-empty author set match; the merged text keeps the best
 formatted title (heading case preferred, with deterministic tie-breaking).
 Groups with other conflicting field values are skipped and logged for a manual
 merge instead of aborting the import. Compatible Theapolis-only groups merge in

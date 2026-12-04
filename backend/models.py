@@ -7,7 +7,7 @@ from graphlib import CycleError, TopologicalSorter
 from itertools import batched
 from typing import Annotated, Any, ClassVar, Protocol, cast
 
-from pydantic import AfterValidator, model_validator
+from pydantic import AfterValidator, field_validator, model_validator
 from sqlalchemy import JSON, CheckConstraint, Column, DateTime, ForeignKey, Index, Uuid, event, func, select, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy import Text as SQLText
@@ -591,6 +591,20 @@ class ProductionRole(StrEnum):
 PERSON_GENDERS = ("m", "f", "none", "div")
 
 
+def normalize_person_name(value: str) -> str:
+    """Remove source-credit prefixes without changing particles within a person's name."""
+    medium = r"(?:Buch|Film|Roman|Novelle|Erzählung|Stück|Werk|Vorlage)"
+    prefix = (
+        rf"(?:(?:frei\s+)?nach(?:\s+(?:(?:dem|der|den|einem|einer)\s+)?"
+        rf"{medium}(?:\s*/\s*{medium})*\s+von)?|von(?=\s+\S+\s+\S))(?:\s+|$)"
+    )
+    name = re.sub(rf"^(?:{prefix})+", "", value.strip(), flags=re.IGNORECASE).strip()
+    name = " ".join(name.split())
+    if not name:
+        raise ValueError("Person name must not be empty after removing credit prefixes")
+    return name
+
+
 class Person(SourceMixin, DomainModel, table=True):
     """Represents a person involved in theater productions (e.g., actor, director, author, ...)."""
 
@@ -614,6 +628,18 @@ class Person(SourceMixin, DomainModel, table=True):
     organization_memberships: list[OrganizationMembership] = Relationship(back_populates="person")
 
     __table_args__ = (CheckConstraint("gender IN ('m', 'f', 'none', 'div')", name="ck_person_gender"),)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        """Normalize names before matching and bulk persistence."""
+        return normalize_person_name(value)
+
+    @field_validator("alt_names")
+    @classmethod
+    def validate_alt_names(cls, values: list[str]) -> list[str]:
+        """Apply the same gate to secondary names."""
+        return list(dict.fromkeys(normalize_person_name(value) for value in values))
 
     @model_validator(mode="before")
     @classmethod
@@ -1040,6 +1066,9 @@ def _normalize_domain_row(_mapper: object, _connection: object, target: DomainMo
     if isinstance(target, Production):
         target.performance_dates = list(dict.fromkeys(performance_date(value) for value in target.performance_dates))
         target.performance_venues = normalize_performance_venues(target.performance_venues)
+    elif isinstance(target, Person):
+        target.name = normalize_person_name(target.name)
+        target.alt_names = [name for name in Person.validate_alt_names(target.alt_names or []) if name != target.name]
 
 
 for _model in (Organization, Person, OrganizationMembership, Text, Production, AwardNomination):

@@ -12,7 +12,7 @@ from typing import Any
 from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
-from backend.config import ROLE_LABELS
+from backend.config import ROLE_LABELS, canonical_role
 from backend.models import (
     EntityType,
     LineageRelation,
@@ -23,8 +23,10 @@ from backend.models import (
     TextContribution,
     TextLineage,
     TextTitle,
+    normalize_person_name,
     normalize_text_languages,
 )
+from backend.people import person_name_key
 from backend.reconciliation import (
     audit_event,
     ensure_credit,
@@ -34,6 +36,7 @@ from backend.reconciliation import (
     resolve_id,
     stable_digest,
 )
+from backend.text_identity import text_author_ids, text_title_key, text_title_keys
 
 FAMILY_RELATIONS = frozenset({LineageRelation.TRANSLATION, LineageRelation.ADAPTATION})
 LABEL_ROLES = ("author", "translator", "adapter")
@@ -356,11 +359,11 @@ def _names(session: Session, texts: Iterable[Text], role: str) -> set[str]:
     if not ids:
         return set()
     rows = session.exec(
-        select(Person.name)
+        select(Person.name, TextContribution.role)
         .join(TextContribution, col(TextContribution.person_id) == col(Person.id))
-        .where(col(TextContribution.text_id).in_(ids), TextContribution.role == role)
+        .where(col(TextContribution.text_id).in_(ids))
     ).all()
-    return {normalize(name) for name in rows}
+    return {normalize(name) for name, credit_role in rows if canonical_role(credit_role) == role}
 
 
 class CreditPeople:
@@ -377,17 +380,25 @@ class CreditPeople:
         """Find normalized identities without creating a person."""
         if self._ids_by_name is None:
             ids_by_name: dict[str, list[uuid.UUID]] = {}
-            for person_id, stored_name in self._session.exec(select(Person.id, Person.name)):
-                ids_by_name.setdefault(normalize(stored_name), []).append(person_id)
+            for person_id, stored_name, aliases in self._session.exec(select(Person.id, Person.name, Person.alt_names)):
+                for key in {person_name_key(name) for name in [stored_name, *(aliases or [])]}:
+                    ids_by_name.setdefault(key, []).append(person_id)
             self._ids_by_name = ids_by_name
-        return self._ids_by_name.get(normalize(name), [])
+        return self._ids_by_name.get(person_name_key(name), [])
 
     def person_id(self, name: str, role: str) -> uuid.UUID | None:
         """Reuse a unique normalized match; ambiguous identities need credit review."""
+        name = normalize_person_name(name)
         matches = self.candidate_ids(name)
         if len(matches) > 1:
             return None
         if matches:
+            person = self._session.get(Person, matches[0])
+            if person is None:
+                raise ValueError("Matched person no longer exists")
+            if name != person.name and name not in person.alt_names:
+                person.alt_names = [*person.alt_names, name]
+                self._session.add(person)
             self._session.flush()
             return matches[0]
         person = Person(name=name, type=[role])
@@ -395,21 +406,35 @@ class CreditPeople:
         self._session.flush()
         if self._ids_by_name is None:
             raise RuntimeError("Person lookup was not initialized")
-        self._ids_by_name[normalize(name)] = [person.id]
+        self._ids_by_name[person_name_key(name)] = [person.id]
         return person.id
+
+    def canonical_name(self, name: str) -> str:
+        """Use a unique known spelling for text identity, retaining the supplied alias."""
+        name = normalize_person_name(name)
+        matches = self.candidate_ids(name)
+        if len(matches) != 1:
+            return name
+        person_id = self.person_id(name, "author")
+        person = self._session.get(Person, person_id)
+        if person is None:
+            raise ValueError("Matched person no longer exists")
+        return person.name
 
     def add_credits(
         self, text: Text | Production, names: Iterable[str], role: str, actor_id: str | None = None
     ) -> None:
         """Attach unique credits and persist each ambiguous identity for review."""
-        for name in dict.fromkeys(name.strip() for name in names if name.strip()):
+        for name in dict.fromkeys(normalize_person_name(name) for name in names if name.strip()):
             person_id = self.person_id(name, role)
             if person_id is not None:
                 ensure_credit(self._session, text, person_id, role, None, actor_id)
             else:
                 if self._ids_by_name is None:
                     raise RuntimeError("Person lookup was not initialized")
-                case = queue_credit(self._session, text, name, role, candidate_ids=self._ids_by_name[normalize(name)])
+                case = queue_credit(
+                    self._session, text, name, role, candidate_ids=self._ids_by_name[person_name_key(name)]
+                )
                 self.review_cases.append(case)
 
 
@@ -461,10 +486,11 @@ def resolve_text(
         raise ValueError("Text title must not be empty")
     if language is not None:
         language = normalize_text_languages([language])[0]
-    authors, translators = list(authors), list(translators)
-    adapters = list(adapters)
-    lineage_relation = _lineage_relation(lineage_relation)
     people = people or CreditPeople(session)
+    authors = list(dict.fromkeys(people.canonical_name(name) for name in authors))
+    translators = list(dict.fromkeys(people.canonical_name(name) for name in translators))
+    adapters = list(dict.fromkeys(people.canonical_name(name) for name in adapters))
+    lineage_relation = _lineage_relation(lineage_relation)
     source = _resolve_source(session, based_on, people)
     payload: dict = {"title": title, "authors": authors, "translators": translators, "language": language}
     if genre:
@@ -494,13 +520,7 @@ def resolve_text(
 def _match_text(
     session: Session, payload: dict, source: Text | None, people: CreditPeople
 ) -> Text | ReconciliationCase | None:
-    matches = list(
-        session.exec(
-            select(Text).where(
-                col(Text.id).in_(select(TextTitle.text_id).where(TextTitle.normalized == normalize(payload["title"])))
-            )
-        ).all()
-    )
+    matches = matching_texts(session, payload["title"], payload["authors"], people)
     if genre := payload.get("genre"):
         compatible = {None, genre} | ({"novel", "film"} if genre == "other" else set())
         matches = [match for match in matches if match.genre in compatible]
@@ -523,6 +543,48 @@ def _match_text(
     if people.review_nonexact and not matches and source is None:
         return _similar_title_case(session, payload, author_names, people)
     return None
+
+
+def matching_texts(session: Session, title: str, authors: Iterable[str], people: CreditPeople) -> list[Text]:
+    """Extend exact title lookup with greedy matches having identical known author IDs."""
+    matches = list(
+        session.exec(
+            select(Text).where(
+                col(Text.id).in_(select(TextTitle.text_id).where(TextTitle.normalized == normalize(title)))
+            )
+        ).all()
+    )
+    author_matches = [people.candidate_ids(name) for name in authors]
+    if not author_matches or any(len(ids) != 1 for ids in author_matches):
+        return matches
+    author_ids = {ids[0] for ids in author_matches}
+    candidates = _author_family_texts(session, author_ids)
+    roots = family_roots_many(session, [text.id for text in candidates])
+    known_authors = text_author_ids(session, {root.id for family in roots.values() for root in family})
+    keys = text_title_keys(session, candidates)
+    key = text_title_key(title)
+    found = {text.id: text for text in matches}
+    for text in candidates:
+        known = set().union(*(known_authors.get(root.id, set()) for root in roots[text.id]))
+        if key and key in keys[text.id] and known == author_ids:
+            found[text.id] = text
+    return list(found.values())
+
+
+def _author_family_texts(session: Session, person_ids: set[uuid.UUID]) -> list[Text]:
+    roots = {
+        text_id
+        for text_id, role in session.exec(
+            select(TextContribution.text_id, TextContribution.role).where(
+                col(TextContribution.person_id).in_(person_ids)
+            )
+        )
+        if canonical_role(role) == "author"
+    }
+    if not roots:
+        return []
+    components, _ = _family_components(session, roots)
+    return list(session.exec(select(Text).where(col(Text.id).in_(components))).all())
 
 
 def _author_matches(
@@ -549,17 +611,7 @@ def _similar_title_case(
     person_ids = {person_id for name in payload["authors"] for person_id in people.candidate_ids(name)}
     if not person_ids:
         return None
-    roots = set(
-        session.exec(
-            select(TextContribution.text_id).where(
-                col(TextContribution.person_id).in_(person_ids), TextContribution.role == "author"
-            )
-        ).all()
-    )
-    if not roots:
-        return None
-    components, _ = _family_components(session, roots)
-    rows = list(session.exec(select(Text).where(col(Text.id).in_(components))).all())
+    rows = _author_family_texts(session, person_ids)
     candidates = find_candidates_in_session(
         session, EntityType.TEXT, payload, context={"authors": payload["authors"]}, candidate_rows=rows
     )

@@ -52,7 +52,9 @@ from backend.models import (
     Text,
     TextContribution,
     normalize_character_name,
+    normalize_person_name,
 )
+from backend.people import find_people_by_name, person_matches
 from backend.reconciliation import (
     EMPTY,
     apply_credit,
@@ -104,8 +106,8 @@ def _clean(value: object) -> str | None:
 
 
 def author_name(value: str | None) -> str | None:
-    """Drop a leading "nach"/"von" only before a full name; "Hans von Brandenburg" stays untouched."""
-    return re.sub(r"^(?:nach|von)\s+(?=\S+\s+\S)", "", value, flags=re.IGNORECASE) if value else value
+    """Normalize author credit names through the shared persistence gate."""
+    return normalize_person_name(value) if value else value
 
 
 def _credit(member: dict) -> dict:
@@ -130,7 +132,7 @@ def _credit(member: dict) -> dict:
     ):
         types = [canonical_role(role)]
     return {
-        "name": member["name"].strip(),
+        "name": normalize_person_name(member["name"]),
         "role": role,
         "character": normalize_character_name(
             _clean(member.get("character_name"))
@@ -154,7 +156,7 @@ def prepare_record(record: dict) -> dict:
     """Turn one validated staging record into production fields, credits and authors."""
     members = list(record.get("memberships", []))
     author = author_name(_clean(record.get("author")))
-    if author and not any(normalize(member["name"]) == normalize(author) for member in members):
+    if author and not any(normalize(normalize_person_name(member["name"])) == normalize(author) for member in members):
         members.append({"name": author, "type": "author", "role_name": "author"})
     credits = [_credit(member) for member in members]
     premiere = _clean(record.get("premiere"))
@@ -271,7 +273,7 @@ def _members(session: Session, production: Production | None) -> list[tuple[Prod
 
 
 def _credit_matches(credit: dict, membership: ProductionMembership, person: Person) -> bool:
-    if normalize(person.name) != normalize(credit["name"]):
+    if not person_matches(person, credit["name"], allow_initials=True):
         return False
     role = credit_role(membership.role_name)
     return role == credit["role"] or (
@@ -280,9 +282,11 @@ def _credit_matches(credit: dict, membership: ProductionMembership, person: Pers
 
 
 def _directors_conflict(members: list[tuple[ProductionMembership, Person]], credits: list[dict]) -> bool:
-    existing = {normalize(p.name) for m, p in members if canonical_role(m.role_name) == "director"}
-    incoming = {normalize(c["name"]) for c in credits if canonical_role(c["role"]) == "director"}
-    return bool(existing and incoming and not existing & incoming)
+    existing = [p for m, p in members if canonical_role(m.role_name) == "director"]
+    incoming = [c["name"] for c in credits if canonical_role(c["role"]) == "director"]
+    return bool(
+        existing and incoming and not any(person_matches(p, n, allow_initials=True) for p in existing for n in incoming)
+    )
 
 
 def _find_person(
@@ -294,7 +298,6 @@ def _find_person(
     source_id: uuid.UUID | None,
 ) -> Person | None:
     """Find an existing person: source identity, production cast, then unique (theatre-preferred) namesake."""
-    name = normalize(credit["name"])
     if source_id:
         for url in credit["urls"]:
             key = canonical_url(url)
@@ -317,21 +320,21 @@ def _find_person(
             person = session.get(Person, resolve_id(session, EntityType.PERSON, identity)) if identity else None
             if person:
                 return person
-    for _, person in _members(session, production):
-        if normalize(person.name) == name:
-            return person
-    token = max(name.split(), key=len, default="")
-    if not token:
-        return None
-    rows = [
-        row
-        for row in session.exec(
-            select(Person).where(col(Person.name).icontains(token, autoescape=True)).order_by(col(Person.id)).limit(500)
-        ).all()
-        if normalize(row.name) == name
-    ]
+    members = {person.id: person for _, person in _members(session, production)}
+    for initials in (False, True):
+        local = [
+            person for person in members.values() if person_matches(person, credit["name"], allow_initials=initials)
+        ]
+        if len(local) == 1:
+            return local[0]
+        if local:
+            break
+    rows = find_people_by_name(session, credit["name"])
     if len(rows) <= 1:
         return rows[0] if rows else None
+    rows = [row for row in rows if normalize(row.name) == normalize(credit["name"])]
+    if not rows:
+        return None
     # Namesakes: prefer the person who already works at this theatre, then the most credited one.
     local = dict(
         session.exec(
@@ -358,17 +361,29 @@ def _people_rows(
     matched: set[uuid.UUID] = set()
     rows = []
     for credit in credits:
-        match = next((m for m, p in members if m.id not in matched and _credit_matches(credit, m, p)), None)
+        known = _find_person(
+            session, credit, production=production, organization_id=organization_id, source_id=source_id
+        )
+        match = next(
+            (
+                m
+                for m, p in members
+                if known and p.id == known.id and m.id not in matched and _credit_matches(credit, m, p)
+            ),
+            None,
+        )
         if match:
             matched.add(match.id)
             status = "same"
         else:
-            known = _find_person(
-                session, credit, production=production, organization_id=organization_id, source_id=source_id
-            )
             status = "new_known" if known else "new_person"
         rows.append(
-            {"name": credit["name"], "role": credit["role"], "character": credit["character"], "status": status}
+            {
+                "name": credit["name"],
+                "role": credit["role"],
+                "character": credit["character"],
+                "status": status,
+            }
         )
     rows.extend(
         {
@@ -401,7 +416,9 @@ def _text_label(title: str, authors: list[str]) -> str:
 def _text_row(session: Session, production: Production | None, item: dict) -> dict:
     text_data = item.get("text") or {}
     incoming_title = text_data.get("title") or item["incoming"]["name"]
-    incoming_authors = text_data.get("authors") or item["authors"]
+    incoming_authors = list(
+        dict.fromkeys(normalize_person_name(name) for name in (text_data.get("authors") or item["authors"]))
+    )
     incoming = _text_label(incoming_title, incoming_authors)
     text = session.get(Text, production.text_id) if production and production.text_id else None
     if text is None:
@@ -413,9 +430,14 @@ def _text_row(session: Session, production: Production | None, item: dict) -> di
             "result": incoming,
             "status": "new",
         }
-    authors = [person.name for person in _text_authors(session, text.id)]
+    author_people = _text_authors(session, text.id)
+    authors = [person.name for person in author_people]
     existing = _text_label(text.title, authors)
-    known, new = {normalize(name) for name in authors}, {normalize(name) for name in incoming_authors}
+    canonical_authors = []
+    for name in incoming_authors:
+        matches = [person for person in author_people if person_matches(person, name, allow_initials=True)]
+        canonical_authors.append(matches[0].name if len(matches) == 1 else name)
+    known, new = {normalize(name) for name in authors}, {normalize(name) for name in canonical_authors}
     if not new or new <= known:
         status = "same" if new else "kept"
     elif known and not known & new:
@@ -498,9 +520,10 @@ def _resolve_person(
     organization_id: uuid.UUID,
     source_id: uuid.UUID,
     captured_at: dt.datetime | None,
-) -> Person:
+) -> tuple[Person, bool]:
     session = writes.session
     person = _find_person(session, credit, production=production, organization_id=organization_id, source_id=source_id)
+    changed = person is None
     if person is None:
         person = writes.create(
             Person,
@@ -515,6 +538,9 @@ def _resolve_person(
         before = entity_snapshot(person)
         updates = {
             "type": union_values(person.type or [], credit["types"]),
+            "alt_names": union_values(
+                person.alt_names or [], [credit["name"]] if person.name != credit["name"] else []
+            ),
             "urls": union_values(person.urls or [], credit["urls"]),
             **{
                 field: credit[field]
@@ -524,7 +550,7 @@ def _resolve_person(
                 and (not field.endswith("_precision") or before.get(field.removesuffix("_precision")) in EMPTY)
             },
         }
-        writes.update(person, updates)
+        changed = writes.update(person, updates)
     if credit["urls"]:
         record_source(
             session,
@@ -538,7 +564,7 @@ def _resolve_person(
                 captured_at=captured_at,
             ),
         )
-    return person
+    return person, changed
 
 
 def _apply_text(session: Session, production: Production, item: dict, *, replace: bool = False) -> bool:
@@ -750,7 +776,7 @@ def apply_production(
     for credit in item["credits"]:
         if canonical_role(credit["role"]) == "director" and director_choice != "incoming":
             continue
-        person = _resolve_person(
+        person, person_changed = _resolve_person(
             writes,
             credit,
             production=production,
@@ -758,6 +784,7 @@ def apply_production(
             source_id=source_id,
             captured_at=captured_at,
         )
+        changed |= person_changed
         changed |= apply_credit(writes, production, person.id, credit["role"], credit["character"])
         session.flush()
     if not text_conflict or choices.get("text") == "incoming":
@@ -1136,10 +1163,10 @@ def _load_case(session: Session, case_id: uuid.UUID | str, *, lock: bool = False
 def _item(case: ReconciliationCase) -> dict:
     return {
         "incoming": case.incoming,
-        "credits": case.context["credits"],
-        "authors": case.context["authors"],
+        "credits": [{**credit, "name": normalize_person_name(credit["name"])} for credit in case.context["credits"]],
+        "authors": list(dict.fromkeys(normalize_person_name(name) for name in case.context["authors"])),
         "text": case.context.get("text"),
-        "translators": case.context.get("translators", []),
+        "translators": list(dict.fromkeys(normalize_person_name(name) for name in case.context.get("translators", []))),
         "record_key": case.record_key,
         "schedule": case.context.get("schedule"),
         "season_entries": case.context.get("season_entries", []),

@@ -23,6 +23,7 @@ dependencies = [
 	"pycountry>=26.2.16",
 	"fastapi>=0.165.0",
 	"uvicorn>=0.48.0",
+	"nameparser>=3.2.1,<4",
 ]
 
 [dependency-groups]

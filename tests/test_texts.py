@@ -19,6 +19,7 @@ from backend.models import (
 )
 from backend.reconciliation import merge_entities, preview_entity_merge
 from backend.texts import (
+    CreditPeople,
     add_lineage,
     add_title,
     credit_line,
@@ -208,6 +209,72 @@ def test_authors_disambiguate_families_or_open_one_review_case(session):
     session.commit()
     assert production.text_id == second.id and case.status == "approved"
     assert resolve_text(session, "Same", []).id == second.id
+
+
+@pytest.mark.parametrize(
+    ("original", "variant"),
+    [
+        ("Ein Sommernachtstraum", "Sommernachtstraum"),
+        ("Die Möwe", "Möwe"),
+        ("Die Möwe", "Mowe"),
+        ("A Summernights Dream", "The summernights dream"),
+        ("The Summernights Dream", "summernights dream"),
+        ("Ein Sommer-Nachts Traum", "Sommernachtstraum"),
+        ("An Ideal Husband", "idealhusband"),
+    ],
+)
+def test_greedy_title_matching_reuses_author_and_preserves_titles(session, original, variant):
+    first = resolve_text(session, original, ["Author"])
+    again = resolve_text(session, variant, ["Author"])
+    assert isinstance(first, Text) and isinstance(again, Text)
+    assert again.id == first.id
+    assert len(session.exec(select(Text)).all()) == 1
+    assert {row.title for row in session.exec(select(TextTitle))} == {original, variant}
+
+
+@pytest.mark.parametrize("authors", [[], ["Other Author"], ["Author", "Coauthor"]])
+def test_greedy_title_matching_requires_complete_nonempty_author_set(session, authors):
+    first = resolve_text(session, "Ein Sommernachtstraum", ["Author"])
+    other = resolve_text(session, "Sommernachtstraum", authors)
+    assert isinstance(first, Text) and isinstance(other, Text)
+    assert first.id != other.id
+
+
+def test_greedy_title_matching_keeps_translators_distinct(session):
+    original = resolve_text(session, "A Summernights Dream", ["Author"], language="en")
+    first = resolve_text(session, "The Summernights Dream", ["Author"], ["First Translator"])
+    second = resolve_text(session, "summernights dream", ["Author"], ["Second Translator"])
+    again = resolve_text(session, "Summernights-Dream", ["Author"], ["First Translator"])
+    assert all(isinstance(result, Text) for result in (original, first, second, again))
+    assert len({original.id, first.id, second.id}) == 3
+    assert again.id == first.id
+
+
+def test_greedy_title_matching_honors_stored_author_role_aliases(session):
+    first = resolve_text(session, "Ein Sommernachtstraum", ["Author"])
+    credit = session.exec(select(TextContribution)).one()
+    credit.role = "Autor"
+    session.flush()
+    again = resolve_text(session, "Sommernachtstraum", ["Author"], people=CreditPeople(session, review_nonexact=True))
+    assert isinstance(again, Text) and again.id == first.id
+
+
+def test_greedy_title_matching_uses_attested_title_variants(session):
+    first = resolve_text(session, "Original title", ["Author"])
+    assert isinstance(first, Text)
+    add_title(session, first, "Ein Sommernachtstraum")
+    again = resolve_text(session, "Sommer-Nachts Traum", ["Author"])
+    assert isinstance(again, Text) and again.id == first.id
+
+
+@pytest.mark.parametrize(
+    ("title", "different"), [("Dream", "Theaterdream"), ("Life of the Dream", "Life of Dream"), ("A", "The")]
+)
+def test_greedy_title_matching_preserves_significant_words(session, title, different):
+    first = resolve_text(session, title, ["Author"])
+    second = resolve_text(session, different, ["Author"])
+    assert isinstance(first, Text) and isinstance(second, Text)
+    assert first.id != second.id
 
 
 def test_original_metadata_and_based_on_credit_line(session):

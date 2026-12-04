@@ -72,7 +72,22 @@ administrative tools for imports, review, and data maintenance.
   `verschiedene`, `verschiedene Rollen`, and `Hauptrolle` are stored as empty
   (case-insensitive, ignoring surrounding whitespace). Task names and raw source
   observations remain unchanged. Existing character labels are backfilled.
-- Theapolis intentionally merges people with exactly matching names,
+- Person names lose leading `nach` / `frei nach`, including source phrases such
+  as `frei nach dem Buch/Film von`, and leading `von` before a full name
+  (case-insensitive). The shared model gate applies before validated imports and
+  ORM inserts/updates, including secondary names. Prefix-only names are rejected;
+  particles inside names remain unchanged.
+- Theatre imports and publisher credit lookup reuse names differing only in case,
+  accents, hyphens, or whitespace, including recorded secondary names. Theatre
+  credits also match missing/expanded middle initials when exactly one person in
+  that production matches; first names, surnames, and suffixes must still agree.
+  Incoming spelling variants become secondary names. Structured initial matching
+  uses `nameparser`; unconstrained fuzzy similarity never establishes identity.
+  Existing-person duplicate discovery uses the same rules and still requires review.
+  `python -m backend.db normalize-people` previews an existing-data cleanup;
+  `--apply` performs compatible merges with references and audit history retained.
+  Conflicting metadata/source IDs and ambiguous initial matches are not auto-merged.
+- Theapolis intentionally merges people with equivalent normalized names,
   including records from earlier imports, unless the group has several distinct
   Theapolis profiles. This can merge different people who share a name. Texts
   merge on normalized title plus identical non-empty author set. Groups with
@@ -86,6 +101,15 @@ administrative tools for imports, review, and data maintenance.
   in the same transaction. Conflicting text metadata is logged and left for
   manual resolution; different coauthors or non-author credits alone never
   establish a match.
+- Shared text matching in theatre JSON, publisher, and Theapolis imports ignores
+  leading German/English articles (`der/die/das`, inflected forms of `ein`,
+  `a/an/the`), case, accents, punctuation, and whitespace. Broader title equivalence
+  requires identical, complete, non-empty author identities. Display titles remain
+  intact and attested variants are retained. `python -m backend.db normalize-texts`
+  previews equivalent-title duplicates; `--apply` atomically merges compatible
+  groups with references and audit history. Conflicting metadata/source IDs,
+  translators/adapters, known languages, or source-work lineage prevent automatic
+  consolidation.
 - Theapolis premiere types (including `UA`) become production tags.
   Organization directory descriptions and public person biographies are
   downloaded and fill empty descriptions; supplied production descriptions

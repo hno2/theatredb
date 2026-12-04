@@ -3,6 +3,7 @@
 import re
 
 from backend.config import CREDIT_ROLES, ROLE_TYPE_PATTERNS, UNMAPPED_CREDIT_TITLES, canonical_role
+from backend.models import normalize_person_name as normalize_domain_person_name
 
 _NAME_NOISE = re.compile(
     r"\b(Herr|Frau|Dr\.?|Prof\.?)\b\.?|\s*\(.*?\)|\s*\(?\bStaats?schauspieler\b\)?",
@@ -55,7 +56,7 @@ def known_person_type(role: str) -> str | None:
 
 def normalize_person_name(name: str) -> str:
     """Strip honorifics/noise and normalize whitespace."""
-    return re.sub(r"\s{2,}", " ", _NAME_NOISE.sub("", name)).strip()
+    return normalize_domain_person_name(re.sub(r"\s{2,}", " ", _NAME_NOISE.sub("", name)).strip())
 
 
 def extract_author_info(line: str) -> tuple[str | None, str]:
@@ -63,4 +64,6 @@ def extract_author_info(line: str) -> tuple[str | None, str]:
     if not line:
         return None, "author"
     name = re.sub(r"^[^:]+:\s*|^.*?\b(?:von|nach)\b\s*", "", line, flags=re.IGNORECASE).strip()
+    if re.match(r"^(?:frei\s+)?nach\b", line.strip(), flags=re.IGNORECASE):
+        name = normalize_domain_person_name(line)
     return (name or None), infer_person_type(line)

@@ -748,6 +748,15 @@ wheels = [
 ]
 
 [[package]]
+name = "nameparser"
+version = "3.2.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/68/99/662f2039c72a21630795263d803d858524fe3c2dfd1132f6dcd32f8afcf2/nameparser-3.2.1.tar.gz", hash = "sha256:9befcd6544151767f6bf84b76bb158df9dd0da5bde5e1e5a1ed1692f7eb2e339", size = 2242227, upload-time = "2026-12-01T09:37:13.15Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7b/eb/8932439a53cf8c78ea9cf93c35786f8982f6e2d5da7b8c60ce58f99b620d/nameparser-3.2.1-py3-none-any.whl", hash = "sha256:d8e5c0e44ef0a2dd5c19cdc128ee0bd3eda0946502c005f23a22d8ea9ba6246e", size = 892319, upload-time = "2026-12-01T09:37:11.172Z" },
+]
+
+[[package]]
 name = "narwhals"
 version = "2.17.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1560,6 +1569,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "httpx2" },
     { name = "jsonschema" },
+    { name = "nameparser" },
     { name = "procrastinate" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pycountry" },
@@ -1599,6 +1609,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.165.0" },
     { name = "httpx2", specifier = ">=2.0.0" },
     { name = "jsonschema", specifier = ">=4.26.0" },
+    { name = "nameparser", specifier = ">=3.2.1,<4" },
     { name = "procrastinate", specifier = ">=3.10,<4" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.4" },
     { name = "pycountry", specifier = ">=26.2.16" },

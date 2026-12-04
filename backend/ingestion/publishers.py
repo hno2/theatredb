@@ -21,10 +21,16 @@ from backend.models import (
     SourceRecord,
     Text,
     TextContribution,
-    TextTitle,
 )
 from backend.reconciliation import canonical_url, normalize, resolve_id, stable_digest
-from backend.texts import TRANSLATION_SOURCE_REVIEW, CreditPeople, family_roots, fill_text_metadata, resolve_staged_text
+from backend.texts import (
+    TRANSLATION_SOURCE_REVIEW,
+    CreditPeople,
+    family_roots,
+    fill_text_metadata,
+    matching_texts,
+    resolve_staged_text,
+)
 
 PUBLISHERS = {
     "theatertexte.de": "https://www.theatertexte.de/",
@@ -320,7 +326,7 @@ def _requested_review(
         candidate_ids = (
             [resolve_id(session, EntityType.TEXT, stored.entity_id)]
             if stored is not None
-            else session.exec(select(TextTitle.text_id).where(TextTitle.normalized == normalize(record.title))).all()
+            else [text.id for text in matching_texts(session, record.title, record.authors, CreditPeople(session))]
         )
         case = ReconciliationCase(
             key=key,

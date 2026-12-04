@@ -41,6 +41,7 @@ from backend.models import (
     SourceRecord,
     Text,
     TextContribution,
+    TextTitle,
     TheapolisProfileCache,
 )
 from backend.reconciliation import (
@@ -991,6 +992,27 @@ def test_accepted_import_is_idempotent_and_preserves_source_only_urls(db, tmp_pa
         } == expected_urls
 
 
+@pytest.mark.parametrize("prefix", ["nach ", "frei nach "])
+def test_prefixed_theapolis_author_merges_with_clean_author(db, tmp_path, item, prefix):
+    item["directors"] = []
+    item["creators"] = [{"id": 9, "name": "Berthold Brecht"}]
+    path = tmp_path / "export.json"
+    path.write_text(json.dumps({"items": [item]}))
+    original = theapolis.import_all(path, dach_only=False)["person"][0]
+    item["creators"] = [{"id": 10, "name": f"{prefix}Berthold Brecht"}]
+    path.write_text(json.dumps({"items": [item]}))
+    result = theapolis.import_all(path, dach_only=False)
+    assert result == theapolis.import_all(path, dach_only=False)
+    with Session(db) as session:
+        person = session.exec(select(Person)).one()
+        assert person.name == "Berthold Brecht"
+        assert result["person"] == [str(person.id)]
+        if str(person.id) != original:
+            assert session.exec(select(EntityRedirect).where(EntityRedirect.old_id == uuid.UUID(original))).one()
+        assert {credit.person_id for credit in session.exec(select(TextContribution))} == {person.id}
+        assert {credit.person_id for credit in session.exec(select(ProductionMembership))} == {person.id}
+
+
 def test_dach_import_limits_all_related_records_and_counts_distinct_productions(db, tmp_path, item):
     items = []
     for org_id, country in enumerate(["Nordrhein-Westfalen", "Wien", "Kanton Bern", "France", None, "Germany"], 1):
@@ -1136,10 +1158,11 @@ def test_role_scoped_person_ids_keep_colliding_credits_separate(db, tmp_path, it
 
 
 @pytest.mark.parametrize("existing_duplicates", [False, True])
+@pytest.mark.parametrize("author_name", ["Alex", "ál-ex"])
 def test_same_name_cross_role_merge_preserves_credits_and_source_ids(
-    db, monkeypatch, tmp_path, item, existing_duplicates
+    db, monkeypatch, tmp_path, item, existing_duplicates, author_name
 ):
-    item["creators"] = [{"id": 77, "name": "Alex"}]
+    item["creators"] = [{"id": 77, "name": author_name}]
     other = copy.deepcopy(item)
     other["id"] = 124
     item["creators"] = []
@@ -1162,6 +1185,7 @@ def test_same_name_cross_role_merge_preserves_credits_and_source_ids(
     assert theapolis.import_all(path, dach_only=False) == result
     with Session(db) as session:
         person = session.exec(select(Person)).one()
+        assert {person.name, *person.alt_names} == {"Alex", author_name}
         assert set(person.type) == {"director", "author"}
         records = session.exec(select(SourceRecord).where(SourceRecord.entity_type == EntityType.PERSON)).all()
         assert {record.external_id for record in records} == {"directors:9", "creators:77"}
@@ -1176,7 +1200,8 @@ def test_same_name_cross_role_merge_preserves_credits_and_source_ids(
 
 
 @pytest.mark.parametrize("profiles", [1, 2])
-def test_same_name_merges_profiled_and_unprofiled_people_unless_profiles_differ(db, tmp_path, item, profiles):
+@pytest.mark.parametrize("variant", ["Sibylle Berg", "síbýlle-berg"])
+def test_same_name_merges_profiled_and_unprofiled_people_unless_profiles_differ(db, tmp_path, item, profiles, variant):
     url = f"{theapolis.SITE}/de/profil/sibylle-berg"
     items = [
         {
@@ -1189,7 +1214,7 @@ def test_same_name_merges_profiled_and_unprofiled_people_unless_profiles_differ(
                 "credits": [
                     {
                         "person_id": f"profile:{130688 + number}",
-                        "name": "Sibylle Berg",
+                        "name": variant,
                         "role": "Regie",
                         "profile_url": f"{url}-{number}" if number else url,
                     }
@@ -1202,16 +1227,19 @@ def test_same_name_merges_profiled_and_unprofiled_people_unless_profiles_differ(
     path.write_text(json.dumps({"items": items}))
     theapolis.import_all(path, dach_only=False)
     with Session(db) as session:
-        people = session.exec(select(Person).where(Person.name == "Sibylle Berg")).all()
+        people = session.exec(select(Person)).all()
         assert len(people) == (1 if profiles == 1 else profiles + 1)
         if profiles == 1:
             assert [link.external_url for link in people[0].sources] == [url]
 
 
-def test_merge_duplicates_backfills_people_and_texts_by_title_and_authors(db, monkeypatch, tmp_path, item):
+@pytest.mark.parametrize("title_variant", [" hamlet", "Ein Hamlet", "H a m-l e t"])
+def test_merge_duplicates_backfills_people_and_texts_by_title_and_authors(
+    db, monkeypatch, tmp_path, item, title_variant
+):
     items = [
         {**item, "id": 1, "creators": [{"id": 1, "name": "Alex"}]},
-        {**item, "id": 2, "name": " hamlet", "directors": [], "creators": [{"id": 2, "name": "Alex"}]},
+        {**item, "id": 2, "name": title_variant, "directors": [], "creators": [{"id": 2, "name": "Alex"}]},
         {**item, "id": 3, "directors": [], "creators": [{"id": 3, "name": "Other"}]},
     ]
     path = tmp_path / "backfill.json"
@@ -1226,6 +1254,10 @@ def test_merge_duplicates_backfills_people_and_texts_by_title_and_authors(db, mo
         assert sorted(person.name for person in session.exec(select(Person))) == ["Alex", "Other"]
         texts = session.exec(select(Text)).all()
         assert sorted(text.title for text in texts) == ["Hamlet", "Hamlet"]
+        assert {row.title.casefold() for row in session.exec(select(TextTitle))} == {
+            "hamlet",
+            title_variant.strip().casefold(),
+        }
         assert len({production.text_id for production in session.exec(select(Production))}) == 2
 
 

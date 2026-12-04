@@ -99,6 +99,20 @@ def test_publisher_history_rolls_back_with_import(session) -> None:
     assert not session.exec(select(SourceRecord)).all()
 
 
+def test_publisher_import_reuses_article_and_spacing_title_variants(session) -> None:
+    results = ingest_text_metadata(
+        session,
+        "Rowohlt",
+        [
+            {"title": title, "authors": ["Same Author"], "url": f"https://example.org/play-{index}"}
+            for index, title in enumerate(("A Summernights Dream", "the summernights dream", "summernightsdream"))
+        ],
+    )
+    assert all(isinstance(result, Text) for result in results)
+    assert len({result.id for result in results}) == 1
+    assert len(session.exec(select(Text)).all()) == 1
+
+
 def test_publisher_import_and_replay_reuse_source_record_lookup(session) -> None:
     metadata = {"title": "Play", "url": "https://www.theatertexte.de/play"}
     statements = []

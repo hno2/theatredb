@@ -5,11 +5,12 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine, event, insert
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlalchemy import Engine, event, insert, update
+from sqlmodel import Session, SQLModel, col, create_engine, select
 from streamlit.testing.v1 import AppTest
 
 from backend import library, user_management
+from backend.db import main as db_main
 from backend.entity_management import get_entity_graph
 from backend.ingestion.publishers import ingest_text_metadata
 from backend.models import (
@@ -20,6 +21,7 @@ from backend.models import (
     EntitySource,
     EntityType,
     LibraryEntry,
+    LineageRelation,
     Organization,
     OrganizationMembership,
     Person,
@@ -47,6 +49,8 @@ from backend.reconciliation import (
     merge_entities,
     merge_entities_in_session,
     merge_people,
+    normalize_people,
+    normalize_texts,
     preview_case,
     preview_entity_merge,
     preview_people_merge,
@@ -417,7 +421,8 @@ def test_person_merge_rewires_all_links_and_deduplicates_roles(db, source) -> No
 
 
 @pytest.mark.parametrize("merge_path", ["case", "people", "entities"])
-def test_person_merge_also_merges_matching_author_texts(db, source, merge_path) -> None:
+@pytest.mark.parametrize("title", ["Helges Leben", "Das Helges-Leben"])
+def test_person_merge_also_merges_matching_author_texts(db, source, merge_path, title) -> None:
     author, typo, coauthor, composer, first, second = save(
         db,
         Person(name="Sibylle Berg"),
@@ -425,7 +430,7 @@ def test_person_merge_also_merges_matching_author_texts(db, source, merge_path) 
         Person(name="Coauthor"),
         Person(name="Composer"),
         Text(id=uuid.UUID(int=1), title="helges leben"),
-        Text(id=uuid.UUID(int=2), title="Helges Leben", languages=["de"]),
+        Text(id=uuid.UUID(int=2), title=title, languages=["de"]),
     )
     production = save(db, Production(name="Staging", text_id=second.id))[0]
     save(
@@ -455,7 +460,7 @@ def test_person_merge_also_merges_matching_author_texts(db, source, merge_path) 
             )
     with Session(db) as session:
         survivor = session.exec(select(Text)).one()
-        assert survivor.title == "Helges Leben" and survivor.languages == ["de"]
+        assert survivor.title == title and survivor.languages == ["de"]
         assert resolve_id(session, "text", second.id) == survivor.id
         staging = session.get(Production, production.id)
         assert staging is not None and staging.text_id == survivor.id
@@ -621,6 +626,268 @@ def test_search_manual_pair_with_different_names_and_discovery(db) -> None:
     assert "Abweichend: address_locality" in pairs[0]["right"]["conflicts"]
     case = queue_duplicate("organization", left.id, right.id, reason="Manual investigation")
     assert case.status == "pending"
+
+
+def test_person_discovery_and_merge_retain_spelling_variants(db) -> None:
+    left, right = save(db, Person(name="Jean-Paul Béard"), Person(name="JeanPaulBeard"))
+    pairs = discover_duplicates("person")
+    assert len(pairs) == 1
+    assert pairs[0]["right"]["similarity"] == pytest.approx(1.0)
+    preview = preview_people_merge([left.id, right.id], target_id=left.id)
+    assert not next(field for field in preview["fields"] if field["field"] == "name")["conflict"]
+    merge_entities("person", [left.id, right.id], target_id=left.id, revision=preview["revision"], actor_id="test")
+    with Session(db) as session:
+        person = session.get(Person, left.id)
+        assert person is not None
+        assert person.alt_names == ["JeanPaulBeard"]
+
+
+def test_person_discovery_explains_same_production_initial_match(db) -> None:
+    first, second, production = save(
+        db, Person(name="Simon J. Klug"), Person(name="Simon Klug"), Production(name="Play")
+    )
+    save(
+        db,
+        ProductionMembership(person_id=first.id, production_id=production.id, role_name="actor"),
+        ProductionMembership(person_id=second.id, production_id=production.id, role_name="actor"),
+    )
+    pair = discover_duplicates("person")[0]
+    assert "Passende mittlere Initialen in derselben Produktion" in pair["right"]["evidence"]
+    assert pair["right"]["recommendation"] == "review"
+
+
+def test_bulk_people_cleanup_is_dry_by_default_and_preserves_links(db, capsys) -> None:
+    _person, variant, production = save(
+        db, Person(name="Johann W. Goethe"), Person(name="Other"), Production(name="Play")
+    )
+    save(db, ProductionMembership(production_id=production.id, person_id=variant.id, role_name="author"))
+    with db.begin() as connection:
+        connection.execute(
+            update(Person).where(col(Person.id) == variant.id).values(name="frei nach dem Buch von Johann W. Goethe")
+        )
+    statements = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _many) -> None:
+        statements.append(statement)
+
+    event.listen(db, "before_cursor_execute", capture)
+    try:
+        assert db_main(["normalize-people"]) == 0
+        report = json.loads(capsys.readouterr().out)
+    finally:
+        event.remove(db, "before_cursor_execute", capture)
+    assert (report["normalized"], report["merged"], report["skipped"]) == (1, 1, [])
+    assert not any(statement.startswith(("INSERT", "UPDATE", "DELETE")) for statement in statements)
+    assert count(db, Person) == 2
+    assert db_main(["normalize-people", "--apply"]) == 0
+    applied = json.loads(capsys.readouterr().out)
+    assert {**applied, "applied": False} == report
+    with Session(db) as session:
+        survivor = session.exec(select(Person)).one()
+        assert survivor.name == "Johann W. Goethe"
+        assert session.exec(select(ProductionMembership)).one().person_id == survivor.id
+        assert session.exec(select(EntityRedirect)).one().target_id == survivor.id
+        assert session.exec(select(SCD2History)).all()
+    assert normalize_people(apply=True) == {"normalized": 0, "merged": 0, "groups": [], "skipped": [], "removed": []}
+
+
+@pytest.mark.parametrize("placeholder_name", ["Frei nach", "  FREI \t NACH  "])
+def test_bulk_cleanup_removes_frei_nach_placeholder_without_deleting_works(db, source, placeholder_name) -> None:
+    person, real_person, production, work, award = save(
+        db,
+        Person(name="Placeholder"),
+        Person(name="Real Author"),
+        Production(name="Play"),
+        Text(title="Book"),
+        Award(name="Award"),
+    )
+    save(
+        db,
+        ProductionMembership(person_id=person.id, production_id=production.id, role_name="author"),
+        TextContribution(person_id=person.id, text_id=work.id, role="author"),
+        TextContribution(person_id=real_person.id, text_id=work.id, role="author"),
+        EntitySource(source_id=source.id, entity_type=EntityType.PERSON, entity_id=person.id),
+        SourceRecord(source_id=source.id, entity_type=EntityType.PERSON, entity_id=person.id, record_key="placeholder"),
+        EntityRedirect(entity_type=EntityType.PERSON, old_id=uuid.uuid4(), target_id=person.id),
+        AwardNomination(
+            person_id=person.id,
+            production_id=production.id,
+            award_id=award.id,
+            category="Play",
+            date=dt.datetime(2026, 1, 1),
+            date_precision="year",
+            result=AwardResult.WON,
+        ),
+    )
+    case = queue_duplicate("person", real_person.id, person.id, reason="Placeholder")
+    with db.begin() as connection:
+        connection.execute(update(Person).where(col(Person.id) == person.id).values(name=placeholder_name))
+    report = normalize_people()
+    assert report["removed"] == [{"id": str(person.id), "name": placeholder_name}]
+    assert count(db, Person) == 2
+    assert count(db, ProductionMembership) == 1
+    assert normalize_people(apply=True) == report
+    with Session(db) as session:
+        assert session.get(Person, person.id) is None
+        assert session.get(Person, real_person.id) is not None
+        assert session.get(Production, production.id) is not None
+        assert session.get(Text, work.id) is not None
+        assert not session.exec(select(ProductionMembership)).all()
+        assert session.exec(select(TextContribution)).one().person_id == real_person.id
+        assert not session.exec(select(SourceRecord)).all()
+        assert not session.exec(select(EntitySource)).all()
+        assert not session.exec(select(EntityRedirect)).all()
+        nomination = session.exec(select(AwardNomination)).one()
+        assert nomination.person_id is None and nomination.production_id == production.id
+        stored_case = session.get(ReconciliationCase, case.id)
+        assert stored_case is not None and stored_case.status == "rejected"
+        history = session.exec(
+            select(SCD2History).where(SCD2History.entity_name == "person", SCD2History.entity_id == str(person.id))
+        ).one()
+        assert history.operation == "delete"
+    assert normalize_people(apply=True)["removed"] == []
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_bulk_people_only_merge_unique_same_production_initials(db, ambiguous) -> None:
+    names = ["Simon J. Klug", "Simon Klug", "Other Person"]
+    if ambiguous:
+        names.append("Simon K. Klug")
+    people = save(db, *(Person(name=name) for name in names))
+    production = save(db, Production(name="Play"))[0]
+    save(
+        db,
+        *(
+            ProductionMembership(production_id=production.id, person_id=person.id, role_name="actor")
+            for person in people
+        ),
+        Person(name="Simon Klug Jr."),
+    )
+    report = normalize_people(apply=True)
+    assert report["merged"] == (0 if ambiguous else 1)
+    assert count(db, Person) == len(names) + (1 if ambiguous else 0)
+
+
+def test_bulk_people_skips_conflicting_metadata_and_source_ids(db, source) -> None:
+    _a, _b, c, d = save(
+        db,
+        Person(name="Jane Doe", gender="f"),
+        Person(name="Jane-Doe", gender="m"),
+        Person(name="Simon Klug"),
+        Person(name="simonklug"),
+    )
+    save(
+        db,
+        EntitySource(source_id=source.id, entity_type=EntityType.PERSON, entity_id=c.id, external_id="profile:1"),
+        EntitySource(source_id=source.id, entity_type=EntityType.PERSON, entity_id=d.id, external_id="profile:2"),
+    )
+    report = normalize_people(apply=True)
+    assert report["merged"] == 0
+    assert {conflict for group in report["skipped"] for conflict in group["conflicts"]} == {"gender", "source identity"}
+    assert count(db, Person) == 4
+
+
+def test_bulk_text_cli_is_read_only_until_apply_and_keeps_authors_and_titles(db, source, capsys) -> None:
+    author, other_author, first, second, unrelated, anonymous, production = save(
+        db,
+        Person(name="Author"),
+        Person(name="Other Author"),
+        Text(title="Ein Sommernachtstraum"),
+        Text(title="Sommer-Nachts Traum"),
+        Text(title="Sommernachtstraum"),
+        Text(title="Ein Sommernachtstraum"),
+        Production(name="Stage"),
+    )
+    save(
+        db,
+        TextContribution(text_id=first.id, person_id=author.id, role="author"),
+        TextContribution(text_id=second.id, person_id=author.id, role="author"),
+        TextContribution(text_id=unrelated.id, person_id=other_author.id, role="author"),
+        SourceRecord(source_id=source.id, entity_type=EntityType.TEXT, entity_id=second.id, record_key="work:second"),
+    )
+    with Session(db) as session:
+        staged = session.get(Production, production.id)
+        assert staged is not None
+        staged.text_id = second.id
+        session.commit()
+    statements = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _many) -> None:
+        statements.append(statement)
+
+    event.listen(db, "before_cursor_execute", capture)
+    try:
+        assert db_main(["normalize-texts"]) == 0
+        report = json.loads(capsys.readouterr().out)
+    finally:
+        event.remove(db, "before_cursor_execute", capture)
+    assert report["merged"] == 1 and not report["skipped"]
+    assert not any(statement.startswith(("INSERT", "UPDATE", "DELETE")) for statement in statements)
+    assert count(db, Text) == 4
+    assert db_main(["normalize-texts", "--apply"]) == 0
+    assert {**json.loads(capsys.readouterr().out), "applied": False} == report
+    with Session(db) as session:
+        staged = session.get(Production, production.id)
+        assert staged is not None
+        target_id = staged.text_id
+        assert session.get(Text, unrelated.id) is not None
+        assert session.get(Text, anonymous.id) is not None
+        assert session.exec(select(SourceRecord)).one().entity_id == target_id
+        assert session.exec(select(EntityRedirect)).one().target_id == target_id
+        assert {row.title for row in session.exec(select(TextTitle).where(TextTitle.text_id == target_id))} == {
+            "Ein Sommernachtstraum",
+            "Sommer-Nachts Traum",
+        }
+    assert normalize_texts(apply=True) == {"merged": 0, "groups": [], "skipped": []}
+
+
+@pytest.mark.parametrize(
+    "difference", ["coauthor", "translator", "languages", "metadata", "lineage", "source identity"]
+)
+def test_bulk_text_matching_does_not_merge_conflicting_identities(db, source, difference) -> None:
+    author, extra, first, second = save(
+        db, Person(name="Author"), Person(name="Extra"), Text(title="The Dream"), Text(title="Dream")
+    )
+    save(
+        db,
+        TextContribution(text_id=first.id, person_id=author.id, role="author"),
+        TextContribution(text_id=second.id, person_id=author.id, role="author"),
+    )
+    with Session(db) as session:
+        a, b = session.get(Text, first.id), session.get(Text, second.id)
+        assert a is not None and b is not None
+        if difference in {"coauthor", "translator"}:
+            session.add(
+                TextContribution(
+                    text_id=b.id, person_id=extra.id, role="author" if difference == "coauthor" else "translator"
+                )
+            )
+        elif difference == "languages":
+            a.languages, b.languages = ["en"], ["de"]
+        elif difference == "metadata":
+            a.description, b.description = "First", "Second"
+        elif difference == "lineage":
+            parent = Text(title="Source work")
+            session.add(parent)
+            session.flush()
+            session.add(
+                TextLineage(source_text_id=parent.id, derived_text_id=b.id, relation=LineageRelation.TRANSLATION)
+            )
+        else:
+            session.add_all(
+                [
+                    EntitySource(
+                        source_id=source.id, entity_type=EntityType.TEXT, entity_id=text.id, external_id=str(index)
+                    )
+                    for index, text in enumerate((a, b))
+                ]
+            )
+        session.commit()
+    report = normalize_texts(apply=True)
+    assert report["merged"] == 0
+    assert count(db, Text) == (3 if difference == "lineage" else 2)
+    if difference != "coauthor":
+        assert report["skipped"]
 
 
 def test_duplicate_discovery_batches_candidates_and_keeps_review_confirmation(db) -> None:

@@ -5,7 +5,7 @@ import uuid
 from sqlmodel import Session, col, select
 
 from backend.ingestion.publishers import _comparable, _known_metadata, _source_record, normalize_metadata
-from backend.models import EntityRedirect, EntityType, LineageRelation, ReconciliationCase, Text, TextLineage, TextTitle
+from backend.models import EntityRedirect, EntityType, LineageRelation, ReconciliationCase, Text, TextLineage
 from backend.reconciliation import EMPTY, _preview, approve_case_in_session, normalize, resolve_id
 from backend.texts import (
     TRANSLATION_SOURCE_REVIEW,
@@ -14,6 +14,7 @@ from backend.texts import (
     _match_text,
     _names,
     family_roots,
+    matching_texts,
     work_family,
 )
 from backend.user_management import get_session
@@ -34,13 +35,7 @@ def _candidate(session: Session, case: ReconciliationCase) -> uuid.UUID | None:
     people = CreditPeople(session, review_nonexact=True)
     if any(len(people.candidate_ids(name)) != 1 for name in data["authors"]):
         return None
-    matches = list(
-        session.exec(
-            select(Text).where(
-                col(Text.id).in_(select(TextTitle.text_id).where(TextTitle.normalized == normalize(data["title"])))
-            )
-        ).all()
-    )
+    matches = matching_texts(session, data["title"], data["authors"], people)
     families, uncertain = _author_matches(session, matches, {normalize(name) for name in data["authors"]}, strict=True)
     if len(families) != 1 or uncertain:
         return None
@@ -107,11 +102,7 @@ def _unlinked_translation(session: Session, case: ReconciliationCase, source: Te
     data = case.incoming
     matches = [
         text
-        for text in session.exec(
-            select(Text).where(
-                col(Text.id).in_(select(TextTitle.text_id).where(TextTitle.normalized == normalize(data["title"])))
-            )
-        ).all()
+        for text in matching_texts(session, data["title"], data["authors"], CreditPeople(session, review_nonexact=True))
         if text.id != source.id
     ]
     if len(matches) != 1:

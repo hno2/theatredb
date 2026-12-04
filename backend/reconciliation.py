@@ -46,7 +46,16 @@ from backend.models import (
     TextTitle,
     normalize_character_name,
 )
+from backend.people import (
+    duplicate_person_groups,
+    names_match,
+    person_matches,
+    person_name_filter,
+    person_production_ids,
+)
+from backend.search_normalization import contains_search
 from backend.taxonomy import prepare_production_merge
+from backend.text_identity import duplicate_text_groups
 from backend.user_management import get_session
 from backend.writes import (  # ruff: ignore[unused-import] -- compatibility exports
     EntityWriter,
@@ -338,6 +347,34 @@ def _dates_overlap(left: object, left_precision: object, right: object, right_pr
     )
 
 
+def _candidate_name_filters(session: Session, kind: EntityType, title: str) -> list[ColumnElement[bool]]:
+    model = ENTITY_MODELS[kind]
+    label = getattr(model, "title" if kind == EntityType.TEXT else "name")
+    tokens = sorted(normalize(title).split(), key=len, reverse=True)[:3]
+    filters = [
+        contains_search(label, token) if kind == EntityType.PERSON else label.icontains(token, autoescape=True)
+        for token in tokens
+    ]
+    if kind == EntityType.PERSON:
+        filters.append(person_name_filter(session, title))
+    return filters
+
+
+def _candidate_name_similarity(session: Session, row: Entity, title: str, context: dict) -> tuple[float, str | None]:
+    name = getattr(row, "title" if isinstance(row, Text) else "name")
+    similarity = SequenceMatcher(None, normalize(title), normalize(name)).ratio()
+    if isinstance(row, Person):
+        if person_matches(row, title):
+            return 1.0, "Gleicher Name ohne Akzente, Bindestriche und Leerzeichen oder bekannter Zweitname"
+        if (
+            context.get("production_ids")
+            and person_matches(row, title, allow_initials=True)
+            and set(context["production_ids"]) & person_production_ids(session, row.id)
+        ):
+            return max(similarity, 0.95), "Passende mittlere Initialen in derselben Produktion"
+    return similarity, None
+
+
 def _candidates(
     session: Session,
     kind: EntityType,
@@ -360,8 +397,7 @@ def _candidates(
         organization_id = incoming.get("organization_id")
         if kind == EntityType.PRODUCTION and organization_id:
             stmt = stmt.where(Production.organization_id == uuid.UUID(str(organization_id)))
-        tokens = sorted(normalize(title).split(), key=len, reverse=True)[:3]
-        filters = [label.icontains(token, autoescape=True) for token in tokens]
+        filters = _candidate_name_filters(session, kind, title)
         if linked:
             filters.append(col(model.id).in_(linked))
         if filters:
@@ -375,10 +411,12 @@ def _candidates(
     results = []
     for row in rows:
         name = getattr(row, "title" if kind == EntityType.TEXT else "name")
-        similarity = SequenceMatcher(None, normalize(title), normalize(name)).ratio()
+        similarity, name_evidence = _candidate_name_similarity(session, row, title, context)
         if similarity < 0.55 and row.id not in linked:
             continue
         evidence, conflicts, strong = _candidate_evidence(session, row, incoming, context, related_names)
+        if name_evidence:
+            evidence.append(name_evidence)
         if row.id in linked:
             evidence.append("Bereits verknüpfte Quellidentität")
         results.append(
@@ -760,6 +798,21 @@ def _batch_duplicate_candidates(
     return candidate_rows, related_names
 
 
+def _duplicate_context(
+    session: Session,
+    kind: EntityType,
+    record_id: uuid.UUID,
+    related_names: dict[uuid.UUID, dict[str | None, set[str]]] | None,
+) -> dict:
+    if kind == EntityType.PRODUCTION:
+        return {"directors": sorted((related_names or {}).get(record_id, {}).get("director", set()))}
+    if kind == EntityType.TEXT:
+        return {"authors": sorted(_authors(session, record_id))}
+    if kind == EntityType.PERSON:
+        return {"production_ids": person_production_ids(session, record_id)}
+    return {}
+
+
 def discover_duplicates(kind: EntityType | str, query: str = "", *, limit: int = 50) -> list[dict]:
     """Return bounded, explained duplicate candidates without submitting or merging them."""
     kind = _kind(kind)
@@ -778,12 +831,8 @@ def discover_duplicates(kind: EntityType | str, query: str = "", *, limit: int =
             else:
                 candidate_rows, related_names = {}, None
             for index, record in enumerate(batch):
-                context = {}
                 record_id = uuid.UUID(record["id"])
-                if kind == EntityType.PRODUCTION:
-                    context["directors"] = sorted((related_names or {}).get(record_id, {}).get("director", set()))
-                elif kind == EntityType.TEXT:
-                    context["authors"] = sorted(_authors(session, record_id))
+                context = _duplicate_context(session, kind, record_id, related_names)
                 for candidate in _candidates(
                     session,
                     kind,
@@ -1747,48 +1796,26 @@ def _merge_provenance(
 def _merge_author_texts(writes: EntityWriter, person_id: uuid.UUID) -> None:
     """Consolidate compatible texts whose author identities now coincide."""
     session = writes.session
-    credits = session.exec(
-        select(TextContribution).where(
-            col(TextContribution.text_id).in_(
-                select(TextContribution.text_id).where(TextContribution.person_id == person_id)
-            )
+    authored_ids = {
+        text_id
+        for text_id, role in session.exec(
+            select(TextContribution.text_id, TextContribution.role).where(TextContribution.person_id == person_id)
         )
-    ).all()
-    authors: dict[uuid.UUID, set[uuid.UUID]] = {}
-    for credit in credits:
-        if canonical_role(credit.role) == "author":
-            authors.setdefault(credit.text_id, set()).add(credit.person_id)
-    groups: dict[tuple[str, frozenset[uuid.UUID]], list[uuid.UUID]] = {}
-    for text in session.exec(select(Text).where(col(Text.id).in_(authors))):
-        if person_id in authors[text.id]:
-            groups.setdefault((normalize(text.title), frozenset(authors[text.id])), []).append(text.id)
-    for ids in groups.values():
-        if len(ids) < 2:
-            continue
+        if canonical_role(role) == "author"
+    }
+    texts = list(session.exec(select(Text).where(col(Text.id).in_(authored_ids))))
+    for ids in duplicate_text_groups(session, texts):
         preview = _entity_merge_preview(session, EntityType.TEXT, ids, None)
-        conflicts = {field["field"] for field in preview["fields"] if field["conflict"]}
-        if conflicts - {"title"}:
+        conflicts = text_merge_conflicts(preview)
+        if conflicts:
             LOG.warning(
                 "Texts %s still have conflicting fields after person merge %s; merge them manually: %s",
                 sorted(map(str, ids)),
                 person_id,
-                sorted(conflicts - {"title"}),
+                sorted(conflicts),
             )
             continue
-        choices = (
-            {
-                "title": next(
-                    option["entity_id"]
-                    for field in preview["fields"]
-                    if field["field"] == "title"
-                    for option in field["options"]
-                    if option["value"] == preview["result"]["title"]
-                )
-            }
-            if "title" in conflicts
-            else {}
-        )
-        _apply_entity_merge(writes, preview, choices=choices, require_choices=True, automatic=True)
+        _apply_entity_merge(writes, preview, choices=_text_title_choices(preview), require_choices=True, automatic=True)
 
 
 def _prepare_link_merge(writes: EntityWriter, kind: EntityType, target_id: uuid.UUID, duplicate_id: uuid.UUID) -> None:
@@ -1921,7 +1948,13 @@ def merge_entity_fields(kind: EntityType, states: list[dict]) -> tuple[dict, lis
                 "field": field,
                 "value": value,
                 "options": values,
-                "conflict": len(values) > 1 and not isinstance(value, list),
+                "conflict": len(values) > 1
+                and not isinstance(value, list)
+                and not (
+                    kind == EntityType.PERSON
+                    and field == "name"
+                    and all(names_match(value, option["value"]) for option in values)
+                ),
             }
         )
     if kind == EntityType.PERSON:
@@ -2012,6 +2045,14 @@ def _apply_entity_merge(
     target = session.get(ENTITY_MODELS[kind], uuid.UUID(preview["target_id"]))
     if target is None:
         raise ValueError("Merge target no longer exists")
+    if kind == EntityType.TEXT:
+        from backend.texts import add_title  # ruff: ignore[import-outside-top-level]
+
+        for state in preview["records"]:
+            text = session.get(Text, uuid.UUID(state["record"]["id"]))
+            if text is None:
+                raise ValueError("Selected text no longer exists")
+            add_title(session, text, state["record"]["title"])
     before = entity_snapshot(target)
     approved_ids = {uuid.UUID(state["record"]["id"]) for state in preview["records"]}
     aliases = session.exec(
@@ -2166,6 +2207,203 @@ def merge_people(
         choices=choices,
         require_choices=False,
     )
+
+
+def _normalize_person_rows(writes: EntityWriter, people: list[Person], *, apply: bool) -> int:
+    changed = 0
+    for person in people:
+        validated = revalidate(person, {})
+        changes = {
+            "name": validated.name,
+            "alt_names": [name for name in validated.alt_names if name != validated.name],
+        }
+        if any(getattr(person, field) != value for field, value in changes.items()):
+            changed += 1
+            if apply:
+                writes.update(person, changes)
+            else:
+                for field, value in changes.items():
+                    setattr(person, field, value)
+    if apply:
+        writes.finish()
+    return changed
+
+
+def _source_identity_conflicts(preview: dict) -> bool:
+    external_ids: dict[str, set[str]] = {}
+    for state in preview["records"]:
+        for source in [*state["sources"], *state["source_records"]]:
+            external_id = source.get("external_id")
+            if external_id and not external_id.startswith(("directors:", "creators:")):
+                external_ids.setdefault(source["source_id"], set()).add(external_id)
+    return any(len(ids) > 1 for ids in external_ids.values())
+
+
+def _person_merge_conflicts(preview: dict) -> set[str]:
+    conflicts = {field["field"] for field in preview["fields"] if field["conflict"]} - {"name"}
+    if _source_identity_conflicts(preview):
+        conflicts.add("source identity")
+    return conflicts
+
+
+def text_merge_conflicts(preview: dict) -> set[str]:
+    """Keep distinct translations, adaptations and conflicting metadata out of automatic merges."""
+    conflicts = {field["field"] for field in preview["fields"] if field["conflict"]} - {"title"}
+    if _source_identity_conflicts(preview):
+        conflicts.add("source identity")
+    for role in ("translator", "adapter"):
+        credits = {
+            frozenset(
+                credit["person_id"]
+                for credit in state["references"].get("textcontribution.text_id", [])
+                if canonical_role(credit["role"]) == role
+            )
+            for state in preview["records"]
+        }
+        if len(credits) > 1:
+            conflicts.add(role)
+    languages = {
+        frozenset(state["record"]["languages"]) for state in preview["records"] if state["record"]["languages"]
+    }
+    if len(languages) > 1:
+        conflicts.add("languages")
+    parents = {
+        frozenset(
+            (edge["source_text_id"], edge["relation"])
+            for edge in state["references"].get("textlineage.derived_text_id", [])
+        )
+        for state in preview["records"]
+    }
+    if len(parents) > 1:
+        conflicts.add("lineage")
+    return conflicts
+
+
+def _text_title_choices(preview: dict) -> dict[str, str]:
+    for field in preview["fields"]:
+        if field["field"] == "title" and field["conflict"]:
+            option = next(option for option in field["options"] if option["value"] == preview["result"]["title"])
+            return {"title": option["entity_id"]}
+    return {}
+
+
+def normalize_texts(*, apply: bool = False) -> dict:
+    """Preview or atomically merge equivalent titles with identical non-empty author sets."""
+    report: dict = {"merged": 0, "groups": [], "skipped": []}
+    with get_session() as session, session.no_autoflush:
+        texts = list(session.exec(select(Text).order_by(col(Text.id)).with_for_update()))
+        for group in duplicate_text_groups(session, texts):
+            preview = _entity_merge_preview(session, EntityType.TEXT, group, min(group))
+            entry = {
+                "target_id": preview["target_id"],
+                "titles": [state["record"]["title"] for state in preview["records"]],
+            }
+            conflicts = text_merge_conflicts(preview)
+            if conflicts:
+                report["skipped"].append({**entry, "conflicts": sorted(conflicts)})
+                continue
+            report["groups"].append(entry)
+            if apply:
+                merge_entities_in_session(
+                    session,
+                    EntityType.TEXT,
+                    group,
+                    target_id=preview["target_id"],
+                    revision=preview["revision"],
+                    actor_id="maintenance:normalize-texts",
+                    choices=_text_title_choices(preview),
+                )
+            report["merged"] += len(group) - 1
+        if apply:
+            session.commit()
+        else:
+            session.rollback()
+    return report
+
+
+def _delete_credit_placeholder(writes: EntityWriter, person: Person) -> None:
+    session = writes.session
+    for model, field, rows in _references(session, EntityType.PERSON, person.id):
+        nullable = sa_inspect(model).columns[field].nullable
+        for row in rows:
+            if nullable:
+                writes.track(row)
+                setattr(row, field, None)
+            else:
+                writes.record(row, "delete")
+                session.delete(row)
+    statements = [
+        select(EntitySource).where(EntitySource.entity_type == EntityType.PERSON, EntitySource.entity_id == person.id),
+        select(SourceRecord).where(SourceRecord.entity_type == EntityType.PERSON, SourceRecord.entity_id == person.id),
+        select(EntityRedirect).where(
+            EntityRedirect.entity_type == EntityType.PERSON,
+            or_(col(EntityRedirect.old_id) == person.id, col(EntityRedirect.target_id) == person.id),
+        ),
+    ]
+    for statement in statements:
+        for row in session.exec(statement):
+            writes.record(row, "delete")
+            session.delete(row)
+    for case in session.exec(
+        select(ReconciliationCase).where(
+            ReconciliationCase.entity_type == EntityType.PERSON,
+            ReconciliationCase.status == "pending",
+            or_(col(ReconciliationCase.target_id) == person.id, col(ReconciliationCase.duplicate_id) == person.id),
+        )
+    ):
+        case.status = "rejected"
+        case.actor_id = writes.actor_id
+        case.decided_at = dt.datetime.now(dt.UTC)
+        case.decision_note = "Ungültigen Platzhalter 'Frei nach' entfernt."
+        session.add(case)
+    session.flush()
+    writes.record(person, "delete")
+    session.delete(person)
+
+
+def normalize_people(*, apply: bool = False) -> dict:
+    """Plan or atomically apply name cleanup and compatible person merges with audit history."""
+    report: dict = {"normalized": 0, "merged": 0, "groups": [], "skipped": [], "removed": []}
+    with get_session() as session, session.no_autoflush:
+        people = list(session.exec(select(Person).order_by(col(Person.id)).with_for_update()))
+        writes = EntityWriter(session, "maintenance:normalize-people")
+        placeholders = [person for person in people if " ".join(person.name.split()).casefold() == "frei nach"]
+        report["removed"] = [{"id": str(person.id), "name": person.name} for person in placeholders]
+        if apply:
+            for person in placeholders:
+                _delete_credit_placeholder(writes, person)
+        people = [person for person in people if person not in placeholders]
+        report["normalized"] = _normalize_person_rows(writes, people, apply=apply)
+        for group in duplicate_person_groups(session, people):
+            target_id = min(group)
+            preview = _entity_merge_preview(session, EntityType.PERSON, group, target_id)
+            conflicts = _person_merge_conflicts(preview)
+            if conflicts:
+                report["skipped"].append(
+                    {"names": [state["record"]["name"] for state in preview["records"]], "conflicts": sorted(conflicts)}
+                )
+                continue
+            report["groups"].append(
+                {"target_id": str(target_id), "names": [state["record"]["name"] for state in preview["records"]]}
+            )
+            if apply:
+                merge_entities_in_session(
+                    session,
+                    EntityType.PERSON,
+                    group,
+                    target_id=target_id,
+                    revision=preview["revision"],
+                    actor_id="maintenance:normalize-people",
+                    choices={"name": str(target_id)}
+                    if any(field["field"] == "name" and field["conflict"] for field in preview["fields"])
+                    else {},
+                )
+            report["merged"] += len(group) - 1
+        if apply:
+            session.commit()
+        else:
+            session.rollback()
+    return report
 
 
 def _credit_rows(

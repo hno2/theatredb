@@ -29,6 +29,7 @@ from backend.models import (
     Text,
     TextContribution,
 )
+from backend.people import names_match
 from backend.production_import import (
     OPERATION,
     TITLE_THRESHOLD,
@@ -79,6 +80,21 @@ def test_shared_staging_year_survives_upload(db, theatre) -> None:
     production = rows(db, Production)[0]
     assert production.premiere == dt.datetime(2026, 1, 1)
     assert production.premiere_precision == "year"
+
+
+def test_json_uploads_reuse_greedy_text_titles_with_same_author(db, theatre) -> None:
+    for index, title in enumerate(("Ein Sommernachtstraum", "Sommer-Nachts Traum")):
+        upload(
+            theatre,
+            {
+                "title": f"Production {index}",
+                "url": f"https://theatre.example/title-{index}",
+                "author": "William Shakespeare",
+                "text": {"title": title, "authors": ["William Shakespeare"]},
+            },
+        )
+    assert len(rows(db, Text)) == 1
+    assert len({row.text_id for row in rows(db, Production)}) == 1
 
 
 def test_performance_dates_survive_uploads_and_review(db, theatre) -> None:
@@ -895,6 +911,140 @@ def test_invalid_upload_writes_nothing(db, theatre) -> None:
         )
     assert not rows(db, Source)
     assert not rows(db, Production)
+
+
+@pytest.mark.parametrize(
+    "prefix", ["nach ", "frei nach ", "  FREI \t NACH  ", "frei nach dem Buch/Film von ", "nach dem Roman von ", "von "]
+)
+def test_prefixed_people_reuse_existing_author_in_json(db, theatre, prefix) -> None:
+    author = save(db, Person(name="Berthold Brecht", type=["author"]))[0]
+    record = {
+        "title": "Brecht play",
+        "url": "https://theatre.example/brecht",
+        "author": f"{prefix}Berthold Brecht",
+        "memberships": [{"name": f"{prefix}Berthold Brecht", "type": "author", "role_name": "author"}],
+        "text": {"title": "Brecht play", "authors": [f"{prefix}Berthold Brecht"]},
+    }
+    assert upload(theatre, record)["created"] == ["Brecht play"]
+    assert upload(theatre, record)["unchanged"] == ["Brecht play"]
+    assert [person.id for person in rows(db, Person)] == [author.id]
+    assert [credit.person_id for credit in rows(db, ProductionMembership)] == [author.id]
+    assert [credit.person_id for credit in rows(db, TextContribution)] == [author.id]
+
+
+def test_person_name_gate_normalizes_validated_and_direct_writes(db) -> None:
+    assert Person.model_validate({"name": "frei nach Berthold Brecht"}).name == "Berthold Brecht"
+    person = save(db, Person(name="nach Berthold Brecht"))[0]
+    assert person.name == "Berthold Brecht"
+    with Session(db) as session:
+        stored = session.get(Person, person.id)
+        assert stored is not None
+        stored.name = "FREI NACH Hans von Brandenburg"
+        session.commit()
+        session.refresh(stored)
+        assert stored.name == "Hans von Brandenburg"
+    for name in ("nach", "frei nach", "  "):
+        with pytest.raises(ValueError, match="Person name must not be empty"):
+            Person.model_validate({"name": name})
+        with Session(db) as session:
+            session.add(Person(name=name))
+            with pytest.raises(ValueError, match="Person name must not be empty"):
+                session.flush()
+    assert len(rows(db, Person)) == 1
+
+
+def test_author_phrase_and_aliases_share_the_persistence_gate(db) -> None:
+    person = save(
+        db,
+        Person(
+            name="frei nach dem Buch/Film von Bla",
+            alt_names=["Nach Johann W. Goethe", "frei nach Johann W. Goethe"],
+        ),
+    )[0]
+    assert person.name == "Bla"
+    assert person.alt_names == ["Johann W. Goethe"]
+
+
+@pytest.mark.parametrize("variant", ["jean paul beard", "JeanPaulBeard", "Jean-Paul Beard", "Jean\u2014Paul Beard"])
+def test_spelling_variants_reuse_author_text_and_keep_alias(db, theatre, variant) -> None:
+    record = {
+        "title": "Shared work",
+        "url": "https://theatre.example/shared",
+        "author": "Jean-Paul Béard",
+        "text": {"title": "Shared work", "authors": ["Jean-Paul Béard"]},
+    }
+    upload(theatre, record)
+    person = rows(db, Person)[0]
+    text = rows(db, Text)[0]
+    incoming = {**record, "author": variant, "text": {"title": "Shared work", "authors": [variant]}}
+    assert upload(theatre, incoming)["merged"] == ["Shared work"]
+    assert upload(theatre, incoming)["unchanged"] == ["Shared work"]
+    assert [(row.id, row.alt_names) for row in rows(db, Person)] == [(person.id, [variant])]
+    assert [row.id for row in rows(db, Text)] == [text.id]
+    assert len(rows(db, ProductionMembership)) == 1
+
+
+@pytest.mark.parametrize("same_production", [True, False])
+def test_middle_initial_match_is_limited_to_same_production(db, theatre, same_production) -> None:
+    original = {
+        "title": "Original",
+        "url": "https://theatre.example/original",
+        "memberships": [{"name": "Simon J. Klug", "type": "director", "role_name": "Regie"}],
+    }
+    upload(theatre, original)
+    person = rows(db, Person)[0]
+    incoming = {
+        **original,
+        "memberships": [{"name": "Simon Klug", "type": "director", "role_name": "Regie"}],
+    }
+    if not same_production:
+        incoming.update(title="Different", url="https://theatre.example/different")
+    result = upload(theatre, incoming)
+    assert not result["review"]
+    assert len(rows(db, Person)) == (1 if same_production else 2)
+    if same_production:
+        assert rows(db, Person)[0].id == person.id
+        assert rows(db, Person)[0].alt_names == ["Simon Klug"]
+        assert len(rows(db, ProductionMembership)) == 1
+
+
+def test_ambiguous_middle_initials_do_not_choose_a_person(db, theatre) -> None:
+    record = {
+        "title": "Ensemble",
+        "url": "https://theatre.example/ensemble",
+        "memberships": [{"name": name, "type": "actor"} for name in ("Simon J. Klug", "Simon K. Klug")],
+    }
+    upload(theatre, record)
+    upload(theatre, {**record, "memberships": [{"name": "Simon Klug", "type": "actor"}]})
+    assert {person.name for person in rows(db, Person)} == {"Simon J. Klug", "Simon K. Klug", "Simon Klug"}
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        ("Simon J. Klug", "Simon Josef Klug", True),
+        ("Simon J. Klug", "Simon K. Klug", False),
+        ("Simon Josef Klug", "Simon Klug", False),
+        ("Simon J. Klug", "S. Klug", False),
+        ("Simon J. Klug Jr.", "Simon Klug", False),
+    ],
+)
+def test_initial_matching_keeps_other_name_distinctions(left, right, expected) -> None:
+    assert names_match(left, right, allow_initials=True) is expected
+
+
+def test_accented_alias_is_found_in_other_productions(db, theatre) -> None:
+    person = save(db, Person(name="Primary Name", alt_names=["Jean-Paul Béard"]))[0]
+    upload(
+        theatre,
+        {
+            "title": "Alias",
+            "url": "https://theatre.example/alias",
+            "memberships": [{"name": "JeanPaulBeard", "type": "actor"}],
+        },
+    )
+    assert [row.id for row in rows(db, Person)] == [person.id]
+    assert rows(db, Person)[0].alt_names == ["Jean-Paul Béard", "JeanPaulBeard"]
 
 
 def test_cli_import_requires_existing_theatre_and_infers_capture_date(db, theatre, tmp_path) -> None:

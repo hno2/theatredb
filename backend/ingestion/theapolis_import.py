@@ -354,6 +354,14 @@ def merge_scoped_entities(
     )
     by_key = {(row.source_id, row.record_key): row for row in mappings}
     unsupported = _scoped_unsupported(session, source_id, kind, ids, [*mappings, *links], by_key)
+    if kind == EntityType.TEXT:
+        titles = {identity: entity.title for identity, entity in entities.items() if isinstance(entity, Text)}
+        unsupported.update(
+            identity
+            for members in groups.values()
+            if len({titles[identity] for identity in members}) > 1
+            for identity in members
+        )
     deferred = {name: members for name, members in groups.items() if members & unsupported}
     conflicting = [
         name

@@ -48,6 +48,61 @@ represented by that SHA. When building an image directly, pass
 `--build-arg THEATERDB_COMMIT="$(git rev-parse HEAD)"` to `docker build`.
 Without a build SHA, the link points to the repository and reports an unknown commit.
 
+### Normalize existing people
+
+After updating dependencies and applying pending migrations, preview name cleanup
+and compatible duplicate merges:
+
+```bash
+uv sync --all-groups
+uv run python -m backend.db migrate
+uv run python -m backend.db normalize-people
+```
+
+Back up the database, inspect the reported groups, and pause imports/crawler workers
+before applying:
+
+```bash
+uv run python -m backend.db normalize-people --apply
+```
+
+The default is read-only. `--apply` normalizes primary/secondary names and merges
+matching people atomically, retaining secondary names, references, source records,
+redirects, and history. Matching ignores case, accents, hyphens, and whitespace;
+missing/expanded middle initials require an unambiguous shared production.
+As with reviewed person merges, compatible works may also be consolidated.
+Conflicting metadata or source IDs are reported and skipped. Ambiguous initial
+matches remain separate for manual duplicate review. Greedy name equivalence can
+still join different people with equivalent names; review the dry run carefully.
+Standalone `Frei nach` placeholder people are listed under `removed` and deleted
+only with `--apply`, together with their credits and source links. Productions,
+texts, and valid people remain; deletion history is retained.
+
+### Merge existing text-title variants
+
+Theatre JSON and publisher imports share title matching that ignores leading
+German/English articles, case, accents, punctuation, and spaces. For example,
+`Ein Sommernachtstraum` matches `Sommer-Nachts Traum`, and `A Summernights Dream`
+matches `The Summernights Dream`. Broader matches require identical, complete,
+non-empty author identities; stored display titles and title variants are retained.
+
+Preview equivalent-title duplicates already in the database:
+
+```bash
+uv run python -m backend.db normalize-texts
+```
+
+Back up the database, review the groups, and pause imports/crawler workers before applying:
+
+```bash
+uv run python -m backend.db normalize-texts --apply
+```
+
+The default is read-only. Applying merges is atomic and retains references, title
+variants, source records, redirects, and audit history. Conflicting metadata/source
+IDs, translators/adapters, languages, or source-work lineage are reported and skipped.
+Different works by the same author can still have equivalent titles; inspect the dry run.
+
 ### Read-only API
 
 After installing dependencies and applying database migrations as above, run:

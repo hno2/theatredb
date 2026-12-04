@@ -48,12 +48,19 @@ from backend.models import (
     Source,
     SourceRecord,
     Text,
-    TextContribution,
     TheapolisImportCheckpoint,
     TheapolisProfileCache,
 )
+from backend.people import person_name_key
 from backend.production_import import author_name
-from backend.reconciliation import canonical_url, merge_entities, normalize, preview_entity_merge, validate_payload
+from backend.reconciliation import (
+    canonical_url,
+    merge_entities,
+    preview_entity_merge,
+    text_merge_conflicts,
+    validate_payload,
+)
+from backend.text_identity import duplicate_text_groups
 from backend.user_management import get_session, init_db
 
 SITE = "https://www.theapolis.de"
@@ -1488,7 +1495,11 @@ def _merge_groups(
             skipped.extend(conflicting)
             for name, identities in deferred.items():
                 preview = preview_entity_merge(kind, identities)
-                conflicts = {field["field"] for field in preview["fields"] if field["conflict"]}
+                conflicts = (
+                    text_merge_conflicts(preview)
+                    if kind == EntityType.TEXT
+                    else {field["field"] for field in preview["fields"] if field["conflict"]}
+                )
                 if conflicts - {"title"}:
                     skipped.append(name)
                     continue
@@ -1507,7 +1518,7 @@ def _merge_groups(
                             if option["value"] == preview["result"]["title"]
                         )
                     }
-                    if "title" in conflicts
+                    if any(field["field"] == "title" and field["conflict"] for field in preview["fields"])
                     else {},
                 )
                 redirects.update(dict.fromkeys(identities, target))
@@ -1526,19 +1537,21 @@ def _merge_groups(
 def _merge_people_by_name(
     session: Session, source_id: uuid.UUID, names: set[str] | None = None
 ) -> dict[uuid.UUID, uuid.UUID]:
-    """Merge Theapolis people sharing an exact name unless several Theapolis profiles prove homonyms."""
+    """Merge equivalent Theapolis names unless several Theapolis profiles prove homonyms."""
     LOG.info("Loading Theapolis people for name matching")
     groups: dict[str, set[uuid.UUID]] = {}
     profiles: dict[str, set[str]] = {}
+    selected_names = {person_name_key(name) for name in names} if names is not None else None
     for identity, name, external_id in session.exec(
         select(Person.id, Person.name, SourceRecord.external_id)
         .join(SourceRecord, col(SourceRecord.entity_id) == Person.id)
         .where(SourceRecord.source_id == source_id, SourceRecord.entity_type == EntityType.PERSON)
     ):
-        if names is None or name in names:
-            groups.setdefault(name, set()).add(identity)
+        key = person_name_key(name)
+        if selected_names is None or key in selected_names:
+            groups.setdefault(key, set()).add(identity)
             if external_id is not None and external_id.startswith("detail:profile:"):
-                profiles.setdefault(name, set()).add(external_id)
+                profiles.setdefault(key, set()).add(external_id)
     session.commit()
     selections = {
         name: identities
@@ -1553,28 +1566,18 @@ def _merge_texts(
 ) -> dict[uuid.UUID, uuid.UUID]:
     """Merge Theapolis texts with the same normalized title and the same non-empty author set."""
     LOG.info("Loading Theapolis texts for title and author matching")
-    titles = dict(
+    texts = list(
         session.exec(
-            select(Text.id, Text.title)
+            select(Text)
             .join(SourceRecord, col(SourceRecord.entity_id) == Text.id)
             .where(SourceRecord.source_id == source_id, SourceRecord.entity_type == EntityType.TEXT)
             .distinct()
         ).all()
     )
-    authors: dict[uuid.UUID, set[uuid.UUID]] = {}
-    for text_id, person_id in session.exec(select(TextContribution.text_id, TextContribution.person_id)):
-        if text_id in titles:
-            authors.setdefault(text_id, set()).add(person_id)
+    groups = duplicate_text_groups(session, texts)
     session.commit()
-    groups: dict[str, set[uuid.UUID]] = {}
-    for text_id, title in titles.items():
-        if people := authors.get(text_id):
-            key = f"{normalize(title)} | {', '.join(sorted(map(str, people)))}"
-            groups.setdefault(key, set()).add(text_id)
     selections = {
-        key: identities
-        for key, identities in groups.items()
-        if len(identities) > 1 and (text_ids is None or identities & text_ids)
+        str(min(identities)): identities for identities in groups if text_ids is None or identities & text_ids
     }
     return _merge_groups(session, source_id, EntityType.TEXT, selections, "Matching texts")
 
