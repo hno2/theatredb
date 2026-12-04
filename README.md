@@ -35,6 +35,15 @@ The launcher reads `THEATERDB_DEV_RELOAD` from `.env`. With `1`, Python edits
 restart the whole app; in-memory session state resets. With `0` (the default),
 it launches Streamlit normally.
 
+The theatre catalog uses self-hosted MapLibre GL JS for viewport filtering.
+Map tiles are fetched from CARTO. The map lists only theatres with coordinates
+inside the visible area; `bbox=west,south,east,north` in the URL shares the
+viewport alongside search and filter parameters. Map labels follow the sidebar
+language when translations are available. To update the vendored map library,
+change its version in `frontend/map_assets/package.json`, run `npm install --prefix frontend/map_assets`,
+and copy `maplibre-gl.mjs`, `maplibre-gl-worker.mjs`, `maplibre-gl-shared.mjs`,
+`maplibre-gl.css`, and `LICENSE.txt` from the package into `frontend/static/maplibre`.
+
 To run the app and crawler worker in Docker instead:
 
 ```bash

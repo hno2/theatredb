@@ -68,6 +68,18 @@ def _filter_key(filters: Sequence[ColumnElement[bool]]) -> tuple[str, ...]:
     return tuple(str(clause.compile(dialect=dialect, compile_kwargs={"literal_binds": True})) for clause in filters)
 
 
+def catalog_theatre_locations(search: str, filters: Sequence[ColumnElement[bool]]) -> list[dict[str, Any]]:
+    """Cache map locations using the same filter identity as the catalog."""
+    return _catalog_theatre_locations(search, filter_key=_filter_key(filters), _filters=filters)
+
+
+@public_cache
+def _catalog_theatre_locations(
+    search: str, *, filter_key: tuple[str, ...], _filters: Sequence[ColumnElement[bool]]
+) -> list[dict[str, Any]]:
+    return entity_management.catalog_theatre_locations(search, _filters)
+
+
 def catalog_page(
     model: CatalogModel,
     search: str,

@@ -1,4 +1,7 @@
 import datetime as dt
+import math
+from collections.abc import Sequence
+from html import escape
 from math import ceil
 from typing import Literal
 from uuid import UUID
@@ -7,6 +10,7 @@ from zoneinfo import ZoneInfo
 import altair as alt
 import pandas as pd
 import streamlit as st
+from sqlalchemy.sql import ColumnElement
 from sqlmodel import col
 
 from backend.config import TEXT_GENRES
@@ -22,10 +26,13 @@ from backend.user_management import get_session
 from frontend.i18n import gettext_text
 from frontend.management.filters import field_value_options, render_filter_section, render_sort
 from frontend.management.uifactory import _FieldUI
-from frontend.public_data import catalog_page, catalog_suggestions, public_cache
-from frontend.views.helpers import entity_anchor, entity_link, render_tags, theatre_city
-from frontend.views.organization import parse_date, render_production_card
+from frontend.public_data import catalog_page, catalog_suggestions, catalog_theatre_locations, public_cache
+from frontend.views.catalog_map import parse_bbox, theatre_map
+from frontend.views.helpers import entity_anchor, entity_link, has_coordinates, render_tags, theatre_city
+from frontend.views.organization import _PRODUCTION_CARD_CSS, parse_date, render_production_card
+from frontend.views.overview import theater_map
 from frontend.views.settings import verified_only
+from frontend.views.staging_hover import staging_hover
 from frontend.views.text import author_links, text_badges
 
 PAGE_SIZE = 12
@@ -157,17 +164,35 @@ def _render_entry(kind: str, entry: dict) -> None:
             render_tags(text_badges(entry))
         return
     title = entry["name"]
+    if kind == "organization":
+        anchor = entity_anchor(title, kind, entry["id"], path="detail")
+        count = entry["production_count"]
+        theatre_meta = " · ".join(
+            filter(
+                None,
+                (
+                    f"{count} {'Produktion' if count == 1 else 'Produktionen'}",
+                    theatre_city(title, entry.get("address_locality")),
+                    entry.get("address_country"),
+                ),
+            )
+        )
+        with st.container(key=f"theatre-card-{entry['id']}"):
+            st.html(
+                _PRODUCTION_CARD_CSS
+                + f'<article class="production-card"><div class="production-card-title"><h4>{anchor}</h4>'
+                + '<span class="production-card-chevron" aria-hidden="true">&#8250;</span></div>'
+                + f'<p class="production-card-meta">{escape(theatre_meta)}</p></article>'
+            )
+            render_tags(entry.get("tags") or [])
+        return
     st.markdown(entity_anchor(title, kind, entry["id"], path="detail"), unsafe_allow_html=True)
     meta: list[str | None]
     count = entry["production_count"]
     meta = [f"{count} {'Produktion' if count == 1 else 'Produktionen'}"]
-    if kind == "organization":
-        meta.extend((theatre_city(title, entry.get("address_locality")), entry.get("address_country")))
-    elif kind == "person":
+    if kind == "person":
         meta.extend((entry.get("nationality"), ", ".join(entry.get("type") or [])))
     st.text(" · ".join(filter(None, meta)), width="stretch")
-    if kind == "organization":
-        render_tags(entry.get("tags") or [])
 
 
 def _render_summary(kind: str, chart_title: str, data: list[tuple[str, int]]) -> None:
@@ -205,19 +230,22 @@ def _upcoming(limit: int) -> tuple[list[dict], int]:
     today = dt.datetime.now(ZoneInfo("Europe/Berlin")).date()
     entries = []
     total = 0
-    for offset in range(0, limit, 100):
+    offset = 0
+    while True:
         batch, total = catalog_page(
             Production,
             "",
             [],
-            limit=min(100, limit - offset),
+            limit=100,
             offset=offset,
             upcoming_from=dt.datetime.combine(today, dt.time()),
         )
         entries.extend(batch)
-        if len(entries) >= total:
+        today_count = sum(parse_date(entry["premiere"]) == today for entry in entries)
+        if len(entries) >= total or (len(entries) - today_count >= limit):
             break
-    return entries, total
+        offset += len(batch)
+    return entries[: today_count + limit], total
 
 
 def _premiere_group(entry: dict, today: dt.date) -> str:
@@ -241,8 +269,8 @@ def _load_more_upcoming() -> None:
 
 
 def _render_entries(kind: str, entries: list[dict]) -> None:
-    if kind == "production":
-        grid = st.grid(3, min_column_width=280, gap="medium")
+    if kind in {"production", "organization"}:
+        grid = st.grid(2 if kind == "organization" else 3, min_column_width=280, gap="medium")
         for entry in entries:
             with grid.cell():
                 _render_entry(kind, entry)
@@ -259,12 +287,47 @@ def _render_upcoming(upcoming: list[dict], count: int) -> None:
         else "Premieren mit konkretem Datum, in zeitlicher Reihenfolge"
     )
     today = dt.datetime.now(ZoneInfo("Europe/Berlin")).date()
-    groups: dict[str, list[dict]] = {}
+    highlighted = staging_hover(upcoming, key="upcoming_hover")
+    points = {}
     for entry in upcoming:
-        groups.setdefault(_premiere_group(entry, today), []).append(entry)
-    for label, entries in groups.items():
-        st.subheader(label, anchor=False)
-        _render_entries("production", entries)
+        org = entry.get("organization") or {}
+        if org.get("id") and has_coordinates(org.get("latitude"), org.get("longitude")):
+            entity_id = str(org["id"])
+            points[entity_id] = {
+                "id": entity_id,
+                "name": org["name"],
+                "city": theatre_city(org["name"], org.get("address_locality")),
+                "lat": org["latitude"],
+                "lon": org["longitude"],
+                "detail": "",
+                "color": [255, 170, 0, 255] if entity_id == highlighted else [29, 92, 74, 230],
+                "radius": 11 if entity_id == highlighted else 7,
+                "draw_order": int(entity_id == highlighted),
+            }
+    cards, map_column = st.columns([2, 1], gap="medium")
+    with cards:
+        grid = st.grid(2, min_column_width=280, gap="medium")
+        previous = None
+        for entry in upcoming[:4]:
+            label = _premiere_group(entry, today)
+            with grid.cell():
+                if label != previous:
+                    st.subheader(label, anchor=False)
+                _render_entry("production", entry)
+            previous = label
+    with map_column:
+        if points:
+            st.pydeck_chart(
+                theater_map(pd.DataFrame(points.values()), selection_hint=False),
+                key="upcoming_map",
+                height=380,
+                alt="Theater der kommenden Premieren",
+            )
+            st.caption("Karte zeigt Theaterstandorte, nicht unbedingt Spielorte.")
+        else:
+            st.caption("Für diese Premieren sind keine Theaterkoordinaten hinterlegt.")
+    continued = _premiere_group(upcoming[3], today) if len(upcoming) > 4 else None
+    _render_upcoming_groups(upcoming[4:], today, columns=3, continued=continued)
     if len(upcoming) < count:
         st.button(
             "Mehr laden",
@@ -272,6 +335,109 @@ def _render_upcoming(upcoming: list[dict], count: int) -> None:
             icon=":material/expand_more:",
             on_click=_load_more_upcoming,
         )
+
+
+def _render_upcoming_groups(entries: list[dict], today: dt.date, *, columns: int, continued: str | None = None) -> None:
+    groups: dict[str, list[dict]] = {}
+    for entry in entries:
+        groups.setdefault(_premiere_group(entry, today), []).append(entry)
+    for label, group in groups.items():
+        if label != continued:
+            st.subheader(label, anchor=False)
+        grid = st.grid(columns, min_column_width=280, gap="medium")
+        for entry in group:
+            with grid.cell():
+                _render_entry("production", entry)
+
+
+def _viewport_filter(viewport: dict | None) -> list:
+    if not viewport:
+        return []
+    try:
+        south, west, north, east = (float(viewport[name]) for name in ("south", "west", "north", "east"))
+    except KeyError, TypeError, ValueError:
+        raise ValueError("Invalid theatre map viewport") from None
+    if not all(math.isfinite(value) for value in (south, west, north, east)) or south > north or west > east:
+        raise ValueError("Invalid theatre map viewport")
+    latitude = col(Organization.latitude).between(max(-90, south), min(90, north))
+    if east - west >= 360:
+        return [latitude]
+    west, east = ((value + 180) % 360 - 180 for value in (west, east))
+    longitude = col(Organization.longitude)
+    return [latitude, longitude.between(west, east) if west <= east else (longitude >= west) | (longitude <= east)]
+
+
+@st.fragment
+def _theatre_results(
+    query: str,
+    filters: Sequence[ColumnElement[bool]],
+    values: dict,
+    only_verified: bool,
+    sort_by: Literal["name", "premiere"],
+    descending: bool,
+) -> None:
+    locations = catalog_theatre_locations(query, filters)
+    bbox = st.query_params.get("bbox")
+    try:
+        viewport = parse_bbox(bbox)
+    except ValueError:
+        st.error("Ungültiger Kartenausschnitt in der URL.")
+        return
+    page_filters = [
+        *filters,
+        col(Organization.latitude).between(-90, 90),
+        col(Organization.longitude).between(-180, 180),
+        *_viewport_filter(viewport),
+    ]
+    page_key = f"catalog_organization_page_{hash((query, repr(values), only_verified, sort_by, descending, bbox))}"
+    page = st.session_state.get(page_key, 1)
+    entries, total = catalog_page(
+        Organization,
+        query,
+        page_filters,
+        limit=PAGE_SIZE,
+        offset=(page - 1) * PAGE_SIZE,
+        sort_by=sort_by,
+        descending=descending,
+    )
+    pages = max(1, ceil(total / PAGE_SIZE))
+    if page > pages:
+        page = pages
+        entries, _ = catalog_page(
+            Organization,
+            query,
+            page_filters,
+            limit=PAGE_SIZE,
+            offset=(page - 1) * PAGE_SIZE,
+            sort_by=sort_by,
+            descending=descending,
+        )
+    st.caption(f"{total:,} Treffer".replace(",", "."))
+    if locations:
+        grid = st.grid(3, min_column_width=280, gap=("small", "medium"))
+        for index in range(2):
+            with grid.cell():
+                if index < len(entries):
+                    _render_entry("organization", entries[index])
+                else:
+                    st.empty()
+        with grid.cell(row_span=3):
+            theatre_map(locations, entries, bbox, key="catalog_theatre_map")
+            st.caption("Die Liste zeigt Theater im sichtbaren Kartenausschnitt")
+        for entry in entries[2:]:
+            with grid.cell():
+                _render_entry("organization", entry)
+    else:
+        st.caption("Für diese Theater sind keine Koordinaten hinterlegt.")
+        _render_entries("organization", entries)
+    if not entries:
+        st.info(
+            ("Keine Theater im sichtbaren Kartenausschnitt." if viewport else "Keine Treffer.")
+            + " Passe die Suche oder die Filter an."
+            + (" In den Einstellungen kannst du auch ungeprüfte Theater einblenden." if only_verified else "")
+        )
+    if pages > 1:
+        st.pagination(pages, key=page_key, default=page)
 
 
 def render_statistics() -> None:
@@ -327,6 +493,11 @@ def render_catalog(kind: str) -> None:
         _render_suggestions(kind, catalog_suggestions(model, query, filters))
 
     unfiltered = not (query or values.keys() - {"Geplante Premieren ausblenden"})
+    if kind == "organization":
+        with results:
+            heading.header(f"Alle {title}" if unfiltered else "Treffer", anchor=False)
+            _theatre_results(query, filters, values, only_verified, sort_by, descending)
+        return
     page_filters = list(filters)
     upcoming, upcoming_count = (
         _upcoming(st.session_state.get("upcoming_limit", UPCOMING_PAGE_SIZE))
@@ -368,14 +539,16 @@ def render_catalog(kind: str) -> None:
 
     with results:
         heading.header(f"Alle {title}" if unfiltered else "Treffer", anchor=False)
-        if not entries:
-            st.info(
-                "Keine Treffer. Passe die Suche oder die Filter an."
-                + (" In den Einstellungen kannst du auch ungeprüfte Theater einblenden." if only_verified else "")
-            )
-            return
-        st.caption(f"{total:,} Treffer".replace(",", "."))
-        with st.container(gap="small"):
-            _render_entries(kind, entries)
-        if pages > 1:
-            st.pagination(pages, key=page_key, default=page)
+        with st.container():
+            if not entries:
+                st.info(
+                    "Keine Treffer."
+                    + " Passe die Suche oder die Filter an."
+                    + (" In den Einstellungen kannst du auch ungeprüfte Theater einblenden." if only_verified else "")
+                )
+                return
+            st.caption(f"{total:,} Treffer".replace(",", "."))
+            with st.container(gap="small"):
+                _render_entries(kind, entries)
+            if pages > 1:
+                st.pagination(pages, key=page_key, default=page)

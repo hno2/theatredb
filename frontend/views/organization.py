@@ -39,15 +39,16 @@ LOG = logging.getLogger(__name__)
 
 _PRODUCTION_CARD_CSS = """
 <style>
-[class*="st-key-production-card-"] {
+:is([class*="st-key-production-card-"], [class*="st-key-theatre-card-"]) {
     padding: 1rem; height: 100%; box-sizing: border-box; gap: .25rem; justify-content: space-between;
     border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-left-width: 5px; border-radius: 2px;
 }
 [class*="st-key-production-card-"] button { min-height: 0; padding: 0; line-height: 1; }
-[class*="st-key-production-card-"]:has(.production-card-title a:hover),
-[class*="st-key-production-card-"]:has(.production-card-title a:focus-visible) {
+:is([class*="st-key-production-card-"], [class*="st-key-theatre-card-"]):has(.production-card-title a:hover),
+:is([class*="st-key-production-card-"], [class*="st-key-theatre-card-"]):has(.production-card-title a:focus-visible) {
     border-top-color: currentColor; border-right-color: currentColor; border-bottom-color: currentColor;
 }
+[class*="st-key-theatre-card-"] { border-left-color: var(--st-green-color, #1d5c4a); }
 .production-card { position: relative; }
 .production-card-title { display: flex; align-items: start; gap: 1rem; margin-bottom: .75rem; }
 .production-card-title h4 { margin: 0; padding: 0; font-size: 1.35rem; line-height: 1.35; }
