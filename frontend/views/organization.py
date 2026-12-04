@@ -2,6 +2,7 @@ import ipaddress
 import logging
 import re
 import socket
+from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from html import escape
 from textwrap import shorten
@@ -300,7 +301,12 @@ def production_card_heading(label: str, production_id: str) -> str:
 
 
 def render_production_card_content(
-    production_id: str, content: str, tags: list[str] | None = None, *, card_tags: list[str] | None = None
+    production_id: str,
+    content: str,
+    tags: list[str] | None = None,
+    *,
+    card_tags: list[str] | None = None,
+    actions: Callable[[], None] | None = None,
 ) -> None:
     """Share card styling and personal controls across production previews."""
     normalized = {" ".join(tag.casefold().split()) for tag in (card_tags if card_tags is not None else tags or [])}
@@ -318,7 +324,12 @@ def render_production_card_content(
             tags = [*(tags or []), next(tag for tag in card_tags if " ".join(tag.casefold().split()) in aliases)]
     with st.container(key=f"production-card-{production_id}"):
         marker = f'<span class="production-type-{kind}" hidden></span>' if kind else ""
-        if tags:
+        if actions is not None:
+            st.html(_PRODUCTION_CARD_CSS + content + marker)
+            if tags:
+                render_tags(tags)
+            actions()
+        elif tags:
             st.html(_PRODUCTION_CARD_CSS + content + marker)
             with st.container(horizontal=True, vertical_alignment="center"):
                 badges = "".join(f"<span>{escape(tag)}</span>" for tag in dict.fromkeys(tags))

@@ -6,7 +6,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 from streamlit.testing.v1 import AppTest
 
-from backend import library
+from backend import library, user_management
 from backend.models import (
     LibraryEntry,
     LibraryVisit,
@@ -17,7 +17,7 @@ from backend.models import (
     Text,
     TextLineage,
 )
-from frontend import auth
+from frontend import auth, public_data
 from frontend.views import personal
 from frontend.views import text as text_view
 
@@ -147,6 +147,24 @@ def test_mixed_playlist_is_ordered_idempotent_and_deletion_keeps_entries(session
     session.flush()
     assert session.exec(select(PlaylistItem)).all() == []
     assert library.status(session, user, "text", text.id)["rating"] == 3
+
+
+def test_collection_includes_theatre_coordinates_and_shared_card_tags(session):
+    owner = _user(session)
+    theatre = Organization(name="Theater", address_locality="Köln", latitude=0, longitude=0)
+    production = Production(name="Oper", organization=theatre, tags=["Oper"])
+    text = Text(title="Text")
+    session.add_all([production, text])
+    session.commit()
+    for kind, target in [("production", production.id), ("text", text.id)]:
+        library.set_want(session, owner, kind, target, True)
+    rows = {row["kind"]: row for row in library.collection(session, owner)}
+    assert rows["production"]["organization_id"] == theatre.id
+    assert (rows["production"]["latitude"], rows["production"]["longitude"]) == (0, 0)
+    assert rows["production"]["city"] == "Köln"
+    assert rows["production"]["card_tags"] == ["Oper"]
+    assert rows["text"]["organization_id"] is None
+    assert rows["text"]["card_tags"] == []
 
 
 def test_stagings_cover_family_and_label_premieres(session):
@@ -324,7 +342,7 @@ def test_card_actions_hidden_when_anonymous_and_filled_when_set(app_db):
     assert "_want " in style
     assert "_rating " not in style
     app.feedback[0].set_value(2)
-    app.button[-1].click().run()  # opinion form submit
+    next(button for button in app.button if "opinion_" in (button.key or "")).click().run()
     assert not app.exception
     rating = next(item for item in app.get("popover") if item.proto.popover.help == "3 von 5 Sternen")
     assert rating.proto.popover.type == "tertiary"
@@ -394,3 +412,166 @@ def test_dev_flag_controls_local_admin(app_db, monkeypatch, flag, admin):
     assert not app.exception
     who = app.session_state["who"]
     assert (who and who.is_admin) == admin
+
+
+COLLECTION = """
+import runpy
+import streamlit as st
+st.session_state["_principal"] = st.session_state.who
+runpy.run_path("frontend/views/collection.py")
+"""
+
+
+def _collection_app(app_db, monkeypatch, owner):
+    monkeypatch.setattr(user_management, "get_session", lambda: Session(app_db))
+    app = AppTest.from_string(COLLECTION)
+    app.session_state.who = auth.Principal(owner, "Reader", is_admin=False)
+    return app
+
+
+def test_diary_keeps_repeat_visits_and_opinions_and_filters_map(app_db, monkeypatch):
+    with Session(app_db) as session:
+        owner = _user(session)
+        theatre = Organization(name="Theater", latitude=48, longitude=8)
+        production = Production(name="Staging", organization=theatre)
+        text = Text(title="Opinion only")
+        session.add_all([production, text])
+        session.commit()
+        library.add_visit(session, owner, "production", production.id, "watched", TODAY)
+        library.add_visit(session, owner, "production", production.id, "watched", TODAY - dt.timedelta(days=1))
+        library.add_visit(session, owner, "production", production.id, "watched", None)
+        library.set_opinion(session, owner, "text", text.id, 1, "Private review")
+        session.commit()
+    maps = []
+    monkeypatch.setattr(text_view, "_render_staging_map", lambda rows, *args, **kwargs: maps.append(rows))
+    app = _collection_app(app_db, monkeypatch, owner)
+    app.query_params["tab"] = "tagebuch"
+    app.run()
+    assert not app.exception
+    assert [tab.label for tab in app.tabs] == [
+        "Merkliste :gray-badge[0]",
+        "Tagebuch :gray-badge[4]",
+        "Listen :gray-badge[0]",
+    ]
+    assert len(maps[-1]) == 3
+    assert len({row["id"] for row in maps[-1]}) == 3
+    assert any(item.value == "Private review" for item in app.text)
+    html = "\n".join(item.proto.body for item in app.get("html"))
+    assert "diary-date-right" in html and "diary-date-left" in html
+    assert html.count('<p class="diary-date ') == 2
+    assert TODAY.strftime("%d.%m.%Y") in html
+    assert any(heading.value == "Ohne Datum" for heading in app.subheader)
+    app.multiselect(key="diary_year").set_value([TODAY.year]).run()
+    assert not app.exception
+    assert len(maps[-1]) == 2
+    assert not any(heading.value == "Ohne Datum" for heading in app.subheader)
+    assert not any(item.value == "Private review" for item in app.text)
+    app.button(key="diary_reset").click().run()
+    app.text_input(key="diary_search").input("Opinion only").run()
+    assert not app.exception
+    assert maps[-1] == []
+    assert any(item.value == "Private review" for item in app.text)
+
+
+@pytest.mark.parametrize("kind", ["production", "text"])
+def test_collection_add_search_logs_watch_or_read(app_db, monkeypatch, kind):
+    with Session(app_db) as session:
+        owner = _user(session)
+        target = Production(name="Found") if kind == "production" else Text(title="Found")
+        session.add(target)
+        session.commit()
+        target_id = target.id
+    monkeypatch.setattr(
+        public_data,
+        "catalog_page",
+        lambda *args, **kwargs: ([{"id": str(target_id), "name": "Found", "title": "Found"}], 1),
+    )
+    app = _collection_app(app_db, monkeypatch, owner).run()
+    app.segmented_control(key="collection_add_kind").set_value(kind)
+    app.text_input(key="collection_add_search").input("Found").run()
+    app.selectbox(key=f"collection_add_target_{kind}").set_value(str(target_id)).run()
+    app.date_input[0].set_value(TODAY)
+    next(button for button in app.button if button.label == "Speichern").click().run()
+    assert not app.exception
+    with Session(app_db) as session:
+        state = library.status(session, owner, kind, target_id)
+        assert len(state["watches" if kind == "production" else "reads"]) == 1
+        assert state["watches" if kind == "production" else "reads"][0].visited_on == TODAY
+    assert app.tabs[1].label == "Tagebuch :gray-badge[1]"
+
+
+def test_collection_card_adds_list_and_rating_without_leaving_diary(app_db, monkeypatch):
+    with Session(app_db) as session:
+        owner = _user(session)
+        production = Production(name="Staging")
+        session.add(production)
+        session.commit()
+        target_id = production.id
+        library.add_visit(session, owner, "production", target_id, "watched", TODAY)
+        session.commit()
+    monkeypatch.setattr(text_view, "_render_staging_map", lambda *args, **kwargs: None)
+    app = _collection_app(app_db, monkeypatch, owner)
+    app.query_params["tab"] = "tagebuch"
+    app.run()
+    app.feedback[0].set_value(0)
+    next(button for button in app.button if "opinion_" in (button.key or "")).click().run()
+    next(field for field in app.text_input if field.label == "Neue Liste").input("Favorites")
+    next(button for button in app.button if button.label == "Hinzufügen").click().run()
+    assert not app.exception
+    assert app.session_state["collection_tabs"] == "Tagebuch :gray-badge[1]"
+    assert app.tabs[2].label == "Listen :gray-badge[1]"
+    with Session(app_db) as session:
+        state = library.status(session, owner, "production", target_id)
+        assert state["rating"] == 1
+        assert len(state["playlists"]) == 1
+
+
+def test_collection_bookmark_is_only_action_that_removes_wish(app_db, monkeypatch):
+    with Session(app_db) as session:
+        owner = _user(session)
+        production = Production(name="Staging")
+        session.add(production)
+        session.commit()
+        target_id = production.id
+        library.set_want(session, owner, "production", target_id, True)
+        session.commit()
+    app = _collection_app(app_db, monkeypatch, owner).run()
+    assert not any(button.label == "Nicht mehr merken" for button in app.button)
+    controls = app.get("popover")
+    assert {item.proto.popover.help for item in controls} >= {
+        "Gesehen",
+        "Bewerten",
+        "Zu einer Liste hinzufügen",
+    }
+    assert all(item.proto.popover.type == "tertiary" for item in controls)
+    next(button for button in app.button if "watched_" in (button.key or "")).click().run()
+    app.feedback[0].set_value(2)
+    next(button for button in app.button if "opinion_" in (button.key or "")).click().run()
+    with Session(app_db) as session:
+        assert library.status(session, owner, "production", target_id)["want"]
+    display = next(item.proto.body for item in app.get("html") if "3/5" in item.proto.body)
+    assert display.count("width:1em;height:1em") == 5
+    assert display.count('data-filled="true"') == 3
+    assert display.count('data-filled="false"') == 2
+    next(button for button in app.button if (button.key or "").endswith("_want")).click().run()
+    assert not app.exception
+    assert app.tabs[0].label == "Merkliste :gray-badge[0]"
+    with Session(app_db) as session:
+        state = library.status(session, owner, "production", target_id)
+        assert not state["want"]
+        assert state["rating"] == 3
+        assert len(state["watches"]) == 1
+
+
+def test_collection_url_tab_survives_count_changes(app_db, monkeypatch):
+    with Session(app_db) as session:
+        owner = _user(session)
+    app = _collection_app(app_db, monkeypatch, owner)
+    app.query_params["tab"] = "listen"
+    app.run()
+    assert app.session_state["collection_tabs"] == "Listen :gray-badge[0]"
+    app.text_input[1].input("New list")
+    next(button for button in app.button if button.label == "Anlegen").click().run()
+    assert not app.exception
+    assert app.session_state["collection_tabs"] == "Listen :gray-badge[1]"
+    assert app.query_params["tab"] == "listen"

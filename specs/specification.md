@@ -249,7 +249,22 @@ Signed-in users keep a private library: **Merken** (wish list), **Gelesen**
 (texts), **Gesehen** (visits, optionally with production and date), 1–5 stars
 with a private Rezension, and named lists such as **Must see**. Actions sit as
 an icon row on text and production pages; **Meine Sammlung** shows Merkliste,
-Tagebuch, Bewertungen and Listen. Anonymous visitors browse freely and get a
+Tagebuch (including ratings/reviews) and Listen, each with a count badge. The diary
+is a continuous vertical date spine with cards and muted dates alternating
+left/right, shared catalogue styling, search and filters,
+and the existing hover/focus-linked theatre map. Undated visits and opinions without
+a visit are grouped under **Ohne Datum** below the dated timeline; the map follows
+the diary filters and represents theatre
+locations, not confirmed performance venues. An expandable add action searches
+productions/texts to log a watch/read directly, and collection cards can add entries
+to existing or new lists. Cards share right-aligned, borderless visit, bookmark,
+rating and list icons in the same final row as the rating (or entry type).
+Controls use equal 16px icon boxes, centered in 24px click targets, without
+redundant popover chevrons. Ratings vertically center equal-size stars and an
+explicit `3/5` count;
+only the bookmark action removes a wish. Tabs have stable URLs
+(`?tab=merkliste`, `?tab=tagebuch`, `?tab=listen`) independent of count badges.
+Anonymous visitors browse freely and get a
 gentle login nudge. Sign-in uses native Streamlit OIDC; `THEATERDB_DEV_AUTH=1`
 gives local admin access. Catalogue management is admin-only.
 

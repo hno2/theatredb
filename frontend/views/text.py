@@ -132,7 +132,7 @@ def render_stagings(rows: list[dict], *, only_current: bool = False) -> None:
     st.caption(_("Premiere dates, not confirmed performances. Check the theatre's schedule."))
 
 
-def _render_staging_map(rows: list[dict], text_id: str, highlighted: str | None = None) -> None:
+def _render_staging_map(rows: list[dict], text_id: str, highlighted: str | None = None, *, diary: bool = False) -> None:
     locations: dict[str, dict] = {}
     priority = {status: index for index, status in enumerate(STATUS)}
     for row in sorted(rows, key=lambda row: row["start"].isoformat() if row.get("start") else "", reverse=True):
@@ -164,14 +164,14 @@ def _render_staging_map(rows: list[dict], text_id: str, highlighted: str | None 
         )
         if has_coordinates(row.get("latitude"), row.get("longitude"))
     ]
-    st.markdown(f"#### {_('Locations')}")
+    st.markdown("#### Besuchte Theater" if diary else f"#### {_('Locations')}")
     if points:
         frame = pd.DataFrame(points)
         st.pydeck_chart(
             theater_map(frame, selection_hint=False),
             key=f"text_map_{text_id}",
             height=380,
-            alt=_("Theatres with recorded productions of this work"),
+            alt="Theater im gefilterten Tagebuch" if diary else _("Theatres with recorded productions of this work"),
         )
         selected = next((point for point in points if point["id"] == highlighted), None)
         st.caption(
@@ -179,21 +179,25 @@ def _render_staging_map(rows: list[dict], text_id: str, highlighted: str | None 
             if selected
             else _("Hover or focus a card to highlight its theatre.")
         )
-        with st.container(horizontal=True, gap="small"):
-            for status, label in [
-                ("upcoming", _("Upcoming premiere")),
-                ("recent", _("Recent premiere")),
-                ("past", _("Past / undated")),
-            ]:
-                st.badge(label, color=STATUS_COLORS[status][0])
-        st.caption(
-            _("{mapped} of {total} theatres located. Includes past productions, not a current schedule.").format(
-                mapped=len(points), total=len(locations)
+        if diary:
+            st.caption(f"{len(points)} von {len(locations)} Theatern verortet.")
+        else:
+            with st.container(horizontal=True, gap="small"):
+                for status, label in [
+                    ("upcoming", _("Upcoming premiere")),
+                    ("recent", _("Recent premiere")),
+                    ("past", _("Past / undated")),
+                ]:
+                    st.badge(label, color=STATUS_COLORS[status][0])
+            st.caption(
+                _("{mapped} of {total} theatres located. Includes past productions, not a current schedule.").format(
+                    mapped=len(points), total=len(locations)
+                )
             )
-        )
     else:
         st.caption(_("No theatre coordinates recorded yet."))
-    st.caption(_("All recorded theatres, independent of list filters."))
+    if not diary:
+        st.caption(_("All recorded theatres, independent of list filters."))
     st.caption(_("Theatre locations, not confirmed performance venues."))
 
 

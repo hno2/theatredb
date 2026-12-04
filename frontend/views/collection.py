@@ -1,15 +1,22 @@
-"""Meine Sammlung: Merkliste, Tagebuch, Bewertungen and Listen of the signed-in user."""
+"""Private collection with shared cards, a visit timeline and named lists."""
+
+import uuid
+from html import escape
 
 import streamlit as st
 
 from backend import library
+from backend.models import Production, Text
+from backend.search import SearchError, parse_search
 from backend.user_management import get_session
-from frontend.auth import login_button, principal
-from frontend.views.helpers import entity_link
-from frontend.views.personal import NUDGE, save
-from frontend.views.text import render_stagings, stagings
-
-ICONS = {"text": ":material/menu_book:", "production": ":material/theater_comedy:"}
+from frontend.auth import Principal, login_button, principal
+from frontend.management.filters import filter_panel, render_active_filters, reset_filters
+from frontend.public_data import catalog_page
+from frontend.views.helpers import entity_anchor, theatre_label
+from frontend.views.organization import production_card_heading, render_production_card_content
+from frontend.views.personal import NUDGE, _visit_form, render_collection_actions, render_rating, save
+from frontend.views.staging_hover import staging_hover
+from frontend.views.text import _render_staging_map, render_stagings, stagings
 
 st.title("Meine Sammlung")
 user = principal()
@@ -23,71 +30,257 @@ with get_session() as session:
     lists = library.playlists(session, user.id)
 
 
-def heading(entry: dict) -> None:
-    """Icon, linked title and theatre for one entry."""
-    label = entry["title"] + (f" — {entry['theatre']}" if entry["theatre"] else "")
-    st.markdown(ICONS[entry["kind"]], help="Text" if entry["kind"] == "text" else "Produktion")
-    entity_link(label, entry["kind"], str(entry["target_id"]))
+def card(entry: dict, key: str, owner: Principal) -> None:
+    """Use catalogue card styling, with collection-local controls and text links."""
+    title = (
+        production_card_heading(entry["title"], str(entry["target_id"]))
+        if entry["kind"] == "production"
+        else '<div class="production-card-title"><h4>'
+        + entity_anchor(entry["title"], "text", str(entry["target_id"]), path="detail")
+        + "</h4></div>"
+    )
+    where = theatre_label(entry["theatre"] or "", entry["city"])
+    content = f'<article class="production-card">{title}<p class="production-card-meta">{escape(where)}</p></article>'
+
+    def actions() -> None:
+        kind_label = "Text" if entry["kind"] == "text" else "Produktion"
+        if entry["rating"]:
+            st.caption(kind_label)
+        if entry["review"]:
+            st.text(entry["review"])
+        with st.container(horizontal=True, vertical_alignment="center", wrap=False, gap=4, key=f"card-footer-{key}"):
+            with st.container(width="stretch"):
+                if entry["rating"]:
+                    render_rating(entry["rating"])
+                else:
+                    st.caption(kind_label)
+            render_collection_actions(owner, entry, key)
+
+    render_production_card_content(key, content, entry["card_tags"], actions=actions)
 
 
-wish_tab, diary_tab, review_tab, list_tab = st.tabs(
-    [
-        ":material/bookmark: Merkliste",
-        ":material/history_edu: Tagebuch",
-        ":material/star: Bewertungen",
-        ":material/list: Listen",
-    ]
+with st.expander("Lektüre / Theaterbesuch hinzufügen", icon=":material/add:", key="collection_add"):
+    kind = st.segmented_control(
+        "Was eintragen?",
+        ["production", "text"],
+        default="production",
+        format_func=lambda value: "Gesehen" if value == "production" else "Gelesen",
+        key="collection_add_kind",
+    )
+    query = st.text_input(
+        "Produktion oder Text suchen",
+        type="search",
+        live="500ms",
+        key="collection_add_search",
+        placeholder="Titel, Theater oder Ort",
+        max_chars=500,
+    ).strip()
+    if query and kind:
+        try:
+            parse_search(query)
+            results, total = catalog_page(
+                Production if kind == "production" else Text, query, [], limit=12, relevance=True
+            )
+        except SearchError as error:
+            st.error(str(error))
+        else:
+            options = {
+                row["id"]: (
+                    row["name"]
+                    + " — "
+                    + theatre_label(
+                        (row.get("organization") or {}).get("name", ""),
+                        (row.get("organization") or {}).get("address_locality"),
+                    )
+                    + " — "
+                    + (row.get("premiere") or "Datum unbekannt")
+                    if kind == "production"
+                    else row["title"]
+                )
+                for row in results
+            }
+            if options:
+                st.caption(f"{len(results)} von {total} Treffern. Suche eingrenzen, falls der passende Eintrag fehlt.")
+                chosen = st.selectbox(
+                    "Treffer",
+                    list(options),
+                    format_func=options.__getitem__,
+                    index=None,
+                    key=f"collection_add_target_{kind}",
+                )
+                if chosen:
+                    _visit_form(
+                        user,
+                        kind,
+                        uuid.UUID(chosen),
+                        "watched" if kind == "production" else "read",
+                        {},
+                        prefix="collection_add_",
+                    )
+            else:
+                st.caption("Keine Treffer. Titel, Theater oder Ort ändern.")
+
+wishes = [entry for entry in entries if entry["want"]]
+visits = sorted(
+    ((visit, entry) for entry in entries for visit in entry["visits"]),
+    key=lambda pair: (pair[0].visited_on is not None, pair[0].visited_on, pair[0].created_at, str(pair[0].id)),
+    reverse=True,
 )
+opinions = [entry for entry in entries if not entry["visits"] and (entry["rating"] or entry["review"])]
+labels = [
+    f"Merkliste :gray-badge[{len(wishes)}]",
+    f"Tagebuch :gray-badge[{len(visits) + len(opinions)}]",
+    f"Listen :gray-badge[{len(lists)}]",
+]
 
-with wish_tab:
-    wishes = [entry for entry in entries if entry["want"]]
-    if not wishes:
-        st.caption("Noch nichts gemerkt. Auf Text- oder Produktionsseiten :material/bookmark_border: wählen.")
-    for entry in wishes:
-        with st.container(border=True):
-            heading(entry)
+
+def sync_tab() -> None:
+    """Keep URLs independent of changing count badges."""
+    st.query_params["tab"] = st.session_state["collection_tabs"].split(" :gray-badge[")[0].casefold()
+
+
+# Native tabs bind the complete label; dynamic counts would invalidate shared links.
+tab_labels = {label.split(" :gray-badge[")[0].casefold(): label for label in labels}
+st.session_state["collection_tabs"] = tab_labels.get(st.query_params.get("tab", "merkliste").casefold(), labels[0])
+wish_tab, diary_tab, list_tab = st.tabs(labels, key="collection_tabs", on_change=sync_tab)
+
+if wish_tab.open:
+    with wish_tab:
+        if not wishes:
+            st.caption("Noch nichts gemerkt. Auf Text- oder Produktionsseiten „Merken“ wählen.")
+        for entry in wishes:
+            key = f"wish-{entry['entry_id']}"
+            card(entry, key, user)
             if entry["kind"] == "text":
                 with st.expander("Wo läuft das?", icon=":material/location_on:"):
                     render_stagings(stagings(entry["target_id"]), only_current=True)
 
-with diary_tab:
-    visits = sorted(
-        ((visit, entry) for entry in entries for visit in entry["visits"]),
-        key=lambda pair: (pair[0].visited_on is not None, pair[0].visited_on, pair[0].created_at),
-        reverse=True,
-    )
-    if not visits:
-        st.caption("Noch keine Lektüre oder Theaterbesuche eingetragen.")
-    for visit, entry in visits:
-        with st.container(border=True, horizontal=True, vertical_alignment="center"):
-            icon = ":material/menu_book:" if visit.kind == "read" else ":material/visibility:"
-            st.markdown(f"{icon} {visit.visited_on.strftime('%d.%m.%Y') if visit.visited_on else '—'}")
-            heading(entry)
+if diary_tab.open:
+    with diary_tab:
+        defaults = {"diary_search": "", "diary_kind": [], "diary_theatre": [], "diary_year": [], "diary_rated": False}
+        with filter_panel("diary_filters", 5) as grid:
+            with grid.cell():
+                search = st.text_input("Suche", type="search", live="500ms", key="diary_search").strip().casefold()
+            with grid.cell():
+                kinds = st.multiselect("Eintrag", ["Gesehen", "Gelesen", "Nur Bewertung"], key="diary_kind")
+            with grid.cell():
+                theatres = st.multiselect(
+                    "Theater", sorted({e["theatre"] for e in entries if e["theatre"]}), key="diary_theatre"
+                )
+            with grid.cell():
+                years = st.multiselect(
+                    "Jahr",
+                    sorted({v.visited_on.year for v, _ in visits if v.visited_on}, reverse=True),
+                    key="diary_year",
+                )
+            with grid.cell():
+                rated = st.checkbox("Nur mit Bewertung / Rezension", key="diary_rated")
+            st.button("Filter zurücksetzen", key="diary_reset", on_click=reset_filters, args=(defaults,))
+        active = {
+            label: value
+            for label, value in [
+                ("Suche", search),
+                ("Eintrag", kinds),
+                ("Theater", theatres),
+                ("Jahr", years),
+                ("Bewertung", rated),
+            ]
+            if value
+        }
+        render_active_filters(active)
 
-with review_tab:
-    rated = [entry for entry in entries if entry["rating"] or entry["review"]]
-    if not rated:
-        st.caption("Noch keine Sterne oder Rezensionen.")
-    for entry in rated:
-        with st.container(border=True):
-            heading(entry)
-            if entry["rating"]:
-                st.markdown("★" * entry["rating"] + "☆" * (5 - entry["rating"]), help=f"{entry['rating']} von 5")
-            if entry["review"]:
-                st.text(entry["review"])
+        def matches(entry: dict, label: str) -> bool:
+            """Match the shared diary filters without treating undated visits as dated."""
+            return (
+                (
+                    not search
+                    or search
+                    in " ".join(str(entry[field] or "") for field in ("title", "theatre", "city", "review")).casefold()
+                )
+                and (not kinds or label in kinds)
+                and (not theatres or entry["theatre"] in theatres)
+                and (not rated or bool(entry["rating"] or entry["review"]))
+            )
 
-with list_tab:
-    with st.form("new_playlist", clear_on_submit=True, border=False):
-        name = st.text_input("Neue Liste", placeholder="z. B. Must see")
-        if st.form_submit_button("Anlegen", icon=":material/add:"):
-            save(library.create_playlist, user.id, name, done="Liste angelegt")
-            st.rerun()
-    for playlist in lists:
-        items = [entry for entry in entries if playlist.id in entry["playlists"]]
-        with st.expander(f"{playlist.name} ({len(items)})", icon=":material/list:"):
-            for entry in sorted(items, key=lambda e: e["playlists"][playlist.id]):
-                with st.container(horizontal=True, vertical_alignment="center"):
-                    heading(entry)
+        shown = [
+            (visit, entry)
+            for visit, entry in visits
+            if matches(entry, "Gelesen" if visit.kind == "read" else "Gesehen")
+            and (not years or (visit.visited_on and visit.visited_on.year in years))
+        ]
+        unrouted = [entry for entry in opinions if not years and matches(entry, "Nur Bewertung")]
+        st.caption(f"{len(shown) + len(unrouted)} von {len(visits) + len(opinions)} Einträgen")
+        if not shown and not unrouted:
+            st.caption(
+                "Keine Einträge für diese Filter. Filter zurücksetzen oder oben Lektüre / Theaterbesuch hinzufügen."
+            )
+        rows = [
+            {**entry, "id": f"visit-{visit.id}", "status": "recent", "start": None}
+            for visit, entry in shown
+            if visit.kind == "watched"
+        ]
+        highlighted = staging_hover(rows, key="diary_hover")
+        st.html("""
+<style>
+.st-key-diary_timeline {
+    background: linear-gradient(currentColor, currentColor) center / 2px 100% no-repeat;
+}
+.diary-date { opacity: .6; margin: 0; }
+.diary-date-left { text-align: right; }
+.diary-dot { display: block; margin: auto;
+    width: .6rem; height: .6rem; border-radius: 50%; background: currentColor; }
+@media (max-width: 640px) {
+    .st-key-diary_timeline { background: none; }
+    .diary-date { text-align: left; }
+    .diary-dot { display: none; }
+}
+</style>
+""")
+        with st.container(key="diary_timeline"):
+            for index, (visit, entry) in enumerate((v, e) for v, e in shown if v.visited_on):
+                with st.container(key=f"diary-row-{visit.id}"):
+                    left, dot_column, right = st.columns([1, 0.15, 1], vertical_alignment="center")
+                    with dot_column:
+                        st.html('<span class="diary-dot" aria-hidden="true"></span>')
+                    with right if index % 2 == 0 else left:
+                        day = visit.visited_on.strftime("%d.%m.%Y")
+                        label = "Gelesen" if visit.kind == "read" else "Gesehen"
+                        side = "right" if index % 2 == 0 else "left"
+                        st.html(f'<p class="diary-date diary-date-{side}">{day}<br>{label}</p>')
+                    with left if index % 2 == 0 else right:
+                        card(entry, f"visit-{visit.id}", user)
+        undated = [(visit, entry) for visit, entry in shown if visit.visited_on is None]
+        if undated or unrouted:
+            st.subheader("Ohne Datum", anchor=False)
+            with st.grid(2, min_column_width=260):
+                for visit, entry in undated:
+                    with st.container():
+                        st.caption("Gelesen" if visit.kind == "read" else "Gesehen")
+                        card(entry, f"visit-{visit.id}", user)
+                for entry in unrouted:
+                    with st.container():
+                        st.caption("Bewertung ohne Lektüre / Besuch")
+                        card(entry, f"opinion-{entry['entry_id']}", user)
+        _render_staging_map(rows, "collection", highlighted, diary=True)
+
+if list_tab.open:
+    with list_tab:
+        with st.form("new_playlist", clear_on_submit=True, border=False):
+            name = st.text_input("Neue Liste", placeholder="z. B. Must see")
+            if st.form_submit_button("Anlegen", icon=":material/add:"):
+                save(library.create_playlist, user.id, name, done="Liste angelegt")
+                st.rerun()
+        if not lists:
+            st.caption(
+                "Liste anlegen oder bei einem Eintrag „Liste“ wählen. Texte und Produktionen können zusammen hinein."
+            )
+        for playlist in lists:
+            items = [entry for entry in entries if playlist.id in entry["playlists"]]
+            with st.expander(f"{playlist.name} ({len(items)})", icon=":material/list:"):
+                if not items:
+                    st.caption("Bei einem Eintrag in Merkliste oder Tagebuch „Liste“ wählen, um ihn hinzuzufügen.")
+                for entry in sorted(items, key=lambda e: e["playlists"][playlist.id]):
+                    card(entry, f"list-{playlist.id}-{entry['entry_id']}", user)
                     st.button(
                         "Entfernen",
                         icon=":material/remove:",
@@ -96,13 +289,13 @@ with list_tab:
                         args=(library.remove_from_playlist, user.id, playlist.id, entry["entry_id"]),
                         kwargs={"done": "Entfernt"},
                     )
-            with st.popover("Liste löschen", icon=":material/delete:"):
-                st.caption("Nur die Liste verschwindet; Merkliste, Tagebuch und Bewertungen bleiben.")
-                st.button(
-                    "Endgültig löschen",
-                    type="primary",
-                    key=f"del_list_{playlist.id}",
-                    on_click=save,
-                    args=(library.delete_playlist, user.id, playlist.id),
-                    kwargs={"done": "Liste gelöscht"},
-                )
+                with st.popover("Liste löschen", icon=":material/delete:"):
+                    st.caption("Nur die Liste verschwindet; Merkliste, Tagebuch und Bewertungen bleiben.")
+                    st.button(
+                        "Endgültig löschen",
+                        type="primary",
+                        key=f"del_list_{playlist.id}",
+                        on_click=save,
+                        args=(library.delete_playlist, user.id, playlist.id),
+                        kwargs={"done": "Liste gelöscht"},
+                    )
