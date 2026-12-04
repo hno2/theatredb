@@ -10,6 +10,7 @@ from frontend.views.helpers import (
     render_orif_download,
     theatre_label,
 )
+from frontend.views.mentions import render_description
 from frontend.views.organization import (
     domain_date_label,
     filter_and_sort_productions,
@@ -56,7 +57,7 @@ def render_person_header(data: dict) -> None:
         render_web_link(f"Website {index}", url)
     if (description := data.get("description")) and description.strip():
         st.subheader("Biografie")
-        st.markdown(description)
+        render_description(description, "person", data.get("id"))
 
 
 def render_person(data: dict) -> None:
