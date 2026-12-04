@@ -87,6 +87,23 @@ administrative tools for imports, review, and data maintenance.
   `python -m backend.db normalize-people` previews an existing-data cleanup;
   `--apply` performs compatible merges with references and audit history retained.
   Conflicting metadata/source IDs and ambiguous initial matches are not auto-merged.
+- Production import review can omit any incoming-only person credit, including
+  links to known people, for the current decision. Select one or more rows in
+  the new-links table and use Streamlit's native delete action. Person names,
+  functions and character names can be corrected inline, and new rows can add
+  people (including coauthors split from a combined name). The read-only result
+  column and field comparison update after every confirmed change, using the
+  same validation and matching as save without writing to the database.
+  Edits rerun only the merge screen, not the surrounding queue. Each preview
+  reuses a lightweight person-name index within its request; subsequent previews
+  and save still read fresh database state.
+  Invalid drafts show errors and cannot be saved. Corrections are not applied
+  as renames of existing people.
+  Changing a person's identity drops the original profile URLs and biography
+  from that credit. Existing credits appear separately in a
+  read-only table and cannot be omitted. Omitted authors/translators are also
+  excluded from incoming text metadata, and the decision records the omitted
+  preview indices, edits and manually added credits.
 - Theapolis intentionally merges people with equivalent normalized names,
   including records from earlier imports, unless the group has several distinct
   Theapolis profiles. This can merge different people who share a name. Texts
