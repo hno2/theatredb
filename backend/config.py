@@ -147,6 +147,10 @@ ROLE_TYPE_PATTERNS = [
     (re.compile(pattern, re.IGNORECASE), role) for role, (_, _, pattern) in ROLE_CONFIG.items() if pattern
 ]
 CREDIT_ROLES = frozenset(ROLE_CONFIG) - {"other"}
+# Credit-table labels that describe a production rather than a person.
+NON_CREDIT_LABELS = frozenset({"uraufführung", "deutschsprachige erstaufführung", "deutsche erstaufführung"})
+# Programme departments that identify performer types for otherwise-unclassified character roles.
+DEPARTMENT_PERFORMER_TYPES = {"Schauspiel": "actor", "Oper": "singer", "Ballett": "dancer"}
 
 ENTITY_LABELS = {
     "organization": "Organisationen",

@@ -37,6 +37,7 @@ from backend.models import (
     Source,
     SourceCrawl,
 )
+from backend.production_import import ingest_records
 from backend.reconciliation import preview_case, propose_record, queue_duplicate
 from backend.reconciliation_jobs import enqueue_keep_both, execute_keep_both
 
@@ -73,6 +74,54 @@ def setup_source(db: Engine) -> tuple[Source, Organization]:
         session.refresh(source)
         session.refresh(theatre)
         return source, theatre
+
+
+def test_full_schedule_withdraws_missing_productions_only_for_its_theatre(db) -> None:
+    source, theatre = setup_source(db)
+    old = {
+        "title": "Old play",
+        "url": "https://example.org/old",
+        "performance_dates": ["2026-10-03T19:30"],
+        "performance_venues": {"2026-10-03T19:30": "Großes Haus"},
+        "schedule": {
+            "covered_months": ["2026-10"],
+            "events": [{"identifier": "id1", "start_date": "2026-10-03T19:30"}],
+        },
+    }
+    ingest_records([old], organization_id=theatre.id, source_id=source.id, source_name=source.name, actor_id="test")
+    with Session(db) as session:
+        other = Organization(name="Another theatre")
+        session.add(other)
+        session.commit()
+        session.refresh(other)
+    ingest_records(
+        [{**old, "title": "Elsewhere", "url": "https://example.org/elsewhere"}],
+        organization_id=other.id,
+        source_id=source.id,
+        source_name=source.name,
+        actor_id="test",
+    )
+    new = {
+        "title": "New play",
+        "url": "https://example.org/new",
+        "schedule": {"covered_months": ["2026-10"], "events": []},
+    }
+    records = runner._include_schedule_withdrawals([new], source.id, theatre.id)
+    assert len(records) == 2
+    assert records[1]["url"] == old["url"]
+    assert records[1]["schedule"]["events"] == []
+    ingest_records(
+        records,
+        organization_id=theatre.id,
+        source_id=source.id,
+        source_name=source.name,
+        actor_id="test",
+    )
+    old_production = next(row for row in rows(db, Production) if row.name == "Old play")
+    assert old_production.performance_dates == []
+    assert old_production.performance_venues == {}
+    other_production = next(row for row in rows(db, Production) if row.name == "Elsewhere")
+    assert other_production.performance_dates == old["performance_dates"]
 
 
 def theatre_config(base: str, theatre: Organization) -> dict:

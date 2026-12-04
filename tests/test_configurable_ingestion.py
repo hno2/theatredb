@@ -88,9 +88,15 @@ def test_published_schema_matches_models_and_current_domain_fields(record: dict)
     assert json.loads(schema_file.read_text()) == schema
     Draft202012Validator.check_schema(schema)
     Draft202012Validator(schema, format_checker=FormatChecker()).validate([record])
-    assert set(StagedProduction.model_fields) - {"title", "author", "text", "memberships", "premiere_year"} <= set(
-        Production.model_fields
-    )
+    assert set(StagedProduction.model_fields) - {
+        "title",
+        "author",
+        "text",
+        "memberships",
+        "premiere_year",
+        "schedule",
+        "season_entries",
+    } <= set(Production.model_fields)
     assert set(StagedMembership.model_fields) - {"url", "role_name", "character_name", "external_id"} <= set(
         Person.model_fields
     )
@@ -265,14 +271,18 @@ def test_blank_credit_spacers_preserve_continuation_roles(spacer: str) -> None:
     assert members[3]["type"] == "director"
 
 
-def test_nonempty_credit_row_without_person_still_fails() -> None:
+def test_credit_row_without_person_uses_role_as_name() -> None:
     scraper = ConfigurableScraper(load_config("karlsruhe"))
     html = KARLSRUHE_HTML.replace(
         '<tr><th>Regie</th><td><a href="ensemble/id/3/">Example Director</a></td></tr>',
-        "<tr><th>Regie</th><td>&nbsp;</td></tr>",
+        "<tr><th>Stan Getz Ensemble</th><td>&nbsp;</td></tr>",
     )
-    with pytest.raises(ValueError, match="Required selector"):
-        scraper.parse_page(html, KARLSRUHE_URL, "production")
+    member = next(
+        member
+        for member in scraper.parse_page(html, KARLSRUHE_URL, "production")["memberships"]
+        if member["name"] == "Stan Getz Ensemble"
+    )
+    assert member["role_name"] == "Stan Getz Ensemble"
 
 
 def test_stuttgart_selectors_short_dates_durations_and_multiple_people() -> None:
@@ -807,7 +817,7 @@ async def _local_venue() -> AsyncGenerator[tuple[str, dict, list[str]]]:
         host, port = runner.addresses[0]
         origin = f"http://{host}:{port}/"
         config = load_config("karlsruhe").model_dump(mode="json")
-        config.update(base_url=origin, request_delay=0)
+        config.update(adapter=None, base_url=origin, request_delay=0)
         config["listing"]["urls"] = [origin + "list"]
         yield origin, config, requests
     finally:

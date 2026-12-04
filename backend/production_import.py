@@ -46,6 +46,7 @@ from backend.models import (
     Production,
     ProductionMembership,
     ReconciliationCase,
+    SeasonProduction,
     Source,
     SourceRecord,
     Text,
@@ -64,6 +65,7 @@ from backend.reconciliation import (
     union_values,
     validate_payload,
 )
+from backend.seasons import create_season, save_production
 from backend.texts import family_roots, resolve_staged_text
 from backend.user_management import get_session
 from backend.writes import EntityWriter, SourceObservation, record_source
@@ -72,6 +74,7 @@ OPERATION = "production_upload"
 # Titles at or above this score are treated as "possibly the same production" and reviewed.
 TITLE_THRESHOLD = 0.8
 LIST_FIELDS = frozenset({"tags", "critics", "performance_dates"})
+MAP_FIELDS = frozenset({"performance_venues"})
 # Every source has its own page; a different URL is stored as source link, never a conflict.
 FILL_ONLY_FIELDS = frozenset({"url"})
 PERSON_FILL_FIELDS = ("description", "born", "born_precision", "died", "died_precision", "nationality")
@@ -163,6 +166,7 @@ def prepare_record(record: dict) -> dict:
             "premiere": dt.datetime.fromisoformat(premiere).isoformat() if premiere else None,
             "premiere_precision": record.get("premiere_precision"),
             "performance_dates": record.get("performance_dates", []),
+            "performance_venues": record.get("performance_venues", {}),
             "duration": record.get("duration"),
             "suggested_min_age": record.get("suggested_min_age"),
             "url": record["url"],
@@ -177,6 +181,8 @@ def prepare_record(record: dict) -> dict:
         "authors": list(dict.fromkeys(c["name"] for c in credits if c["role"] == "author")),
         "text": record.get("text"),
         "translators": list(dict.fromkeys(c["name"] for c in credits if c["role"] == "translator")),
+        "schedule": record.get("schedule"),
+        "season_entries": record.get("season_entries", []),
         "record_key": canonical_url(record["url"]),
     }
 
@@ -190,30 +196,57 @@ def _same(field: str, left: object, right: object) -> bool:
     return left == right
 
 
+def _list_field_result(current: object, incoming: object) -> tuple[object, object, str, object]:
+    current = current if isinstance(current, list) else []
+    incoming = incoming if isinstance(incoming, list) else []
+    result = union_values(current, incoming)
+    if not current and not incoming:
+        status = "empty"
+    elif not incoming:
+        status = "kept"
+    elif not current:
+        status = "new"
+    else:
+        status = "same" if result == current else "extended"
+    return current, incoming, status, result
+
+
+def _map_field_result(current: object, incoming: object) -> tuple[object, object, str, object]:
+    current = current if isinstance(current, dict) else {}
+    incoming = incoming if isinstance(incoming, dict) else {}
+    conflicts = {key for key, value in incoming.items() if key in current and current[key] != value}
+    result = current if conflicts else {**current, **incoming}
+    if conflicts:
+        status = "conflict"
+    elif not incoming:
+        status = "kept" if current else "empty"
+    elif not current:
+        status = "new"
+    else:
+        status = "same" if result == current else "extended"
+    return current, incoming, status, result
+
+
+def _scalar_field_result(field: str, current: object, incoming: object) -> tuple[str, object]:
+    if current in EMPTY and incoming in EMPTY:
+        return "empty", None
+    if incoming in EMPTY:
+        return "kept", current
+    if current in EMPTY:
+        return "new", incoming
+    if _same(field, current, incoming):
+        return "same", current
+    return ("kept" if field in FILL_ONLY_FIELDS else "conflict"), current
+
+
 def _field_row(field: str, current: object, incoming: object) -> dict:
     """Classify one field: same, new (fills a gap), extended (list), kept (only existing) or conflict."""
     if field in LIST_FIELDS:
-        current = current if isinstance(current, list) else []
-        incoming = incoming if isinstance(incoming, list) else []
-        result = union_values(current, incoming)
-        if not current and not incoming:
-            status = "empty"
-        elif not incoming:
-            status = "kept"
-        elif not current:
-            status = "new"
-        else:
-            status = "same" if result == current else "extended"
-    elif current in EMPTY and incoming in EMPTY:
-        status, result = "empty", None
-    elif incoming in EMPTY:
-        status, result = "kept", current
-    elif current in EMPTY:
-        status, result = "new", incoming
-    elif _same(field, current, incoming):
-        status, result = "same", current
+        current, incoming, status, result = _list_field_result(current, incoming)
+    elif field in MAP_FIELDS:
+        current, incoming, status, result = _map_field_result(current, incoming)
     else:
-        status, result = ("kept" if field in FILL_ONLY_FIELDS else "conflict"), current
+        status, result = _scalar_field_result(field, current, incoming)
     return {
         "field": field,
         "label": FIELD_LABELS[field],
@@ -428,6 +461,9 @@ def _compare(
 ) -> dict:
     current = entity_snapshot(production) if production else {}
     fields = [_field_row(field, current.get(field), item["incoming"].get(field)) for field in FIELD_LABELS]
+    if item.get("schedule") is not None:
+        venue_row = next(row for row in fields if row["field"] == "performance_venues")
+        venue_row["status"], venue_row["result"] = "kept", venue_row["existing"]
     date_row = next(row for row in fields if row["field"] == "premiere")
     old, new = current.get("premiere"), item["incoming"].get("premiere")
     old_precision, new_precision = current.get("premiere_precision"), item["incoming"].get("premiere_precision")
@@ -546,6 +582,132 @@ def _apply_text(session: Session, production: Production, item: dict, *, replace
     return True
 
 
+def _apply_programme(
+    writes: EntityWriter,
+    production: Production,
+    item: dict,
+    source_id: uuid.UUID,
+    captured_at: dt.datetime | None,
+    actor_id: str | None,
+) -> bool:
+    if item.get("schedule") is None and not item.get("season_entries"):
+        return False
+    session = writes.session
+    records = session.exec(
+        select(SourceRecord).where(
+            SourceRecord.entity_type == EntityType.PRODUCTION,
+            SourceRecord.source_id == source_id,
+        )
+    ).all()
+    previous = next((row for row in records if row.record_key == item["record_key"]), None)
+    if (
+        previous
+        and previous.captured_at
+        and (captured_at is None or captured_at < previous.captured_at.replace(tzinfo=dt.UTC))
+    ):
+        return False
+    changed = False
+    schedule = item.get("schedule")
+    if schedule is not None:
+        old_incoming = (previous.payload.get("incoming") or {}) if previous else {}
+        old_dates = set(old_incoming.get("performance_dates", []))
+        removed = {date for date in old_dates if date[:7] in schedule["covered_months"]}
+        old_venues = old_incoming.get("performance_venues", {})
+        removed_venues = {date for date in old_venues if date[:7] in schedule["covered_months"]}
+        changed |= _replace_source_schedule(
+            writes,
+            production,
+            source_id,
+            removed,
+            item["incoming"]["performance_dates"],
+            removed_venues,
+            item["incoming"]["performance_venues"],
+        )
+        ids = {event["identifier"] for event in schedule["events"]}
+        for record in records:
+            if record.record_key == item["record_key"] or not record.payload.get("schedule"):
+                continue
+            if record.captured_at and (captured_at is None or captured_at < record.captured_at.replace(tzinfo=dt.UTC)):
+                continue
+            old_events = record.payload["schedule"]["events"]
+            moved = {event["start_date"] for event in old_events if event["identifier"] in ids}
+            if moved:
+                old = session.get(Production, resolve_id(session, EntityType.PRODUCTION, record.entity_id))
+                if old and old.id != production.id and old.organization_id == production.organization_id:
+                    old_venues = (record.payload.get("incoming") or {}).get("performance_venues", {})
+                    changed |= _replace_source_schedule(
+                        writes,
+                        old,
+                        source_id,
+                        moved,
+                        [],
+                        {date for date in old_venues if date in moved},
+                        {},
+                    )
+    return changed | _apply_seasons(session, production, item.get("season_entries", []), actor_id)
+
+
+def _apply_seasons(session: Session, production: Production, entries: list[dict], actor_id: str | None) -> bool:
+    changed = False
+    for entry in entries:
+        existing = session.exec(
+            select(SeasonProduction).where(
+                SeasonProduction.organization_id == production.organization_id,
+                SeasonProduction.production_id == production.id,
+                SeasonProduction.season_start_year == entry["season_start_year"],
+            )
+        ).one_or_none()
+        date = dt.date.fromisoformat(entry["date"]) if entry["date"] else None
+        if existing and existing.kind == entry["kind"] and existing.date == date:
+            continue
+        if production.organization_id is None:
+            raise ValueError("Season assignment requires a theatre")
+        create_season(session, production.organization_id, entry["season_start_year"], actor_id=actor_id)
+        save_production(
+            session,
+            production.organization_id,
+            production.id,
+            entry["season_start_year"],
+            kind=entry["kind"],
+            date=date,
+            actor_id=actor_id,
+        )
+        changed = True
+    return changed
+
+
+def _replace_source_schedule(
+    writes: EntityWriter,
+    production: Production,
+    source_id: uuid.UUID,
+    removed_dates: set[str],
+    incoming_dates: list[str],
+    removed_venues: set[str],
+    incoming_venues: dict[str, str],
+) -> bool:
+    records = writes.session.exec(
+        select(SourceRecord).where(
+            SourceRecord.entity_type == EntityType.PRODUCTION,
+            SourceRecord.entity_id == production.id,
+            SourceRecord.source_id != source_id,
+        )
+    ).all()
+    protected_dates = {
+        date for record in records for date in (record.payload.get("incoming") or {}).get("performance_dates", [])
+    }
+    protected_venues = {
+        date for record in records for date in (record.payload.get("incoming") or {}).get("performance_venues", {})
+    }
+    dates = sorted(set(production.performance_dates) - (removed_dates - protected_dates) | set(incoming_dates))
+    venues = {
+        date: venue
+        for date, venue in production.performance_venues.items()
+        if date not in removed_venues or date in protected_venues
+    }
+    venues.update({date: venue for date, venue in incoming_venues.items() if date not in protected_venues})
+    return writes.update(production, {"performance_dates": dates, "performance_venues": venues})
+
+
 def apply_production(
     session: Session,
     production: Production | None,
@@ -571,6 +733,9 @@ def apply_production(
             raise ValueError("Only productions of the same theatre can be merged")
         comparison = _compare(session, production, item, organization_id, source_id)
         updates = _production_updates(comparison, item, choices)
+        if item.get("schedule") is not None:
+            updates.pop("performance_dates", None)
+            updates.pop("performance_venues", None)
         changed = writes.update(production, updates)
         text_conflict = "text" in comparison["conflicts"]
         director_choice = choices.get("director", "existing") if "director" in comparison["conflicts"] else "incoming"
@@ -597,6 +762,7 @@ def apply_production(
         session.flush()
     if not text_conflict or choices.get("text") == "incoming":
         changed |= _apply_text(session, production, item, replace=text_conflict)
+    changed |= _apply_programme(writes, production, item, source_id, captured_at, actor_id)
     changed |= record_source(
         session,
         SourceObservation(
@@ -605,7 +771,13 @@ def apply_production(
             entity_id=production.id,
             record_key=item["record_key"],
             external_url=item["record_key"],
-            payload={"incoming": item["incoming"], "credits": item["credits"], "text": item.get("text")},
+            payload={
+                "incoming": item["incoming"],
+                "credits": item["credits"],
+                "text": item.get("text"),
+                "schedule": item.get("schedule"),
+                "season_entries": item.get("season_entries", []),
+            },
             captured_at=captured_at,
         ),
         reassign=True,
@@ -678,6 +850,8 @@ def _queue(
             "external_url": item["record_key"],
             "record_key": item["record_key"],
             "suggested_target_id": str(suggested.id),
+            "schedule": item.get("schedule"),
+            "season_entries": item.get("season_entries", []),
         },
         reason=reason,
         captured_at=captured_at,
@@ -691,6 +865,46 @@ def _queue(
 def _conflict_reason(conflicts: list[str]) -> str:
     labels = {**FIELD_LABELS, "text": "Werk / Autor:in", "director": "Regie"}
     return "Abweichend: " + ", ".join(labels[field] for field in conflicts)
+
+
+def _refresh_linked_programme(
+    session: Session,
+    production: Production,
+    item: dict,
+    source_id: uuid.UUID,
+    captured_at: dt.datetime | None,
+    actor_id: str | None,
+) -> None:
+    writes = EntityWriter(session, actor_id)
+    _apply_programme(writes, production, item, source_id, captured_at, actor_id)
+    previous = session.exec(
+        select(SourceRecord).where(
+            SourceRecord.source_id == source_id,
+            SourceRecord.entity_type == EntityType.PRODUCTION,
+            SourceRecord.record_key == item["record_key"],
+        )
+    ).one()
+    record_source(
+        session,
+        SourceObservation(
+            source_id=source_id,
+            kind=EntityType.PRODUCTION,
+            entity_id=production.id,
+            record_key=item["record_key"],
+            external_url=item["record_key"],
+            captured_at=captured_at,
+            payload={
+                "incoming": {
+                    **previous.payload.get("incoming", {}),
+                    "performance_dates": item["incoming"]["performance_dates"],
+                    "performance_venues": item["incoming"]["performance_venues"],
+                },
+                "schedule": item["schedule"],
+                "season_entries": item.get("season_entries", []),
+            },
+        ),
+    )
+    writes.finish()
 
 
 def _ingest_one(
@@ -734,6 +948,8 @@ def _ingest_one(
     clean = [row for row, conflicts in compared if not conflicts]
     if len(clean) == 1:
         return "merged" if apply(clean[0])[1] else "unchanged"
+    if linked and item.get("schedule") is not None:
+        _refresh_linked_programme(session, linked, item, source_id, captured_at, actor_id)
     if compared:
         suggested, reason = (
             compared[0][0],
@@ -925,6 +1141,8 @@ def _item(case: ReconciliationCase) -> dict:
         "text": case.context.get("text"),
         "translators": case.context.get("translators", []),
         "record_key": case.record_key,
+        "schedule": case.context.get("schedule"),
+        "season_entries": case.context.get("season_entries", []),
     }
 
 

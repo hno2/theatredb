@@ -18,7 +18,13 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Field, Relationship, SQLModel, UniqueConstraint, col
 
 from backend import search_normalization  # ruff: ignore[unused-import]
-from backend.date_precision import DatePrecision, normalize_dates, performance_date
+from backend.date_precision import (
+    DatePrecision,
+    PerformanceVenues,
+    normalize_dates,
+    normalize_performance_venues,
+    performance_date,
+)
 
 type PerformanceDate = Annotated[str, AfterValidator(performance_date)]
 
@@ -868,6 +874,7 @@ class Production(SourceMixin, DomainModel, table=True):
     premiere: dt.datetime | None = Field(default=None, sa_type=DateTime)
     premiere_precision: DatePrecision | None = None
     performance_dates: list[PerformanceDate] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    performance_venues: PerformanceVenues = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
 
     organization_id: uuid.UUID | None = Field(default=None, foreign_key="organization.id", index=True)
     organization: Organization | None = Relationship(back_populates="productions")
@@ -1032,6 +1039,7 @@ def _normalize_domain_row(_mapper: object, _connection: object, target: DomainMo
         setattr(target, key, value)
     if isinstance(target, Production):
         target.performance_dates = list(dict.fromkeys(performance_date(value) for value in target.performance_dates))
+        target.performance_venues = normalize_performance_venues(target.performance_venues)
 
 
 for _model in (Organization, Person, OrganizationMembership, Text, Production, AwardNomination):

@@ -46,6 +46,67 @@
       "minimum": 0,
       "type": "integer"
     },
+    "PerformanceVenues": {
+      "additionalProperties": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "propertyNames": {
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T(?:[01]\\d|2[0-3]):[0-5]\\d)?$"
+      },
+      "type": "object"
+    },
+    "StagedEvent": {
+      "additionalProperties": false,
+      "description": "One source-owned calendar entry, including withdrawn performances.",
+      "properties": {
+        "identifier": {
+          "$ref": "#/$defs/NonEmptyText"
+        },
+        "start_date": {
+          "$ref": "#/$defs/StagedPerformanceDate"
+        },
+        "event_status": {
+          "default": "EventScheduled",
+          "enum": [
+            "EventScheduled",
+            "EventCancelled",
+            "EventRescheduled"
+          ],
+          "title": "Event Status",
+          "type": "string"
+        },
+        "previous_start_date": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StagedPerformanceDate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        }
+      },
+      "required": [
+        "identifier",
+        "start_date"
+      ],
+      "title": "StagedEvent",
+      "type": "object"
+    },
     "StagedMembership": {
       "additionalProperties": false,
       "description": "Person fields from Person, plus the source's production credit.\n\nA scalar type remains accepted for existing Karlsruhe snapshots; new\nproducers may use Person.type's list form. external_id is source metadata,\nnot a database ID; database links are resolved by reconciliation after review.",
@@ -372,6 +433,10 @@
         }
       ]
     },
+    "StagedPerformanceDate": {
+      "pattern": "^(?:(?:000[1-9]|00[1-9]\\d|0[1-9]\\d{2}|[1-9]\\d{3})-(?:(?:01|03|05|07|08|10|12)-(?:0[1-9]|[12]\\d|3[01])|(?:04|06|09|11)-(?:0[1-9]|[12]\\d|30)|02-(?:0[1-9]|1\\d|2[0-8]))|(?:\\d{2}(?:0[48]|[2468][048]|[13579][26])|(?:0[48]|[2468][048]|[13579][26])00)-02-29)(?:T(?:[01]\\d|2[0-3]):[0-5]\\d)?$",
+      "type": "string"
+    },
     "StagedProduction": {
       "additionalProperties": false,
       "description": "Source-facing Production fields; title maps to Production.name and Text.title.",
@@ -411,11 +476,13 @@
         },
         "performance_dates": {
           "items": {
-            "pattern": "^(?:(?:000[1-9]|00[1-9]\\d|0[1-9]\\d{2}|[1-9]\\d{3})-(?:(?:01|03|05|07|08|10|12)-(?:0[1-9]|[12]\\d|3[01])|(?:04|06|09|11)-(?:0[1-9]|[12]\\d|30)|02-(?:0[1-9]|1\\d|2[0-8]))|(?:\\d{2}(?:0[48]|[2468][048]|[13579][26])|(?:0[48]|[2468][048]|[13579][26])00)-02-29)(?:T(?:[01]\\d|2[0-3]):[0-5]\\d)?$",
-            "type": "string"
+            "$ref": "#/$defs/StagedPerformanceDate"
           },
           "title": "Performance Dates",
           "type": "array"
+        },
+        "performance_venues": {
+          "$ref": "#/$defs/PerformanceVenues"
         },
         "premiere_year": {
           "anyOf": [
@@ -466,6 +533,24 @@
           },
           "title": "Critics",
           "type": "array"
+        },
+        "season_entries": {
+          "items": {
+            "$ref": "#/$defs/StagedSeasonProduction"
+          },
+          "title": "Season Entries",
+          "type": "array"
+        },
+        "schedule": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StagedSchedule"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "author": {
           "anyOf": [
@@ -612,6 +697,72 @@
           }
         }
       ]
+    },
+    "StagedSchedule": {
+      "additionalProperties": false,
+      "description": "Published months checked completely; absence outside them proves nothing.",
+      "properties": {
+        "covered_months": {
+          "items": {
+            "pattern": "^[1-9]\\d{3}-(?:0[1-9]|1[0-2])$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Covered Months",
+          "type": "array"
+        },
+        "events": {
+          "items": {
+            "$ref": "#/$defs/StagedEvent"
+          },
+          "title": "Events",
+          "type": "array"
+        }
+      },
+      "required": [
+        "covered_months"
+      ],
+      "title": "StagedSchedule",
+      "type": "object"
+    },
+    "StagedSeasonProduction": {
+      "additionalProperties": false,
+      "description": "Programme evidence, separate from a production's original premiere.",
+      "properties": {
+        "season_start_year": {
+          "maximum": 9998,
+          "minimum": 1000,
+          "title": "Season Start Year",
+          "type": "integer"
+        },
+        "kind": {
+          "enum": [
+            "premiere",
+            "revival"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "date": {
+          "anyOf": [
+            {
+              "format": "date",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Date"
+        }
+      },
+      "required": [
+        "season_start_year",
+        "kind"
+      ],
+      "title": "StagedSeasonProduction",
+      "type": "object"
     },
     "StagedText": {
       "additionalProperties": false,

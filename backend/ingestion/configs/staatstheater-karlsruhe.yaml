@@ -2,9 +2,17 @@ source_id: staatstheater-karlsruhe.de
 organization_name: Badisches Staatstheater Karlsruhe
 base_url: https://www.staatstheater-karlsruhe.de/
 request_delay: 1
+adapter: karlsruhe
 listing:
   urls:
     - https://www.staatstheater-karlsruhe.de/programm/schauspiel/
+    - https://www.staatstheater-karlsruhe.de/programm/oper/
+    - https://www.staatstheater-karlsruhe.de/programm/ballett/
+    - https://www.staatstheater-karlsruhe.de/programm/junges_staatstheater/
+    - https://www.staatstheater-karlsruhe.de/programm/konzert/sinfoniekonzert/
+    - https://www.staatstheater-karlsruhe.de/programm/digitaltheater/
+    - https://www.staatstheater-karlsruhe.de/programm/gastspiel/
+    - https://www.staatstheater-karlsruhe.de/programm/haendel-festspiele/
   selector: h3.recife a[href]
   include: /programm/info/\d+/$
 production:
@@ -48,7 +56,9 @@ credits:
       format: url
       many: true
     carry_role: true
+    default_type: other
     actor_labels: [Mit]
+    ensemble_names: '(?i)kapelle|chor\b|orchest|statisterie|cantus|quartett|solisten|studierende|ballettstudio|schule|ensemble|theater\b|barocco|gesualdo six'
 role_types:
   Bühne: set_designer
   Licht: light_designer

@@ -5,6 +5,9 @@ import logging
 import re
 from collections.abc import Mapping
 from enum import StrEnum
+from typing import Annotated
+
+from pydantic import AfterValidator, StringConstraints, WithJsonSchema
 
 LOG = logging.getLogger(__name__)
 
@@ -145,6 +148,30 @@ def performance_date(value: str) -> str:
         raise ValueError("Performance dates must be local ISO dates or date-times to the minute")
     parsed, precision = parse_date(value)
     return iso_date(parsed, precision)
+
+
+def normalize_performance_venues(value: dict[str, str]) -> dict[str, str]:
+    """Validate date keys and normalize venue names for per-performance locations."""
+    normalized = {}
+    for date, venue in value.items():
+        key = performance_date(date)
+        if key in normalized:
+            raise ValueError(f"Duplicate performance venue date: {key}")
+        normalized[key] = venue.strip()
+    return normalized
+
+
+type PerformanceVenues = Annotated[
+    dict[str, Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]],
+    AfterValidator(normalize_performance_venues),
+    WithJsonSchema(
+        {
+            "type": "object",
+            "propertyNames": {"pattern": r"^\d{4}-\d{2}-\d{2}(?:T(?:[01]\d|2[0-3]):[0-5]\d)?$"},
+            "additionalProperties": {"type": "string", "minLength": 1},
+        }
+    ),
+]
 
 
 def intervals_overlap(

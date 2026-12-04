@@ -44,14 +44,21 @@ paragraph meets the minimum length. Their description stays empty; production
 tables and footer text are not used as substitute biographies.
 
 ```bash
-uv run python -m backend.ingestion.scrape scrape --config karlsruhe --all --no-people
+uv run python -m backend.ingestion.scrape scrape --config karlsruhe --all
 ```
+
+The Karlsruhe adapter follows every published Spielplan month from September,
+all configured programme departments, and enriches linked person profiles once.
 
 The staged JSON contains:
 
 - `performance_dates`: active starts in local theatre time (`YYYY-MM-DDTHH:MM`),
   or date-only when the site publishes no time. Introductions and end times are
   not performance starts.
+- `performance_venues`: optional date-keyed venue names for those starts.
+  Karlsruhe dates carry the Spielort shown beside each appointment, including
+  locations outside the theatre; names are not restricted to the organization's
+  configured venues.
 - `schedule`: `covered_months` and `events`, named after ORIF Event fields:
   stable source `identifier`, `start_date`, `event_status`
   (`EventScheduled`, `EventCancelled`, `EventRescheduled`),

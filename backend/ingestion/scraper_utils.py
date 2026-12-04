@@ -35,17 +35,22 @@ def parse_duration_minutes(text: str) -> int | None:
 
 def infer_person_type(role: str) -> str:
     """Map a role label to a person type string; defaults to 'actor'."""
+    return known_person_type(role) or "actor"
+
+
+def known_person_type(role: str) -> str | None:
+    """Map a known credit label to a person type, or return None for an unknown label."""
     canonical = canonical_role(role)
     if canonical in UNMAPPED_CREDIT_TITLES:
         return canonical
-    if canonical is not None and canonical in CREDIT_ROLES:
+    if canonical is not None and canonical in CREDIT_ROLES | {"other"}:
         return canonical
     if canonical and canonical.startswith(("assistenz ", "leitung ")):
         return canonical
     for pattern, kind in ROLE_TYPE_PATTERNS:
         if pattern.search(role):
             return kind
-    return "actor"
+    return None
 
 
 def normalize_person_name(name: str) -> str:

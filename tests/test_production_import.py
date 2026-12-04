@@ -23,6 +23,7 @@ from backend.models import (
     Production,
     ProductionMembership,
     ReconciliationCase,
+    SeasonProduction,
     Source,
     SourceRecord,
     Text,
@@ -87,18 +88,93 @@ def test_performance_dates_survive_uploads_and_review(db, theatre) -> None:
         "url": "https://theatre.example/play",
         "description": "Different",
         "performance_dates": ["2026-05-01", "2026-05-02T19:30"],
+        "performance_venues": {"2026-05-02T19:30": "Großes Haus"},
     }
     assert upload(theatre, record)["review"] == ["Play"]
     case = list_production_cases()[0]
     review = production_review(case["id"])
     resolve_production_case(case["id"], revision=review["revision"], actor_id="test")
     assert rows(db, Production)[0].performance_dates == record["performance_dates"]
+    assert rows(db, Production)[0].performance_venues == record["performance_venues"]
 
-    updated = {**record, "description": "Existing", "performance_dates": ["2026-05-02T19:30", "2026-05-03T20:00"]}
+    updated = {
+        **record,
+        "description": "Existing",
+        "performance_dates": ["2026-05-02T19:30", "2026-05-03T20:00"],
+        "performance_venues": {
+            "2026-05-02T19:30": "Großes Haus",
+            "2026-05-03T20:00": "Naturkundemuseum",
+        },
+    }
     assert upload(theatre, updated)["merged"] == ["Play"]
     assert rows(db, Production)[0].performance_dates == [*record["performance_dates"], "2026-05-03T20:00"]
+    assert rows(db, Production)[0].performance_venues == updated["performance_venues"]
     assert upload(theatre, updated)["unchanged"] == ["Play"]
     assert rows(db, Production)[0].id == production.id
+
+
+def test_source_schedule_replaces_covered_dates_venues_and_season_entries(db, theatre) -> None:
+    record = {
+        "title": "Schedule play",
+        "url": "https://theatre.example/schedule-play",
+        "performance_dates": ["2026-10-03T19:30"],
+        "performance_venues": {"2026-10-03T19:30": "Großes Haus"},
+        "schedule": {
+            "covered_months": ["2026-10"],
+            "events": [{"identifier": "event-1", "start_date": "2026-10-03T19:30"}],
+        },
+        "season_entries": [{"season_start_year": 2026, "kind": "premiere", "date": "2026-10-03"}],
+    }
+    assert upload(theatre, record)["created"] == ["Schedule play"]
+    production = rows(db, Production)[0]
+    production_id = production.id
+    assert rows(db, SeasonProduction)[0].date == dt.date(2026, 10, 3)
+
+    updated = {
+        **record,
+        "performance_dates": ["2026-10-03T20:00"],
+        "performance_venues": {"2026-10-03T20:00": "Naturkundemuseum"},
+        "schedule": {
+            "covered_months": ["2026-10"],
+            "events": [
+                {
+                    "identifier": "event-1",
+                    "start_date": "2026-10-03T20:00",
+                    "event_status": "EventRescheduled",
+                    "previous_start_date": "2026-10-03T19:30",
+                    "description": "Vorstellungsänderung",
+                }
+            ],
+        },
+        "season_entries": [{"season_start_year": 2026, "kind": "premiere", "date": "2026-10-04"}],
+    }
+    assert upload(theatre, updated)["merged"] == ["Schedule play"]
+    production = rows(db, Production)[0]
+    assert production.id == production_id
+    assert production.performance_dates == ["2026-10-03T20:00"]
+    assert production.performance_venues == {"2026-10-03T20:00": "Naturkundemuseum"}
+    assert rows(db, SeasonProduction)[0].date == dt.date(2026, 10, 4)
+
+    cancelled = {
+        **updated,
+        "performance_dates": [],
+        "performance_venues": {},
+        "schedule": {
+            "covered_months": ["2026-10"],
+            "events": [
+                {
+                    "identifier": "event-1",
+                    "start_date": "2026-10-03T20:00",
+                    "event_status": "EventCancelled",
+                    "description": "Vorstellungsausfall",
+                }
+            ],
+        },
+    }
+    assert upload(theatre, cancelled)["merged"] == ["Schedule play"]
+    production = rows(db, Production)[0]
+    assert production.performance_dates == []
+    assert production.performance_venues == {}
 
 
 def test_orif_performances_are_persisted_idempotently(db, theatre) -> None:
@@ -109,7 +185,11 @@ def test_orif_performances_are_persisted_idempotently(db, theatre) -> None:
             {
                 "name": "Play",
                 "events": [
-                    {"startDate": "2026-07-01T18:00:00Z", "url": "https://theatre.example/play"},
+                    {
+                        "startDate": "2026-07-01T18:00:00Z",
+                        "url": "https://theatre.example/play",
+                        "location": [{"@type": "Place", "name": "Museum"}],
+                    },
                     {"startDate": "2026-07-02T19:30:00+02:00", "eventType": ["Premiere"]},
                 ],
             }
@@ -122,6 +202,7 @@ def test_orif_performances_are_persisted_idempotently(db, theatre) -> None:
     assert ingest()["created"] == ["Play"]
     production = rows(db, Production)[0]
     assert production.performance_dates == ["2026-07-01T20:00", "2026-07-02T19:30"]
+    assert production.performance_venues == {"2026-07-01T20:00": "Museum"}
     assert production.premiere == dt.datetime(2026, 7, 2, 19, 30)
     assert ingest()["unchanged"] == ["Play"]
 

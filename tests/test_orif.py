@@ -13,6 +13,7 @@ THEATRE = {
     "address_country": "Deutschland",
     "latitude": 52.5,
     "longitude": 13.4,
+    "venues": {"Großes Haus": 500},
 }
 
 
@@ -138,6 +139,10 @@ def test_performance_dates_export_and_round_trip_without_duplicate_premiere() ->
     production = {
         **TOSCA,
         "performance_dates": ["2026-03-01T19:30", "2026-07-01T20:00", "2026-07-02", "2026-07-01T15:00"],
+        "performance_venues": {
+            "2026-03-01T19:30": "Naturkundemuseum",
+            "2026-07-01T20:00": "Großes Haus",
+        },
     }
     document = orif_document(THEATRE, [production])
     events = document["productions"][0]["events"]
@@ -149,9 +154,13 @@ def test_performance_dates_export_and_round_trip_without_duplicate_premiere() ->
     assert events[0]["eventType"] == ["Premiere"]
     assert all("eventType" not in event for event in events[1:])
     assert len({event["identifier"] for event in events}) == 3
+    assert events[0]["location"] == [{"@type": "Place", "name": "Naturkundemuseum"}]
+    assert events[2]["location"][0]["name"] == "Großes Haus"
+    assert events[2]["location"][0]["address"]["addressLocality"] == "Berlin"
     events[-1]["startDate"] = "2026-07-01T18:00:00Z"
     [record] = validate_records(document)
     assert record["performance_dates"] == ["2026-03-01T19:30", "2026-07-01T15:00", "2026-07-01T20:00"]
+    assert record["performance_venues"] == production["performance_venues"]
 
 
 def test_date_only_events_are_omitted_without_inventing_a_time() -> None:
@@ -165,6 +174,12 @@ def test_date_only_events_are_omitted_without_inventing_a_time() -> None:
 def test_staging_rejects_invalid_performance_dates(value: str) -> None:
     with pytest.raises(ValidationError):
         validate_records([{"title": "Play", "url": "https://theatre.example/play", "performance_dates": [value]}])
+
+
+@pytest.mark.parametrize("value", [{"2026-02-30": "Haus"}, {"2026-03-01T19:30": "  "}])
+def test_staging_rejects_invalid_performance_venue_entries(value: dict[str, str]) -> None:
+    with pytest.raises(ValidationError):
+        validate_records([{"title": "Play", "url": "https://theatre.example/play", "performance_venues": value}])
 
 
 def test_staging_accepts_legacy_field_names_and_rejects_conflicts() -> None:

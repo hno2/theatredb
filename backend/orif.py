@@ -27,6 +27,7 @@ ORIF_GENRES = frozenset(
         "zeitgenoessischer-tanz",
     }
 )  # fmt: skip
+INACTIVE_EVENT_STATUSES = frozenset({"EventCancelled", "EventPostponed"})
 TEXT_GENRE_TO_ORIF = {"play": "sprechtheater", "musical": "musical", "opera": "oper"}
 MUSIC_GENRES = frozenset({"musical", "opera"})
 # Theapolis premiere pills become production tags; the first tag per type is used on import.
@@ -128,19 +129,28 @@ def _credits(production: dict) -> tuple[list[dict], list[dict]]:
     return creators, performers
 
 
-def _premiere_event(production: dict, organization: dict, performers: list[dict]) -> dict | None:
+def _premiere_event(
+    production: dict,
+    organization: dict,
+    performers: list[dict],
+    *,
+    venue_name: str | None = None,
+) -> dict | None:
     """ORIF requires a time, so premieres with less than minute precision cannot be exported."""
     if not production.get("premiere") or production.get("premiere_precision") != "minute":
         return None
     start = dt.datetime.fromisoformat(production["premiere"]).replace(tzinfo=LOCAL_TIMEZONE)
     address = _address(organization)
-    place = {
-        "@type": "Place",
-        "name": organization.get("name"),
-        "address": address,
-        "latitude": organization.get("latitude"),
-        "longitude": organization.get("longitude"),
-    }
+    known_venues = organization.get("venues") or {}
+    place = _compact(
+        {
+            "@type": "Place",
+            "name": venue_name or organization.get("name"),
+            "address": address if not venue_name or venue_name in known_venues else None,
+            "latitude": organization.get("latitude") if not venue_name or venue_name in known_venues else None,
+            "longitude": organization.get("longitude") if not venue_name or venue_name in known_venues else None,
+        }
+    )
     return _compact(
         {
             "@type": "Event",
@@ -148,7 +158,7 @@ def _premiere_event(production: dict, organization: dict, performers: list[dict]
             "startDate": start.isoformat(),
             "duration": production.get("duration"),
             "url": production.get("url"),
-            "location": [_compact(place)] if address else None,
+            "location": [place] if venue_name or address else None,
             "performer": performers,
             "eventType": ["Premiere"],
         }
@@ -160,14 +170,26 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
     organization = organization or production.get("organization") or {}
     text = production.get("text") or {}
     creators, performers = _credits(production)
-    event = _premiere_event(production, organization, performers)
+    performance_venues = production.get("performance_venues") or {}
+    premiere_key = (
+        dt.datetime.fromisoformat(production["premiere"]).isoformat(timespec="minutes")
+        if production.get("premiere")
+        else None
+    )
+    premiere_venue = performance_venues.get(premiere_key) or (
+        performance_venues.get(premiere_key[:10]) if premiere_key else None
+    )
+    event = _premiere_event(production, organization, performers, venue_name=premiere_venue)
     events = [event] if event else []
     premiere_start = event["startDate"] if event else None
     for date in sorted(set(production.get("performance_dates") or [])):
         if len(date) == 10:
             continue
         performance = _premiere_event(
-            {**production, "premiere": date, "premiere_precision": "minute"}, organization, performers
+            {**production, "premiere": date, "premiere_precision": "minute"},
+            organization,
+            performers,
+            venue_name=performance_venues.get(date) or performance_venues.get(date[:10]),
         )
         if performance is None:
             raise ValueError(f"Invalid performance date: {date!r}")
@@ -274,9 +296,10 @@ def _staged_text(works: list, languages: list[str]) -> dict | None:
     )
 
 
-def _staged_production(production: dict) -> dict:
+def _staged_production(production: dict, organization_name: str | None = None) -> dict:
     events = [event for event in production.get("events") or [] if isinstance(event, dict)]
-    premiere = next((event for event in events if "Premiere" in (event.get("eventType") or [])), None)
+    active = [event for event in events if event.get("eventStatus") not in INACTIVE_EVENT_STATUSES]
+    premiere = next((event for event in active if "Premiere" in (event.get("eventType") or [])), None)
     url = next((event["url"] for event in ([premiere] if premiere else []) + events if event.get("url")), None)
     if not url:
         raise ValueError(f"ORIF production {production.get('identifier')!r} needs an event url as its source link")
@@ -295,13 +318,29 @@ def _staged_production(production: dict) -> dict:
     ]
     audience = production.get("audience") or {}
     first = premiere or (events[0] if events else {})
+    performance_venues = {}
+    for event in active:
+        locations = event.get("location") or []
+        if isinstance(locations, dict):
+            locations = [locations]
+        location = next(
+            (
+                item.get("name")
+                for item in locations
+                if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip()
+            ),
+            None,
+        )
+        if location and location.casefold() != (organization_name or "").casefold():
+            performance_venues[_wall_time(event["startDate"])] = location
     return _compact(
         {
             "title": _plain(production.get("name")),
             "url": url,
             "description": _plain(production.get("description")),
             "premiere": _wall_time(premiere["startDate"]) if premiere else None,
-            "performance_dates": list(dict.fromkeys(_wall_time(event["startDate"]) for event in events)),
+            "performance_dates": list(dict.fromkeys(_wall_time(event["startDate"]) for event in active)),
+            "performance_venues": performance_venues,
             "duration": first.get("duration"),
             "suggested_min_age": audience.get("suggestedMinAge"),
             "tags": [
@@ -324,6 +363,7 @@ def as_staged(data: object) -> object:
     if data.get("version") != ORIF_VERSION:
         raise ValueError(f"Unsupported ORIF version {data.get('version')!r}; expected {ORIF_VERSION!r}")
     try:
-        return [_staged_production(production) for production in data["productions"]]
+        organization_name = _plain((data.get("organization") or {}).get("name"))
+        return [_staged_production(production, organization_name) for production in data["productions"]]
     except (AttributeError, KeyError, TypeError) as error:
         raise ValueError(f"Invalid ORIF document: {error!r}") from error
