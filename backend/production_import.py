@@ -30,6 +30,7 @@ from backend.config import (
     CREDIT_ROLES,
     PERFORMER_ROLES,
     RECLASSIFIED_ROLE_ALIASES,
+    ROLE_LABELS,
     UNMAPPED_CREDIT_TITLES,
     canonical_role,
     credit_role,
@@ -54,7 +55,7 @@ from backend.models import (
     normalize_character_name,
     normalize_person_name,
 )
-from backend.people import find_people_by_name, person_matches
+from backend.people import find_people_by_name, names_match, person_matches
 from backend.reconciliation import (
     EMPTY,
     apply_credit,
@@ -68,7 +69,7 @@ from backend.reconciliation import (
     validate_payload,
 )
 from backend.seasons import create_season, save_production
-from backend.texts import family_roots, resolve_staged_text
+from backend.texts import CreditPeople, family_roots, resolve_staged_text
 from backend.user_management import get_session
 from backend.writes import EntityWriter, SourceObservation, record_source
 
@@ -296,6 +297,8 @@ def _find_person(
     production: Production | None,
     organization_id: uuid.UUID,
     source_id: uuid.UUID | None,
+    people_lookup: CreditPeople | None = None,
+    members: list[tuple[ProductionMembership, Person]] | None = None,
 ) -> Person | None:
     """Find an existing person: source identity, production cast, then unique (theatre-preferred) namesake."""
     if source_id:
@@ -320,16 +323,24 @@ def _find_person(
             person = session.get(Person, resolve_id(session, EntityType.PERSON, identity)) if identity else None
             if person:
                 return person
-    members = {person.id: person for _, person in _members(session, production)}
+    cast = {person.id: person for _, person in (_members(session, production) if members is None else members)}
     for initials in (False, True):
-        local = [
-            person for person in members.values() if person_matches(person, credit["name"], allow_initials=initials)
-        ]
+        local = [person for person in cast.values() if person_matches(person, credit["name"], allow_initials=initials)]
         if len(local) == 1:
             return local[0]
         if local:
             break
-    rows = find_people_by_name(session, credit["name"])
+    rows = (
+        list(
+            session.exec(
+                select(Person)
+                .where(col(Person.id).in_(people_lookup.candidate_ids(credit["name"])))
+                .order_by(col(Person.id))
+            )
+        )
+        if people_lookup is not None
+        else find_people_by_name(session, credit["name"])
+    )
     if len(rows) <= 1:
         return rows[0] if rows else None
     rows = [row for row in rows if normalize(row.name) == normalize(credit["name"])]
@@ -356,13 +367,21 @@ def _people_rows(
     credits: list[dict],
     organization_id: uuid.UUID,
     source_id: uuid.UUID | None,
+    *,
+    people_lookup: CreditPeople | None = None,
 ) -> list[dict]:
     members = _members(session, production)
     matched: set[uuid.UUID] = set()
     rows = []
-    for credit in credits:
+    for index, credit in enumerate(credits):
         known = _find_person(
-            session, credit, production=production, organization_id=organization_id, source_id=source_id
+            session,
+            credit,
+            production=production,
+            organization_id=organization_id,
+            source_id=source_id,
+            people_lookup=people_lookup,
+            members=members,
         )
         match = next(
             (
@@ -383,6 +402,7 @@ def _people_rows(
                 "role": credit["role"],
                 "character": credit["character"],
                 "status": status,
+                "credit_index": index,
             }
         )
     rows.extend(
@@ -480,6 +500,8 @@ def _compare(
     item: dict,
     organization_id: uuid.UUID,
     source_id: uuid.UUID | None,
+    *,
+    people_lookup: CreditPeople | None = None,
 ) -> dict:
     current = entity_snapshot(production) if production else {}
     fields = [_field_row(field, current.get(field), item["incoming"].get(field)) for field in FIELD_LABELS]
@@ -502,7 +524,7 @@ def _compare(
         else:
             date_row["status"], date_row["result"] = "conflict", old
     fields.append(_text_row(session, production, item))
-    people = _people_rows(session, production, item["credits"], organization_id, source_id)
+    people = _people_rows(session, production, item["credits"], organization_id, source_id, people_lookup=people_lookup)
     conflicts = [row["field"] for row in fields if row["status"] == "conflict"]
     if production and _directors_conflict(_members(session, production), item["credits"]):
         conflicts.append("director")
@@ -765,7 +787,11 @@ def apply_production(
         changed = writes.update(production, updates)
         text_conflict = "text" in comparison["conflicts"]
         director_choice = choices.get("director", "existing") if "director" in comparison["conflicts"] else "incoming"
-    if choices.get("director") == "incoming" and director_choice == "incoming":
+    if (
+        choices.get("director") == "incoming"
+        and director_choice == "incoming"
+        and any(canonical_role(credit["role"]) == "director" for credit in item["credits"])
+    ):
         # Explicitly chosen: the uploaded direction replaces the existing one.
         for membership, _ in _members(session, production):
             if canonical_role(membership.role_name) == "director":
@@ -1173,7 +1199,14 @@ def _item(case: ReconciliationCase) -> dict:
     }
 
 
-def _review(session: Session, case: ReconciliationCase, target_id: uuid.UUID | str | None, create: bool) -> dict:
+def _review(
+    session: Session,
+    case: ReconciliationCase,
+    target_id: uuid.UUID | str | None,
+    create: bool,
+    *,
+    people_lookup: CreditPeople | None = None,
+) -> dict:
     organization_id = uuid.UUID(case.context["organization_id"])
     organization = session.get(Organization, organization_id)
     theatre = organization.name if organization else "Unbekanntes Theater"
@@ -1197,7 +1230,7 @@ def _review(session: Session, case: ReconciliationCase, target_id: uuid.UUID | s
             target = session.get(Production, resolve_id(session, EntityType.PRODUCTION, wanted))
             if target is not None and target.organization_id != organization_id:
                 raise ValueError("Only productions of the same theatre can be merged")
-    comparison = _compare(session, target, item, organization_id, case.source_id)
+    comparison = _compare(session, target, item, organization_id, case.source_id, people_lookup=people_lookup)
     source = session.get(Source, case.source_id) if case.source_id else None
     target_sources = []
     if target:
@@ -1238,15 +1271,44 @@ def _review(session: Session, case: ReconciliationCase, target_id: uuid.UUID | s
 
 
 def production_review(
-    case_id: uuid.UUID | str, *, target_id: uuid.UUID | str | None = None, create: bool = False
+    case_id: uuid.UUID | str,
+    *,
+    target_id: uuid.UUID | str | None = None,
+    create: bool = False,
+    omitted_credits: list[int] | None = None,
+    edited_credits: dict[int, dict[str, object]] | None = None,
+    added_credits: list[dict[str, object]] | None = None,
 ) -> dict:
     """Side-by-side comparison of an upload with a production of the same theatre.
 
     Without ``target_id`` the suggested (best fitting) production is used; ``create`` compares
-    against nothing, i.e. previews a new production.
+    against nothing, i.e. previews a new production. Draft credits are validated
+    and compared without writes; the revision still guards the original evidence.
     """
     with get_session() as session:
-        return _review(session, _load_case(session, case_id), target_id, create)
+        case = _load_case(session, case_id)
+        people_lookup = CreditPeople(session)
+        review = _review(session, case, target_id, create, people_lookup=people_lookup)
+        if omitted_credits or edited_credits or added_credits:
+            item = _reviewed_item(case, review, omitted_credits or [], edited_credits or {}, added_credits or [])
+            target = session.get(Production, uuid.UUID(review["target"]["id"])) if review["target"] else None
+            comparison = _compare(
+                session,
+                target,
+                item,
+                uuid.UUID(review["organization_id"]),
+                case.source_id,
+                people_lookup=people_lookup,
+            )
+            indices = [
+                row["credit_index"]
+                for row in review["people"]
+                if "credit_index" in row and row["credit_index"] not in (omitted_credits or [])
+            ] + list(range(len(case.context["credits"]), len(case.context["credits"]) + len(added_credits or [])))
+            for row, index in zip(comparison["people"], indices, strict=False):
+                row["credit_index"] = index
+            review.update(comparison)
+        return review
 
 
 def resolve_production_case(
@@ -1259,11 +1321,17 @@ def resolve_production_case(
     choices: dict[str, str] | None = None,
     note: str = "",
     overrides: dict | None = None,
+    omitted_credits: list[int] | None = None,
+    edited_credits: dict[int, dict[str, object]] | None = None,
+    added_credits: list[dict[str, object]] | None = None,
 ) -> uuid.UUID:
     """Merge the upload into ``target_id`` (or create it) including people, text and source.
 
     ``choices`` maps conflicting fields (and ``director``/``text``) to ``"existing"`` or ``"incoming"``;
     conflicts default to the existing value. Gaps are filled and lists are combined automatically.
+    ``omitted_credits`` contains preview indices of incoming-only people to leave out.
+    ``edited_credits`` corrects their name, role or character before matching.
+    ``added_credits`` adds manually supplied name, role and character values.
     """
     with get_session() as session:
         production_id = resolve_production_case_in_session(
@@ -1276,6 +1344,9 @@ def resolve_production_case(
             choices=choices,
             note=note,
             overrides=overrides,
+            omitted_credits=omitted_credits,
+            edited_credits=edited_credits,
+            added_credits=added_credits,
         )
         session.commit()
         return production_id
@@ -1292,6 +1363,9 @@ def resolve_production_case_in_session(
     choices: dict[str, str] | None = None,
     note: str = "",
     overrides: dict | None = None,
+    omitted_credits: list[int] | None = None,
+    edited_credits: dict[int, dict[str, object]] | None = None,
+    added_credits: list[dict[str, object]] | None = None,
 ) -> uuid.UUID:
     """Apply a reviewed theatre upload, leaving commit and rollback to the caller."""
     choices = choices or {}
@@ -1303,6 +1377,7 @@ def resolve_production_case_in_session(
     review = _review(session, case, target_id, create)
     if review["revision"] != revision:
         raise ValueError("Data changed since preview. Refresh and review again.")
+    item = _reviewed_item(case, review, omitted_credits or [], edited_credits or {}, added_credits or [])
     overrides = dict(overrides or {})
     if overrides.keys() - FIELD_LABELS.keys():
         raise ValueError("Edited fields are not in the preview")
@@ -1314,14 +1389,15 @@ def resolve_production_case_in_session(
     before = entity_snapshot(target) if target else None
     if case.source_id is None:
         raise ValueError("Upload case without source")
+    conflicts = _compare(session, target, item, uuid.UUID(review["organization_id"]), case.source_id)["conflicts"]
     production, _ = apply_production(
         session,
         target,
-        _item(case),
+        item,
         organization_id=uuid.UUID(review["organization_id"]),
         source_id=case.source_id,
         captured_at=case.captured_at,
-        choices={field: choices[field] for field in review["conflicts"] if field in choices},
+        choices={field: choices[field] for field in conflicts if field in choices},
         actor_id=actor_id,
     )
     if overrides:
@@ -1330,7 +1406,14 @@ def resolve_production_case_in_session(
         writes.finish()
     case.context = {
         **case.context,
-        "decision": {"before": before, "after": entity_snapshot(production), "choices": choices},
+        "decision": {
+            "before": before,
+            "after": entity_snapshot(production),
+            "choices": choices,
+            "omitted_credits": sorted(set(omitted_credits or [])),
+            "edited_credits": edited_credits or {},
+            "added_credits": added_credits or [],
+        },
     }
     case.target_id = production.id
     case.status, case.actor_id, case.decision_note = "approved", actor_id, note
@@ -1338,6 +1421,121 @@ def resolve_production_case_in_session(
     session.add(case)
     session.flush()
     return production.id
+
+
+def _reviewed_item(
+    case: ReconciliationCase,
+    review: dict,
+    omitted: list[int],
+    edits: dict[int, dict[str, object]],
+    added: list[dict[str, object]],
+) -> dict:
+    eligible = {row["credit_index"] for row in review["people"] if row["status"] in {"new_person", "new_known"}}
+    if any(type(index) is not int for index in omitted) or set(omitted) - eligible:
+        raise ValueError("Only incoming-only credits from the preview can be omitted")
+    if any(type(index) is not int for index in edits) or edits.keys() - eligible or edits.keys() & set(omitted):
+        raise ValueError("Only retained incoming-only credits from the preview can be edited")
+    item = _item(case)
+    if not omitted and not edits and not added:
+        return item
+    credits = item["credits"]
+    replacements = {index: _edited_credit(credits[index], changes) for index, changes in edits.items()}
+    additions = [
+        _edited_credit(
+            {
+                "name": values.get("name"),
+                "role": None,
+                "character": None,
+                "types": [],
+                "urls": [],
+                **dict.fromkeys(PERSON_FILL_FIELDS),
+            },
+            values,
+        )
+        for values in added
+    ]
+    item["credits"] = [
+        *[replacements.get(index, credit) for index, credit in enumerate(credits) if index not in omitted],
+        *additions,
+    ]
+    excluded = {
+        (normalize(credit["name"]), canonical_role(credit["role"]))
+        for index, credit in enumerate(credits)
+        if index in omitted or index in edits
+    } - {(normalize(credit["name"]), canonical_role(credit["role"])) for credit in item["credits"]}
+    for field, role in (("authors", "author"), ("translators", "translator")):
+        item[field] = list(
+            dict.fromkeys(credit["name"] for credit in item["credits"] if canonical_role(credit["role"]) == role)
+        )
+    if item.get("text"):
+        text_edits = {
+            index: credit
+            for index, credit in replacements.items()
+            if (normalize(credit["name"]), canonical_role(credit["role"]))
+            != (normalize(credits[index]["name"]), canonical_role(credits[index]["role"]))
+        }
+        renamed = {
+            (normalize(credits[index]["name"]), canonical_role(credits[index]["role"])): credit
+            for index, credit in text_edits.items()
+            if (normalize(credits[index]["name"]), canonical_role(credits[index]["role"])) in excluded
+        }
+        item["text"] = _omit_text_people(item["text"], excluded, renamed)
+        for field, role in (("authors", "author"), ("translators", "translator"), ("adapters", "adapter")):
+            added_names = [
+                credit["name"]
+                for credit in [*text_edits.values(), *additions]
+                if canonical_role(credit["role"]) == role
+            ]
+            if added_names:
+                item["text"][field] = list(dict.fromkeys([*item["text"].get(field, []), *added_names]))
+    return item
+
+
+def _edited_credit(credit: dict, changes: dict[str, object]) -> dict:
+    if changes.keys() - {"name", "role", "character"}:
+        raise ValueError("Only person name, role and character can be edited")
+    updated = {**credit, **changes}
+    name, raw_role = updated["name"], updated["role"]
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Person name must not be empty")
+    if not isinstance(raw_role, str) or not raw_role.strip():
+        raise ValueError("Role must not be empty")
+    name = normalize_person_name(name)
+    role_name = credit_role(raw_role)
+    updated["name"], updated["role"] = name, role_name
+    role = canonical_role(role_name)
+    if role not in ROLE_LABELS and role_name != credit["role"]:
+        raise ValueError("Unknown credit role")
+    if not names_match(credit["name"], name):
+        updated["urls"] = []
+        updated.update(dict.fromkeys(PERSON_FILL_FIELDS))
+    if role_name != credit["role"]:
+        updated["types"] = [role]
+    character = updated["character"]
+    if character is not None and not isinstance(character, str):
+        raise ValueError("Character name must be text")
+    updated["character"] = normalize_character_name(character) if role in PERFORMER_ROLES else None
+    return updated
+
+
+def _omit_text_people(
+    data: dict, excluded: set[tuple[str, str | None]], renamed: dict[tuple[str, str | None], dict]
+) -> dict:
+    result = dict(data)
+    for field, role in (("authors", "author"), ("translators", "translator"), ("adapters", "adapter")):
+        if field in result:
+            names = []
+            for name in result[field]:
+                key = (normalize(normalize_person_name(name)), role)
+                replacement = renamed.get(key)
+                if replacement and canonical_role(replacement["role"]) == role:
+                    names.append(replacement["name"])
+                elif key not in excluded:
+                    names.append(name)
+            result[field] = list(dict.fromkeys(names))
+    if isinstance(result.get("based_on"), dict):
+        result["based_on"] = _omit_text_people(result["based_on"], excluded, renamed)
+    return result
 
 
 def reject_production_case(case_id: uuid.UUID | str, *, actor_id: str, note: str = "") -> None:

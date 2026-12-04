@@ -45,7 +45,7 @@ from backend.production_import import (
 )
 from backend.reconciliation import ensure_credit
 from backend.scd2 import SCD2History
-from backend.texts import add_title, resolve_staged_text
+from backend.texts import CreditPeople, add_title, resolve_staged_text
 from frontend.management import reconciliation as review_ui
 
 CAPTURE = dt.datetime(2026, 6, 7, tzinfo=dt.UTC)
@@ -1086,6 +1086,492 @@ def test_conflict_ui_shows_both_sides_and_merges(db, theatre) -> None:
     assert rows(db, Production)[0].description == "Official text"
     assert len(rows(db, Production)) == 1
     assert app.tabs[0].label == "Produktionen (0)"
+
+
+@pytest.mark.parametrize("create", [False, True])
+def test_conflict_ui_omits_incoming_people_without_deleting_existing_credits(db, theatre, create) -> None:
+    production = existing_hamlet(db, theatre)
+    production.description = "Old text"
+    save(db, production)
+    known = save(db, Person(name="Known Actor"))[0]
+    record = {
+        **HAMLET,
+        "memberships": [*HAMLET["memberships"], {"name": known.name, "type": "actor", "role_name": "actor"}],
+    }
+    upload(theatre, record)
+    app = AppTest.from_file(str(REVIEW_APP)).run()
+    assert not app.exception
+    assert not any(box.label == "Beteiligte nicht übernehmen" for box in app.multiselect)
+    editor = app.dataframe[1]
+    assert editor.value["Person"].tolist() == ["Actor One", "Known Actor", "William Shakespeare"]
+    assert editor.proto.editing_mode == editor.proto.EditingMode.DYNAMIC
+    assert app.dataframe[2].value["Person"].tolist() == ["Director One"]
+    editor_key = editor.proto.id.split("-", 2)[2]
+    app.session_state[editor_key] = {"edited_rows": {}, "added_rows": [], "deleted_rows": [0, 1]}
+    app.run()
+    assert app.dataframe[1].value["Person"].tolist() == ["William Shakespeare"]
+    app.run()
+    assert app.dataframe[1].value["Person"].tolist() == ["William Shakespeare"]
+    button_label = "Beide behalten" if create else "Zusammenführen · Upload bevorzugen"
+    next(button for button in app.button if button.label == button_label).click().run()
+    assert not app.exception
+    assert "Actor One" not in {person.name for person in rows(db, Person)}
+    assert rows(db, Person, Person.id == known.id)
+    memberships = rows(db, ProductionMembership)
+    assert known.id not in {membership.person_id for membership in memberships}
+    assert len([membership for membership in memberships if membership.production_id == production.id]) == (
+        1 if create else 2
+    )
+    assert len(rows(db, Production)) == (2 if create else 1)
+    decision = rows(db, ReconciliationCase, ReconciliationCase.operation == OPERATION)[0].context["decision"]
+    assert decision["omitted_credits"] == [1, 2]
+
+
+def test_omitted_author_is_not_recreated_by_text_metadata(db, theatre) -> None:
+    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+    upload(theatre, {**HAMLET, "text": {"title": "Hamlet", "authors": [HAMLET["author"]]}})
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    author_index = next(row["credit_index"] for row in review["people"] if row["role"] == "author")
+    resolve_production_case(case["id"], revision=review["revision"], actor_id="test", omitted_credits=[author_index])
+    assert HAMLET["author"] not in {person.name for person in rows(db, Person)}
+    assert not rows(db, TextContribution)
+
+
+@pytest.mark.parametrize("create", [False, True])
+def test_review_splits_author_into_two_live_matched_credits(db, theatre, create) -> None:
+    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+    alice, bob = save(db, Person(name="Alice", type=["author"]), Person(name="Bob", type=["author"]))
+    upload(
+        theatre,
+        {
+            **HAMLET,
+            "author": "Alice und Bob",
+            "memberships": [],
+            "text": {"title": "Hamlet", "authors": ["Alice und Bob"]},
+        },
+    )
+    app = AppTest.from_file(str(REVIEW_APP)).run()
+    editor_key = app.dataframe[1].proto.id.split("-", 2)[2]
+    app.session_state[editor_key] = {
+        "edited_rows": {0: {"Person": "Alice"}},
+        "added_rows": [{"Person": "Bob", "Funktion": "author", "Figur": ""}],
+        "deleted_rows": [],
+    }
+    app.run()
+    assert not app.exception
+    assert not app.error
+    assert app.dataframe[1].value["Person"].tolist() == ["Alice", "Bob"]
+    assert app.dataframe[1].value["Ergebnis"].tolist() == [
+        "🆕 wird verknüpft (Person existiert)",
+        "🆕 wird verknüpft (Person existiert)",
+    ]
+    assert "Alice, Bob" in app.dataframe[0].value.iloc[-1]["Upload"]
+    assert len(rows(db, Person)) == 2
+    assert not rows(db, ProductionMembership)
+    assert not rows(db, TextContribution)
+    app.run()
+    assert app.dataframe[1].value["Person"].tolist() == ["Alice", "Bob"]
+    label = "Beide behalten" if create else "Zusammenführen · Upload bevorzugen"
+    next(button for button in app.button if button.label == label).click().run()
+    assert not app.exception
+    assert not app.error
+    assert {credit.person_id for credit in rows(db, ProductionMembership)} == {alice.id, bob.id}
+    assert {credit.person_id for credit in rows(db, TextContribution)} == {alice.id, bob.id}
+    assert len(rows(db, Person)) == 2
+    decision = rows(db, ReconciliationCase, ReconciliationCase.operation == OPERATION)[0].context["decision"]
+    assert decision["added_credits"] == [{"name": "Bob", "role": "author", "character": ""}]
+
+
+def test_review_result_updates_after_each_confirmed_edit(db, theatre) -> None:
+    production = existing_hamlet(db, theatre)
+    production.description = "Old text"
+    save(db, production)
+    upload(theatre, {**HAMLET, "memberships": [HAMLET["memberships"][1]]})
+    app = AppTest.from_file(str(REVIEW_APP)).run()
+    assert app.dataframe[1].value.iloc[0]["Ergebnis"] == "🆕 Person wird neu angelegt"
+    key = app.dataframe[1].proto.id.split("-", 2)[2]
+    app.session_state[key] = {
+        "edited_rows": {0: {"Person": "Director One", "Funktion": "director", "Figur": ""}},
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    app.run()
+    assert not app.exception
+    assert app.dataframe[1].value.iloc[0]["Ergebnis"] == "✅ in beiden"
+    key = app.dataframe[1].proto.id.split("-", 2)[2]
+    app.session_state[key] = {"edited_rows": {0: {"Person": "Brand New"}}, "added_rows": [], "deleted_rows": []}
+    app.run()
+    assert not app.exception
+    assert app.dataframe[1].value.iloc[0]["Ergebnis"] == "🆕 Person wird neu angelegt"
+    assert app.dataframe[1].value.iloc[0]["Funktion"] == "director"
+    assert not app.dataframe[1].value.iloc[0]["Figur"]
+    assert "Brand New" not in {person.name for person in rows(db, Person)}
+
+
+def test_review_can_add_and_delete_people_when_upload_has_no_people(db, theatre) -> None:
+    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+    upload(theatre, {**HAMLET, "author": None, "memberships": []})
+    app = AppTest.from_file(str(REVIEW_APP)).run()
+    assert not app.exception
+    assert app.dataframe[1].value.empty
+    key = app.dataframe[1].proto.id.split("-", 2)[2]
+    app.session_state[key] = {
+        "edited_rows": {},
+        "added_rows": [
+            {"Person": "Omit author", "Funktion": "author"},
+            {"Person": "New author", "Funktion": "author"},
+        ],
+        "deleted_rows": [],
+    }
+    app.run()
+    assert not app.exception
+    assert not app.error
+    assert app.dataframe[1].value["Person"].tolist() == ["Omit author", "New author"]
+    assert not rows(db, Person)
+    key = app.dataframe[1].proto.id.split("-", 2)[2]
+    app.session_state[key] = {"edited_rows": {}, "added_rows": [], "deleted_rows": [0]}
+    app.run()
+    app.run()
+    assert app.dataframe[1].value["Person"].tolist() == ["New author"]
+    next(button for button in app.button if button.label == "Zusammenführen · Upload bevorzugen").click().run()
+    assert not app.exception
+    assert not app.error
+    author = rows(db, Person)[0]
+    assert author.name == "New author"
+    assert author.type == ["author"]
+    assert [credit.person_id for credit in rows(db, TextContribution)] == [author.id]
+
+
+@pytest.mark.parametrize("added", [{"name": "frei nach", "role": "author"}, {"name": "Person", "role": "invalid"}])
+def test_added_credit_validation_is_shared_by_preview_and_save(db, theatre, added) -> None:
+    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+    upload(theatre, HAMLET)
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    with pytest.raises(ValueError):
+        production_review(case["id"], added_credits=[added])
+    with pytest.raises(ValueError):
+        resolve_production_case(case["id"], revision=review["revision"], actor_id="test", added_credits=[added])
+    assert not rows(db, Person)
+    assert rows(db, ReconciliationCase, ReconciliationCase.operation == OPERATION)[0].status == "pending"
+
+
+def test_draft_preview_keeps_original_revision_and_credit_indices(db, theatre) -> None:
+    production = existing_hamlet(db, theatre)
+    production.description = "Old text"
+    save(db, production)
+    upload(theatre, HAMLET)
+    case = list_production_cases()[0]
+    original = production_review(case["id"])
+    draft = production_review(
+        case["id"],
+        omitted_credits=[1],
+        edited_credits={2: {"name": "New author"}},
+        added_credits=[{"name": "New actor", "role": "actor"}],
+    )
+    assert draft["revision"] == original["revision"]
+    assert {row["credit_index"]: row["name"] for row in draft["people"] if "credit_index" in row} == {
+        0: "Director One",
+        2: "New author",
+        3: "New actor",
+    }
+    assert production_review(case["id"]) == original
+    assert {person.name for person in rows(db, Person)} == {"William Shakespeare", "Director One"}
+
+
+def test_draft_preview_indexes_names_once_and_reuses_cast(db, theatre) -> None:
+    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+    save(db, *(Person(name=f"Person {index}") for index in range(30)))
+    upload(
+        theatre,
+        {
+            **HAMLET,
+            "author": None,
+            "memberships": [{"name": f"Person {index}", "role_name": "actor"} for index in range(30)],
+        },
+    )
+    case = list_production_cases()[0]
+    statements = []
+
+    @event.listens_for(db, "before_cursor_execute")
+    def count_queries(_connection, _cursor, statement, _parameters, _context, _executemany) -> None:
+        statements.append(statement)
+
+    draft = production_review(case["id"], edited_credits={0: {"name": "New person"}})
+    assert draft["people"][0]["status"] == "new_person"
+    assert all(row["status"] == "new_known" for row in draft["people"][1:])
+    assert (
+        sum(
+            statement.splitlines()[0].strip() == "SELECT person.id, person.name, person.alt_names"
+            for statement in statements
+        )
+        == 1
+    )
+    assert not any("search_fold" in statement for statement in statements)
+    assert sum("FROM productionmembership JOIN person" in statement for statement in statements) <= 4
+    assert len(statements) <= 75
+
+
+def test_preview_name_index_preserves_alias_cast_and_source_matching(db, theatre) -> None:
+    production = save(db, Production(name="Hamlet", organization_id=theatre.id))[0]
+    alias, cast, namesake, source_person = save(
+        db,
+        Person(name="Primary Name", alt_names=["Bérénice-Jean"]),
+        Person(name="Rainer Maria Rilke"),
+        Person(name="Same Name"),
+        Person(name="Same Name"),
+    )
+    source = save(db, Source(name="theatre.example"))[0]
+    profile = "https://theatre.example/person"
+    save(
+        db,
+        ProductionMembership(production_id=production.id, person_id=cast.id, role_name="actor"),
+        ProductionMembership(production_id=production.id, person_id=namesake.id, role_name="actor"),
+        EntitySource(source_id=source.id, entity_type="person", entity_id=source_person.id, external_url=profile),
+    )
+    with Session(db) as session:
+        lookup = CreditPeople(session)
+        for name, urls, expected in (
+            ("BereniceJean", [], alias.id),
+            ("Rainer M. Rilke", [], cast.id),
+            ("Same Name", [], namesake.id),
+            ("Same Name", [profile], source_person.id),
+            ("Missing person", [], None),
+        ):
+            credit = {"name": name, "urls": urls}
+            options = {"production": production, "organization_id": theatre.id, "source_id": source.id}
+            original = _find_person(session, credit, **options)
+            indexed = _find_person(session, credit, people_lookup=lookup, **options)
+            assert (original.id if original else None) == (indexed.id if indexed else None) == expected
+
+
+def test_preview_name_index_is_fresh_and_save_rejects_stale_matching(db, theatre) -> None:
+    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+    upload(theatre, {**HAMLET, "author": None, "memberships": [{"name": "Unknown person", "role_name": "actor"}]})
+    case = list_production_cases()[0]
+    original = production_review(case["id"])
+    assert original["people"][0]["status"] == "new_person"
+    save(db, Person(name="Known person", alt_names=["Unknown person"]))
+    updated = production_review(case["id"])
+    assert updated["people"][0]["status"] == "new_known"
+    with pytest.raises(ValueError, match="Data changed"):
+        resolve_production_case(case["id"], revision=original["revision"], actor_id="test")
+    assert not rows(db, ProductionMembership)
+    assert rows(db, ReconciliationCase, ReconciliationCase.operation == OPERATION)[0].status == "pending"
+
+
+@pytest.mark.parametrize("create", [False, True])
+def test_conflict_ui_edits_person_role_and_character_while_omitting_another_row(db, theatre, create) -> None:
+    production = existing_hamlet(db, theatre)
+    production.description = "Old text"
+    save(db, production)
+    known = save(db, Person(name="Known Performer", type=["actor"]))[0]
+    record = {
+        **HAMLET,
+        "memberships": [
+            HAMLET["memberships"][0],
+            {
+                **HAMLET["memberships"][1],
+                "url": "https://theatre.example/original-actor",
+                "born": "1980-01-02",
+                "description": "Original actor biography",
+            },
+            {"name": "Omitted Actor", "type": "actor", "role_name": "actor"},
+        ],
+    }
+    upload(theatre, record)
+    app = AppTest.from_file(str(REVIEW_APP)).run()
+    assert not app.exception
+    editor = app.dataframe[1]
+    columns = json.loads(editor.proto.columns)
+    assert columns["Ergebnis"]["disabled"]
+    assert not columns.get("Person", {}).get("disabled", False)
+    assert not columns.get("Funktion", {}).get("disabled", False)
+    assert not columns.get("Figur", {}).get("disabled", False)
+    editor_key = editor.proto.id.split("-", 2)[2]
+    app.session_state[editor_key] = {
+        "edited_rows": {0: {"Person": known.name, "Funktion": "singer", "Figur": "Ophelia"}},
+        "added_rows": [],
+        "deleted_rows": [1],
+    }
+    app.run()
+    label = "Beide behalten" if create else "Zusammenführen · Upload bevorzugen"
+    next(button for button in app.button if button.label == label).click().run()
+    assert not app.exception
+    assert not app.error
+    assert not {person.name for person in rows(db, Person)} & {"Actor One", "Omitted Actor"}
+    performer = rows(db, Person, Person.id == known.id)[0]
+    assert performer.name == known.name
+    assert "singer" in performer.type
+    assert performer.urls == []
+    assert performer.born is None and performer.description is None
+    membership = rows(db, ProductionMembership, ProductionMembership.person_id == known.id)[0]
+    assert membership.role_name == "singer"
+    assert membership.character_name == "Ophelia"
+    assert (membership.production_id != production.id) == create
+    decision = rows(db, ReconciliationCase, ReconciliationCase.operation == OPERATION)[0].context["decision"]
+    assert decision["edited_credits"]["1"] == {"name": known.name, "role": "singer", "character": "Ophelia"}
+    assert decision["omitted_credits"] == [2]
+
+
+@pytest.mark.parametrize("role", ["author", "actor"])
+def test_edited_author_updates_text_metadata_without_recreating_original(db, theatre, role) -> None:
+    author = save(db, Person(name="Berthold Brecht", type=["author"]))[0]
+    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+    record = {**HAMLET, "text": {"title": "Hamlet", "authors": [HAMLET["author"]]}}
+    upload(theatre, record)
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    index = next(row["credit_index"] for row in review["people"] if row["role"] == "author")
+    resolve_production_case(
+        case["id"],
+        revision=review["revision"],
+        actor_id="test",
+        edited_credits={index: {"name": "nach Berthold Brecht", "role": role, "character": "Hamlet"}},
+    )
+    assert HAMLET["author"] not in {person.name for person in rows(db, Person)}
+    membership = rows(db, ProductionMembership, ProductionMembership.person_id == author.id)[0]
+    assert membership.role_name == role
+    assert membership.character_name == ("Hamlet" if role == "actor" else None)
+    contributions = rows(db, TextContribution)
+    assert [credit.person_id for credit in contributions] == ([author.id] if role == "author" else [])
+
+
+@pytest.mark.parametrize(
+    ("index", "changes"),
+    [(0, {"name": "Other Director"}), (1, {"name": ""}), (1, {"role": "invalid"}), (1, {"Ergebnis": "same"})],
+)
+def test_credit_edits_reject_protected_rows_and_invalid_fields(db, theatre, index, changes) -> None:
+    production = existing_hamlet(db, theatre)
+    production.description = "Old text"
+    save(db, production)
+    upload(theatre, HAMLET)
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    with pytest.raises(ValueError):
+        resolve_production_case(
+            case["id"], revision=review["revision"], actor_id="test", edited_credits={index: changes}
+        )
+    assert rows(db, ReconciliationCase, ReconciliationCase.operation == OPERATION)[0].status == "pending"
+    assert "Actor One" not in {person.name for person in rows(db, Person)}
+
+
+def test_conflict_ui_reports_invalid_person_edit_without_saving(db, theatre) -> None:
+    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+    upload(theatre, HAMLET)
+    app = AppTest.from_file(str(REVIEW_APP)).run()
+    editor_key = app.dataframe[1].proto.id.split("-", 2)[2]
+    app.session_state[editor_key] = {
+        "edited_rows": {0: {"Person": "frei nach"}},
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    next(button for button in app.button if button.label == "Zusammenführen · Upload bevorzugen").click().run()
+    assert not app.exception
+    assert any("Person name must not be empty" in error.value for error in app.error)
+    assert rows(db, ReconciliationCase, ReconciliationCase.operation == OPERATION)[0].status == "pending"
+    assert not rows(db, Person)
+
+
+@pytest.mark.parametrize("prefer_upload", [False, True])
+def test_editing_role_rechecks_new_direction_conflict(db, theatre, prefer_upload) -> None:
+    production = existing_hamlet(db, theatre)
+    production.description = "Old text"
+    save(db, production)
+    upload(theatre, {**HAMLET, "memberships": [HAMLET["memberships"][1]]})
+    app = AppTest.from_file(str(REVIEW_APP)).run()
+    editor_key = app.dataframe[1].proto.id.split("-", 2)[2]
+    app.session_state[editor_key] = {
+        "edited_rows": {0: {"Funktion": "director"}},
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    label = "Zusammenführen · Upload bevorzugen" if prefer_upload else "Zusammenführen · Bestand bevorzugen"
+    next(button for button in app.button if button.label == label).click().run()
+    assert not app.exception
+    assert not app.error
+    membership = rows(db, ProductionMembership, ProductionMembership.role_name == "director")[0]
+    person = rows(db, Person, Person.id == membership.person_id)[0]
+    assert person.name == ("Actor One" if prefer_upload else "Director One")
+    assert membership.character_name is None
+    assert len(rows(db, ProductionMembership, ProductionMembership.role_name == "director")) == 1
+
+
+def test_edited_author_updates_nested_source_text_authors(db, theatre) -> None:
+    author = save(db, Person(name="Berthold Brecht", type=["author"]))[0]
+    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+    record = {
+        **HAMLET,
+        "text": {
+            "title": "Hamlet",
+            "authors": [HAMLET["author"]],
+            "based_on": {"title": "Source work", "authors": [HAMLET["author"]]},
+        },
+    }
+    upload(theatre, record)
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    index = next(row["credit_index"] for row in review["people"] if row["role"] == "author")
+    resolve_production_case(
+        case["id"], revision=review["revision"], actor_id="test", edited_credits={index: {"name": author.name}}
+    )
+    assert HAMLET["author"] not in {person.name for person in rows(db, Person)}
+    contributions = rows(db, TextContribution)
+    assert len(contributions) == 2
+    assert {credit.person_id for credit in contributions} == {author.id}
+
+
+def test_character_only_edit_preserves_independent_text_authors(db, theatre) -> None:
+    author = save(db, Person(name="Berthold Brecht", type=["author"]))[0]
+    save(db, Production(name="Hamlet", organization_id=theatre.id, description="Old text"))
+    upload(theatre, {**HAMLET, "text": {"title": "Hamlet", "authors": [author.name]}})
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    index = next(row["credit_index"] for row in review["people"] if row["role"] == "author")
+    resolve_production_case(
+        case["id"], revision=review["revision"], actor_id="test", edited_credits={index: {"character": "Not a figure"}}
+    )
+    assert [credit.person_id for credit in rows(db, TextContribution)] == [author.id]
+
+
+@pytest.mark.parametrize("omitted", [[-1], [False], [0]])
+def test_omissions_reject_unknown_or_existing_credits(db, theatre, omitted) -> None:
+    production = existing_hamlet(db, theatre)
+    production.description = "Old text"
+    save(db, production)
+    upload(theatre, HAMLET)
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    with pytest.raises(ValueError, match="Only incoming-only credits"):
+        resolve_production_case(case["id"], revision=review["revision"], actor_id="test", omitted_credits=omitted)
+    assert rows(db, ReconciliationCase, ReconciliationCase.operation == OPERATION)[0].status == "pending"
+    assert "Actor One" not in {person.name for person in rows(db, Person)}
+
+
+def test_omitting_incoming_director_keeps_existing_direction(db, theatre) -> None:
+    production = existing_hamlet(db, theatre)
+    upload(
+        theatre,
+        {**HAMLET, "memberships": [{"name": "Other Director", "type": "director", "role_name": "director"}]},
+    )
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    resolve_production_case(
+        case["id"],
+        revision=review["revision"],
+        actor_id="test",
+        choices={"director": "incoming"},
+        omitted_credits=[0],
+    )
+    memberships = rows(
+        db,
+        ProductionMembership,
+        ProductionMembership.production_id == production.id,
+        ProductionMembership.role_name == "director",
+    )
+    assert len(memberships) == 1
+    assert rows(db, Person, Person.id == memberships[0].person_id)[0].name == "Director One"
 
 
 def test_production_review_links_to_editor_without_inline_editing(db, theatre) -> None:

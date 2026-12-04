@@ -478,6 +478,28 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False) -> 
 type CatalogModel = type[Organization | Production | Person | Text]
 
 
+def catalog_theatre_locations(search: str, filters: Sequence[ColumnElement[bool]]) -> list[dict[str, Any]]:
+    """Return mapped theatres matching the same search and filters as the catalog."""
+    matches = _matching_entities(Organization, search, filters, production_context=True)
+    with get_session() as session:
+        configure_search(session, search)
+        rows = session.exec(matches).all()
+        return [
+            {
+                "id": str(row.id),
+                "name": row.name,
+                "city": row.address_locality or "",
+                "lat": row.latitude,
+                "lon": row.longitude,
+            }
+            for row in rows
+            if row.latitude is not None
+            and row.longitude is not None
+            and -90 <= row.latitude <= 90
+            and -180 <= row.longitude <= 180
+        ]
+
+
 def catalog_page(
     model: CatalogModel,
     search: str,

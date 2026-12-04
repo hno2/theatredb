@@ -2,6 +2,7 @@ import ipaddress
 import logging
 import re
 import socket
+from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from html import escape
 from textwrap import shorten
@@ -39,15 +40,16 @@ LOG = logging.getLogger(__name__)
 
 _PRODUCTION_CARD_CSS = """
 <style>
-[class*="st-key-production-card-"] {
+:is([class*="st-key-production-card-"], [class*="st-key-theatre-card-"]) {
     padding: 1rem; height: 100%; box-sizing: border-box; gap: .25rem; justify-content: space-between;
     border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-left-width: 5px; border-radius: 2px;
 }
 [class*="st-key-production-card-"] button { min-height: 0; padding: 0; line-height: 1; }
-[class*="st-key-production-card-"]:has(.production-card-title a:hover),
-[class*="st-key-production-card-"]:has(.production-card-title a:focus-visible) {
+:is([class*="st-key-production-card-"], [class*="st-key-theatre-card-"]):has(.production-card-title a:hover),
+:is([class*="st-key-production-card-"], [class*="st-key-theatre-card-"]):has(.production-card-title a:focus-visible) {
     border-top-color: currentColor; border-right-color: currentColor; border-bottom-color: currentColor;
 }
+[class*="st-key-theatre-card-"] { border-left-color: var(--st-green-color, #1d5c4a); }
 .production-card { position: relative; }
 .production-card-title { display: flex; align-items: start; gap: 1rem; margin-bottom: .75rem; }
 .production-card-title h4 { margin: 0; padding: 0; font-size: 1.35rem; line-height: 1.35; }
@@ -301,7 +303,12 @@ def production_card_heading(label: str, production_id: str) -> str:
 
 
 def render_production_card_content(
-    production_id: str, content: str, tags: list[str] | None = None, *, card_tags: list[str] | None = None
+    production_id: str,
+    content: str,
+    tags: list[str] | None = None,
+    *,
+    card_tags: list[str] | None = None,
+    actions: Callable[[], None] | None = None,
 ) -> None:
     """Share card styling and personal controls across production previews."""
     normalized = {" ".join(tag.casefold().split()) for tag in (card_tags if card_tags is not None else tags or [])}
@@ -319,7 +326,12 @@ def render_production_card_content(
             tags = [*(tags or []), next(tag for tag in card_tags if " ".join(tag.casefold().split()) in aliases)]
     with st.container(key=f"production-card-{production_id}"):
         marker = f'<span class="production-type-{kind}" hidden></span>' if kind else ""
-        if tags:
+        if actions is not None:
+            st.html(_PRODUCTION_CARD_CSS + content + marker)
+            if tags:
+                render_tags(tags)
+            actions()
+        elif tags:
             st.html(_PRODUCTION_CARD_CSS + content + marker)
             with st.container(horizontal=True, vertical_alignment="center"):
                 badges = "".join(f"<span>{escape(tag)}</span>" for tag in dict.fromkeys(tags))

@@ -15,6 +15,30 @@ from backend.user_management import get_session
 from frontend.auth import Principal, login_button, principal
 
 NUDGE = "Anmelden, damit Merkliste, Sterne und Rezensionen erhalten bleiben."
+_STAR_PATH = "M12 2L15.1 8.3L22 9.3L17 14.2L18.2 21L12 17.8L5.8 21L7 14.2L2 9.3L8.9 8.3Z"
+
+
+def render_rating(rating: int) -> None:
+    """Show the shared star shape at one size, with an explicit numeric rating."""
+    stars = []
+    for index in range(5):
+        fill = "black" if index < rating else "none"
+        svg = quote(
+            f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='{fill}' "
+            f"stroke='black' stroke-width='1.5'><path d='{_STAR_PATH}'/></svg>",
+            safe="",
+        )
+        stars.append(
+            f'<span aria-hidden="true" data-filled="{str(index < rating).lower()}" '
+            'style="display:block;width:1em;height:1em;background:currentColor;'
+            f'mask:url(&quot;data:image/svg+xml,{svg}&quot;) center / contain no-repeat;"></span>'
+        )
+    st.html(
+        f'<span aria-label="{rating} von 5 Sternen" '
+        'style="display:flex;align-items:center;gap:.25rem;font-size:.875rem;line-height:1;white-space:nowrap;">'
+        f'<span style="display:flex;">{"".join(stars)}</span><span>{rating}/5</span></span>',
+        width="content",
+    )
 
 
 def save(action: Callable, *args: object, done: str) -> None:
@@ -34,8 +58,10 @@ def _nudge(key: str) -> None:
     login_button(key)
 
 
-def _visit_form(user: Principal, kind: str, target_id: uuid.UUID, visit_kind: str, options: dict[str, str]) -> None:
-    key = f"{visit_kind}_{user.id}_{target_id}"
+def _visit_form(
+    user: Principal, kind: str, target_id: uuid.UUID, visit_kind: str, options: dict[str, str], *, prefix: str = ""
+) -> None:
+    key = f"{prefix}{visit_kind}_{user.id}_{target_id}"
 
     def submit() -> None:
         chosen = st.session_state.get(f"{key}_production")
@@ -64,14 +90,14 @@ def _visit_form(user: Principal, kind: str, target_id: uuid.UUID, visit_kind: st
         st.form_submit_button("Speichern", icon=":material/add:", on_click=submit)
 
 
-def _visits(user: Principal, visits: list, label: str) -> None:
+def _visits(user: Principal, visits: list, label: str, *, prefix: str = "") -> None:
     for visit in visits:
         left, right = st.columns([4, 1], vertical_alignment="center")
         left.caption(f"{label} {visit.visited_on.strftime('%d.%m.%Y') if visit.visited_on else '(ohne Datum)'}")
         right.button(
             "Löschen",
             icon=":material/delete:",
-            key=f"del_{visit.id}",
+            key=f"{prefix}del_{visit.id}",
             help="Eintrag löschen",
             on_click=save,
             args=(library.delete_visit, user.id, visit.id),
@@ -79,8 +105,8 @@ def _visits(user: Principal, visits: list, label: str) -> None:
         )
 
 
-def _opinion_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict) -> None:
-    key = f"opinion_{user.id}_{target_id}"
+def _opinion_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict, *, prefix: str = "") -> None:
+    key = f"{prefix}opinion_{user.id}_{target_id}"
 
     def submit() -> None:
         stars = st.session_state[f"{key}_stars"]
@@ -95,8 +121,8 @@ def _opinion_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict)
         st.form_submit_button("Speichern", icon=":material/save:", on_click=submit)
 
 
-def _playlist_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict) -> None:
-    key = f"list_{user.id}_{target_id}"
+def _playlist_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict, *, prefix: str = "") -> None:
+    key = f"{prefix}list_{user.id}_{target_id}"
     with get_session() as session:
         lists = {str(item.id): item.name for item in library.playlists(session, user.id)}
     for playlist_id in state["playlists"]:
@@ -121,8 +147,18 @@ def _playlist_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict
         st.form_submit_button("Hinzufügen", icon=":material/playlist_add:", on_click=submit)
 
 
+def render_collection_actions(user: Principal, entry: dict, key: str) -> None:
+    """Reuse the catalogue icon row with distinct keys for repeated diary entries."""
+    state = {
+        **entry,
+        "reads": [visit for visit in entry["visits"] if visit.kind == "read"],
+        "watches": [visit for visit in entry["visits"] if visit.kind == "watched"],
+    }
+    _render_card_actions(user, entry["kind"], entry["target_id"], state, key)
+
+
 def render_card_actions(production_id: str | uuid.UUID) -> None:
-    """Icon-only Gesehen / Merken / Bewerten on production cards; hidden for anonymous visitors."""
+    """Icon-only Gesehen / Merken / Bewerten / Liste; hidden for anonymous visitors."""
     user = principal()
     if user is None:
         return
@@ -131,14 +167,42 @@ def render_card_actions(production_id: str | uuid.UUID) -> None:
     with get_session() as session:
         state = library.status(session, user.id, "production", target_id)
     key = f"card_{user.id}_{target_id}"
+    _render_card_actions(user, "production", target_id, state, key)
+
+
+def _render_card_actions(user: Principal, kind: str, target_id: uuid.UUID, state: dict, key: str) -> None:
     watches, want, rating = state["watches"], state["want"], state["rating"]
-    with st.container(horizontal=True, width="content", gap="xsmall"):
+    visits = state["reads"] if kind == "text" else watches
+    label = "Gelesen" if kind == "text" else "Gesehen"
+    scope = f".st-key-card-controls-{key}"
+    widgets = ", ".join(f".st-key-{key}_{action}" for action in ("seen", "want", "rating", "list"))
+    buttons = f"{scope} :is({widgets}) button"
+    with st.container(
+        horizontal=True,
+        horizontal_alignment="right",
+        vertical_alignment="center",
+        width="content",
+        wrap=False,
+        gap=2,
+        key=f"card-controls-{key}",
+    ):
         # Streamlit's bundled Material font has no filled variation.
-        styles = []
+        styles = [
+            (
+                f"{buttons} {{ width: 24px; min-width: 24px; height: 24px; min-height: 24px; "
+                "padding: 0; display: flex; align-items: center; justify-content: center; }"
+                f"{buttons} > div {{ width: 100%; height: 100%; display: flex; "
+                "align-items: center; justify-content: center; gap: 0; margin: 0; }"
+                f'{buttons}[aria-haspopup="dialog"] > div > div[aria-hidden="true"] {{ display: none; }}'
+                f'{buttons} span[aria-hidden="true"][translate="no"] {{ position: relative; '
+                "display: inline-flex; align-items: center; justify-content: center; "
+                "width: 1rem; height: 1rem; font-size: 1rem; line-height: 1; }"
+            )
+        ]
         for action, active, shape in (
             (
                 "seen",
-                bool(watches),
+                bool(visits),
                 (
                     "<path fill-rule='evenodd' d='M1 12Q12 -2 23 12Q12 26 1 12M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0-10'/>"
                     "<circle cx='12' cy='12' r='2.5'/>"
@@ -148,33 +212,34 @@ def render_card_actions(production_id: str | uuid.UUID) -> None:
             (
                 "rating",
                 bool(rating or state["review"]),
-                "<path d='M12 2L15.1 8.3L22 9.3L17 14.2L18.2 21L12 17.8L5.8 21L7 14.2L2 9.3L8.9 8.3Z'/>",
+                f"<path d='{_STAR_PATH}'/>",
             ),
         ):
             if not active:
                 continue
-            icon = (
-                'button span[translate="no"]'
-                if action == "want"
-                else ('button > div > div:first-child span[translate="no"]')
-            )
-            selector = f".st-key-{key}_{action} {icon}"
+            selector = f'{scope} .st-key-{key}_{action} button span[aria-hidden="true"][translate="no"]'
+            if action == "seen" and kind == "text":
+                styles.append(f"{selector} {{ color: #1d5c4a; }}")
+                continue
             svg = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>{shape}</svg>", safe="")
             styles.append(
                 f"{selector} {{ color: var(--st-green-color, #1d5c4a); font-size: 0; }}"
-                f'{selector}::after {{ content: ""; width: 1rem; height: 1rem; background: currentColor; '
+                f'{selector}::after {{ content: ""; position: absolute; inset: 0; '
+                "width: 1rem; height: 1rem; background: currentColor; "
                 f'mask: url("data:image/svg+xml,{svg}") center / contain no-repeat; }}'
             )
         st.html(f"<style>{''.join(styles)}</style>")
         with st.popover(
             "",
-            icon=":material/visibility:",
+            icon=":material/menu_book:" if kind == "text" else ":material/visibility:",
             type="tertiary",
-            help=f"{len(watches)} mal gesehen" if watches else "Gesehen",
+            help=f"{len(visits)} mal {label.lower()}" if visits else label,
             key=f"{key}_seen",
         ):
-            _visits(user, watches, "Gesehen")
-            _visit_form(user, "production", target_id, "watched", {})
+            _visits(user, visits, label, prefix=f"{key}_")
+            if kind == "text":
+                _visits(user, watches, "Gesehen", prefix=f"{key}_")
+            _visit_form(user, kind, target_id, "read" if kind == "text" else "watched", {}, prefix=f"{key}_")
         st.button(
             "",
             icon=":material/bookmark:",
@@ -182,7 +247,7 @@ def render_card_actions(production_id: str | uuid.UUID) -> None:
             help="Gemerkt: von der Merkliste nehmen" if want else "Merken",
             key=f"{key}_want",
             on_click=save,
-            args=(library.set_want, user.id, "production", target_id, not want),
+            args=(library.set_want, user.id, kind, target_id, not want),
             kwargs={"done": "Merkliste aktualisiert"},
         )
         with st.popover(
@@ -192,7 +257,15 @@ def render_card_actions(production_id: str | uuid.UUID) -> None:
             help=f"{rating} von 5 Sternen" if rating else "Bewerten",
             key=f"{key}_rating",
         ):
-            _opinion_form(user, "production", target_id, state)
+            _opinion_form(user, kind, target_id, state, prefix=f"{key}_")
+        with st.popover(
+            "",
+            icon=":material/playlist_add:",
+            type="tertiary",
+            help="Zu einer Liste hinzufügen",
+            key=f"{key}_list",
+        ):
+            _playlist_form(user, kind, target_id, state, prefix=f"{key}_")
 
 
 def render_actions(kind: str, target_id: str | uuid.UUID, productions: dict[str, str] | None = None) -> None:

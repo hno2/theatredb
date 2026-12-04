@@ -237,7 +237,7 @@ def delete_playlist(session: Session, user_id: uuid.UUID, playlist_id: uuid.UUID
 def collection(session: Session, user_id: uuid.UUID) -> list[dict[str, Any]]:
     """All of the user's entries with titles, visits and list positions, most recently changed first."""
     rows = session.exec(
-        select(LibraryEntry, Text.title, Production.name, Organization.name)
+        select(LibraryEntry, Text.title, Production, Organization)
         .outerjoin(Text, col(Text.id) == LibraryEntry.text_id)
         .outerjoin(Production, col(Production.id) == LibraryEntry.production_id)
         .outerjoin(Organization, col(Organization.id) == Production.organization_id)
@@ -245,6 +245,7 @@ def collection(session: Session, user_id: uuid.UUID) -> list[dict[str, Any]]:
         .order_by(col(LibraryEntry.updated_at).desc())
     ).all()
     ids = [entry.id for entry, *_ in rows]
+    tags = production_card_tags(session, [production for _, _, production, _ in rows if production])
     visits: dict[uuid.UUID, list[LibraryVisit]] = {}
     for visit in session.exec(select(LibraryVisit).where(col(LibraryVisit.entry_id).in_(ids))).all():
         visits.setdefault(visit.entry_id, []).append(visit)
@@ -256,8 +257,14 @@ def collection(session: Session, user_id: uuid.UUID) -> list[dict[str, Any]]:
             "entry_id": entry.id,
             "kind": "text" if entry.text_id else "production",
             "target_id": entry.text_id or entry.production_id,
-            "title": text_title or production_name,
-            "theatre": theatre,
+            "title": text_title or (production.name if production else ""),
+            "theatre": organization.name if organization else None,
+            "organization_id": organization.id if organization else None,
+            "city": organization.address_locality if organization else None,
+            "country": organization.address_country if organization else None,
+            "latitude": organization.latitude if organization else None,
+            "longitude": organization.longitude if organization else None,
+            "card_tags": tags[production.id] if production else [],
             "want": entry.want_to_see,
             "rating": entry.rating,
             "review": entry.review,
@@ -266,7 +273,7 @@ def collection(session: Session, user_id: uuid.UUID) -> list[dict[str, Any]]:
             ),
             "playlists": lists.get(entry.id, {}),
         }
-        for entry, text_title, production_name, theatre in rows
+        for entry, text_title, production, organization in rows
     ]
 
 

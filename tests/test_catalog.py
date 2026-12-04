@@ -25,6 +25,7 @@ from frontend.management import filters
 from frontend.management.filters import field_value_options
 from frontend.views import catalog
 from frontend.views import text as text_view
+from frontend.views.catalog_map import parse_bbox
 from frontend.views.helpers import theatre_label
 
 VIEWS = Path(__file__).resolve().parents[1] / "frontend" / "views"
@@ -546,7 +547,7 @@ def test_catalog_does_not_repeat_city_in_results(monkeypatch, kind):
         theatre = {"id": "theatre", "name": name, "address_locality": city, "address_country": "Deutschland"}
         if kind == "production":
             return {"id": name, "name": "Hamlet", "premiere": "2022-01-01", "organization": theatre}
-        return {"id": name, "production_count": 1, **theatre}
+        return {**theatre, "id": name, "production_count": 1}
 
     rows = [entry("Stadttheater Würzburg", "Würzburg"), entry("Thalia Theater", "Hamburg")]
     monkeypatch.setattr(catalog, "catalog_page", lambda *args, **kwargs: (rows, len(rows)))
@@ -559,8 +560,8 @@ def test_catalog_does_not_repeat_city_in_results(monkeypatch, kind):
     app.query_params["q"] = "test"
     app.run()
     assert not app.exception
-    context = _production_cards(app) if kind == "production" else [item.value for item in [*app.text, *app.caption]]
-    assert sum(line.count("Würzburg") for line in context) == (1 if kind == "production" else 0)
+    context = _production_cards(app) if kind == "production" else [item.proto.body for item in app.get("html")]
+    assert sum(line.count("Würzburg") for line in context) == 1
     assert sum(line.count("Hamburg") for line in context) == 1
     if kind == "production":
         assert ">Thalia Theater · Hamburg</a>" in "".join(context)
@@ -589,6 +590,12 @@ def test_json_tag_filter_uses_own_tags_and_exact_values(catalog_db, kind):
     ],
 )
 def test_tag_multiselect_is_shareable_and_resettable(catalog_db, file, selected, options, badge):
+    if file == "catalog_theater.py":
+        with get_session() as session:
+            theatre = session.exec(select(Organization).where(Organization.name == "Z Bühne")).one()
+            theatre.latitude, theatre.longitude = 48, 16
+            session.add(theatre)
+            session.commit()
     app = AppTest.from_file(VIEWS / file)
     app.query_params.update(tags=[selected], verified_only="0")
     app.run()
@@ -767,15 +774,12 @@ def test_upcoming_loads_more_grouped_cards_without_duplicates(catalog_db):
         session.commit()
     app = AppTest.from_file(VIEWS / "catalog_productions.py").run()
     assert not app.exception
-    assert sum(title.startswith("Neue Premiere") for title in _production_titles(app)) == 6
+    assert sum(title.startswith("Neue Premiere") for title in _production_titles(app)) == 9
     assert {"Heute", "Morgen", "In den nächsten Tagen"} <= {item.value for item in app.subheader}
     app.button(key="upcoming_more").click().run()
     assert not app.exception
-    assert sum(title.startswith("Neue Premiere") for title in _production_titles(app)) == 12
-    assert {"In den nächsten Wochen", "Später"} <= {item.value for item in app.subheader}
-    app.button(key="upcoming_more").click().run()
-    assert not app.exception
     assert sum(title.startswith("Neue Premiere") for title in _production_titles(app)) == 13
+    assert {"In den nächsten Wochen", "Später"} <= {item.value for item in app.subheader}
     assert not any(button.key == "upcoming_more" for button in app.button)
     app.toggle(key="exclude_planned").set_value(False).run()
     titles = [title for title in _production_titles(app) if title.startswith("Neue Premiere")]
@@ -790,6 +794,100 @@ def test_upcoming_can_load_beyond_catalog_query_limit(catalog_db):
     entries, count = catalog._upcoming(108)
     assert len(entries) == count == 105
     assert len({entry["id"] for entry in entries}) == 105
+
+
+def test_upcoming_loads_every_today_plus_six_later(catalog_db):
+    today = datetime.now(ZoneInfo("Europe/Berlin")).replace(tzinfo=None, hour=20, minute=0)
+    with get_session() as session:
+        session.add_all(Production(name=f"Heute {index:03}", premiere=today) for index in range(105))
+        session.add_all(
+            Production(name=f"Morgen {index:03}", premiere=today + timedelta(days=1)) for index in range(10)
+        )
+        session.commit()
+    entries, count = catalog._upcoming(6)
+    assert count == 115
+    assert len(entries) == 111
+    assert sum(entry["name"].startswith("Heute ") for entry in entries) == 105
+    assert sum(entry["name"].startswith("Morgen ") for entry in entries) == 6
+
+
+def test_upcoming_map_deduplicates_and_highlights_theatre(catalog_db):
+    today = datetime.now(ZoneInfo("Europe/Berlin")).replace(tzinfo=None, hour=20, minute=0)
+    with get_session() as session:
+        theatre = session.exec(select(Organization).where(Organization.name == "Z Bühne")).one()
+        theatre_id = str(theatre.id)
+        theatre.latitude, theatre.longitude = 48, 16
+        session.add(theatre)
+        session.add_all(
+            [
+                Production(name="Heute eins", premiere=today, organization_id=theatre.id),
+                Production(name="Heute zwei", premiere=today, organization_id=theatre.id),
+                Production(name="Ohne Theater", premiere=today),
+            ]
+        )
+        session.commit()
+    app = AppTest.from_file(VIEWS / "catalog_productions.py")
+    app.session_state["upcoming_hover_location"] = theatre_id
+    app.run()
+    assert not app.exception
+    layer = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
+    assert len(layer["data"]) == 1
+    assert layer["data"][0]["id"] == theatre_id
+    assert layer["data"][0]["color"] == [255, 170, 0, 255]
+
+
+def test_theatre_viewport_filters_full_catalog_and_wraps_dateline(catalog_db):
+    with get_session() as session:
+        session.add_all(
+            [
+                Organization(name="West", latitude=0, longitude=-175),
+                Organization(name="East", latitude=0, longitude=175),
+                Organization(name="Outside", latitude=0, longitude=0),
+                Organization(name="Unmapped"),
+            ]
+        )
+        session.commit()
+    bounds = {"south": -10, "north": 10, "west": 170, "east": 190}
+    rows, total = catalog_page(Organization, "", catalog._viewport_filter(bounds), limit=12)
+    assert total == 2
+    assert {row["name"] for row in rows} == {"West", "East"}
+    with pytest.raises(ValueError, match="Invalid theatre map viewport"):
+        catalog._viewport_filter({"south": float("nan"), "north": 10, "west": 0, "east": 1})
+
+
+def test_theatre_bbox_deeplink_combines_filters_and_rejects_bad_bounds(catalog_db):
+    with get_session() as session:
+        theatre = session.exec(select(Organization).where(Organization.name == "Z Bühne")).one()
+        theatre.latitude, theatre.longitude = 48, 16
+        session.add(theatre)
+        session.add(Organization(name="Other", tags=["Oper"], latitude=52, longitude=13))
+        session.commit()
+    app = AppTest.from_file(VIEWS / "catalog_theater.py")
+    app.query_params.update(verified_only="0", bbox="15,47,17,49", tags=["Oper"])
+    app.run()
+    assert not app.exception
+    html = "".join(item.proto.body for item in app.get("html"))
+    assert "Z Bühne" in html and ">Other</a>" not in html
+    assert app.multiselect(key="tags").value == ["Oper"]
+    app.query_params["bbox"] = "not-a-box"
+    app.run()
+    assert not app.exception
+    assert any("Ungültiger Kartenausschnitt" in item.value for item in app.error)
+
+
+@pytest.mark.parametrize("value", ["nan,0,1,1", "0,10,1,1", "0,0,361,1", "0,0,0,1", "x"])
+def test_invalid_bbox_is_rejected(value):
+    with pytest.raises(ValueError, match="Invalid map bounding box"):
+        parse_bbox(value)
+
+
+def test_theatre_catalog_excludes_unmapped_entries(catalog_db):
+    app = AppTest.from_file(VIEWS / "catalog_theater.py")
+    app.query_params["verified_only"] = "0"
+    app.run()
+    assert not app.exception
+    assert any("keine Koordinaten" in item.value for item in app.caption)
+    assert not any('class="production-card"' in item.proto.body for item in app.get("html"))
 
 
 @pytest.mark.parametrize(

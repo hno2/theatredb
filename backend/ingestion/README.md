@@ -406,6 +406,38 @@ verified page fixtures and source permissions are still needed before configurin
 their crawls. The existing managed crawler's production/person pipeline is not
 silently repurposed as a text crawler.
 
+### Theatertexte downloader
+
+Use only with permission to copy the catalogue. The downloader discovers works
+in the monthly additions archives from 1999 onward, including years omitted from
+the site's archive menu. An initial unlimited run checks its unique work count
+against the catalogue search count before downloading details:
+
+```bash
+uv run python -m backend.ingestion.theatertexte download --limit 20
+uv run python -m backend.ingestion.theatertexte download
+uv run python -m backend.ingestion.theatertexte import
+```
+
+Work snapshots are atomic, validated and resumable under
+`data/staged/theatertexte/works/`; `--directory` selects another location.
+`--concurrency` defaults to eight, with shared request spacing and retry
+handling. Limited or failed runs do not advance the completed baseline. Later
+runs check every archive month since the last successful run and fetch only
+previously unseen works, even after a long gap. This additions-only refresh
+does **not** detect edits or withdrawals of older works.
+
+Snapshots retain work metadata, the publisher name, a work-specific publisher
+URL when present, and performance-history lines. Registration prompts, publisher
+contact information, portraits and terms are excluded. Imports use the shared
+publisher reconciliation workflow. Dated premieres with an identifiable
+theatre are queued as production proposals; directors marked `R:` or `Regie:`
+are separate person-review dependencies. Ambiguous theatre, person and text
+identities require review before a production is created. Unparsed performance
+history remains in the source observation; premiere lines that cannot be
+interpreted are logged. The supplied work URL is evidence for each history
+entry, not a unique production URL.
+
 ### Rowohlt downloader
 
 Rowohlt's public API supplies a paginated catalogue and play details. Downloads

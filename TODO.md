@@ -71,6 +71,31 @@
 - [ ] Add playlist reordering with accessible controls and persistent positions.
 - [ ] Provide personal-data export and an explicit account-deletion flow.
 
+## My Collection UX (user journey follow-ups)
+
+- [ ] **First visit / sign-in:** explain that visits, readings, ratings and lists are
+  private; retain the intended collection action through sign-in and return to it.
+- [ ] **Find the right entry:** distinguish text editions with author/language/year;
+  distinguish similarly named productions by theatre and premiere precision. Offer
+  a catalogue link when the bounded add-search results do not include the target.
+- [ ] **Log and confirm:** after adding a reading/visit, reveal it in Tagebuch.
+  Warn about an existing same-day visit without preventing genuine repeat visits;
+  show explicit save/error status and offer undo for accidental additions.
+- [ ] **Revisit and correct:** edit a visit's date or remove one directly from the
+  timeline; keep the production-level review independent of repeat visits. Provide
+  an explicit clear-rating action and explain that the review is not per visit.
+- [ ] **Browse a long diary:** test alternating cards, mobile stacking and keyboard
+  focus at 375 px; add a compact list alternative or year navigation if long histories are
+  hard to scan. Preserve filter choices and unsaved review drafts across tabs.
+- [ ] **Understand the map:** explain why readings, unspecified productions and
+  theatres without coordinates cannot be mapped; keep hover/focus and filters
+  synchronized. Do not imply theatre coordinates are the actual visited venue.
+- [ ] **Organize lists:** show existing membership on each card, make existing-list
+  selection versus new-list creation unambiguous, and support renaming/reordering
+  only once the basic add/remove journey has been checked with users.
+- [ ] **Plan from Merkliste:** move smoothly from a wanted text to a specific staging
+  and then a logged visit; never label premiere hints as confirmed performance dates.
+
 ## Stretch
 - [ ] Also have planned performances/ # number of performances
 - [ ] Plus show overview via which theatres have a config.

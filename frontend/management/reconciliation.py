@@ -9,6 +9,7 @@ import pandas as pd
 import streamlit as st
 from procrastinate.exceptions import ProcrastinateException
 from sqlalchemy.exc import SQLAlchemyError
+from streamlit.typing import DataEditorState
 
 from backend.config import ENTITY_LABELS as KINDS
 from backend.config import (
@@ -16,6 +17,7 @@ from backend.config import (
     IMPORT_RESULT_LABELS,
     PEOPLE_STATUS,
     REVIEW_STATUS_LABELS,
+    role_label,
 )
 from backend.config import ROLE_LABELS as ROLES
 from backend.config import SCRAPE_FRESHNESS as FRESHNESS
@@ -312,23 +314,142 @@ def _field_table(review: dict) -> None:
     st.dataframe(_styled(frame, [row["status"] for row in rows]), hide_index=True, width="stretch")
 
 
-def _people_table(review: dict) -> None:
-    if not review["people"]:
-        st.caption("Keine Beteiligten im Upload.")
+def _consume_people_edits(draft: dict, editor_key: str) -> None:
+    state: DataEditorState | None = st.session_state.get(editor_key)
+    if state is None or not any(state.values()):
         return
-    frame = pd.DataFrame(
-        [
+    fields = {"Person": "name", "Funktion": "role", "Figur": "character"}
+    for position, changes in state["edited_rows"].items():
+        for column, field in fields.items():
+            if column in changes:
+                draft["rows"][position][field] = changes[column]
+    draft["rows"] = [row for position, row in enumerate(draft["rows"]) if position not in state["deleted_rows"]]
+    draft["rows"].extend(
+        {
+            "credit_index": None,
+            "name": row.get("Person", ""),
+            "role": row.get("Funktion", "actor"),
+            "character": row.get("Figur", ""),
+        }
+        for row in state["added_rows"]
+    )
+    # Consume each native delta once; the next editor displays the persisted draft and fresh results.
+    draft["epoch"] += 1
+
+
+def _people_adjustments(incoming: dict, rows: list[dict]) -> dict:
+    retained = {row["credit_index"] for row in rows if row["credit_index"] is not None}
+    edits, added = {}, []
+    for row in rows:
+        index = row["credit_index"]
+        values = {field: row[field] for field in ("name", "role", "character")}
+        if index is None:
+            added.append(values)
+        else:
+            changes = {field: value for field, value in values.items() if value != (incoming[index][field] or "")}
+            if changes:
+                edits[index] = changes
+    return {
+        "omitted_credits": [index for index in incoming if index not in retained],
+        "edited_credits": edits,
+        "added_credits": added,
+    }
+
+
+def _people_table(review: dict, key: str) -> tuple[dict, dict, bool]:
+    incoming = {row["credit_index"]: row for row in review["people"] if row["status"] in {"new_person", "new_known"}}
+    draft_key = f"{key}_draft_{review['revision']}"
+    draft = st.session_state.setdefault(
+        draft_key,
+        {
+            "rows": [
+                {
+                    field: row[field] if field != "character" else row[field] or ""
+                    for field in ("credit_index", "name", "role", "character")
+                }
+                for row in incoming.values()
+            ],
+            "epoch": 0,
+        },
+    )
+    _consume_people_edits(draft, f"{draft_key}_editor_{draft['epoch']}")
+    adjustments = _people_adjustments(incoming, draft["rows"])
+    live, valid = review, True
+    if any(adjustments.values()):
+        try:
+            live = production_review(
+                review["case_id"],
+                target_id=review["target"]["id"] if review["target"] else None,
+                create=review["target"] is None,
+                **adjustments,
+            )
+        except ValueError as exc:
+            st.error(f"Beteiligte prüfen: {exc}")
+            valid = False
+    statuses = {row["credit_index"]: row["status"] for row in live["people"] if "credit_index" in row}
+    next_index = max((row["credit_index"] for row in review["people"] if "credit_index" in row), default=-1) + 1
+    data, row_statuses = [], []
+    for row in draft["rows"]:
+        index = row["credit_index"]
+        if index is None:
+            index, next_index = next_index, next_index + 1
+        row_statuses.append(statuses[index] if valid else "conflict")
+        data.append(
             {
                 "Person": row["name"],
-                "Funktion": ROLES.get(row["role"], row["role"] or "—"),
-                "Figur": row["character"] or "",
-                "Ergebnis": PEOPLE_STATUS[row["status"]],
+                "Funktion": row["role"],
+                "Figur": row["character"],
+                "Ergebnis": PEOPLE_STATUS[statuses[index]] if valid else "⚠️ Angaben prüfen",
             }
-            for row in review["people"]
-        ]
+        )
+    st.caption(
+        "Neue Verknüpfungen: Angaben bearbeiten, unten Personen hinzufügen oder Zeilen über das Papierkorb-Symbol auslassen."
     )
-    st.dataframe(_styled(frame, [row["status"] for row in review["people"]]), hide_index=True, width="stretch")
-    st.caption("Personen werden über Name, Quelle und Theater wiedererkannt - es entstehen keine Dubletten.")
+    st.data_editor(
+        _styled(pd.DataFrame(data, columns=["Person", "Funktion", "Figur", "Ergebnis"]), row_statuses),
+        num_rows="dynamic",
+        disabled=["_index", "Ergebnis"],
+        column_config={
+            "Person": st.column_config.TextColumn(required=True),
+            "Funktion": st.column_config.SelectboxColumn(
+                options=list(dict.fromkeys([*ROLES, *[row["role"] for row in draft["rows"]]])),
+                format_func=lambda value: role_label(str(value)),
+                required=True,
+                default="actor",
+            ),
+            "Figur": st.column_config.TextColumn(),
+        },
+        hide_index=True,
+        width="stretch",
+        key=f"{draft_key}_editor_{draft['epoch']}",
+        alt="Neue Beteiligte mit live abgeglichenen Ergebnissen; Namen, Funktionen und Figuren sind bearbeitbar",
+    )
+    existing = [row for row in review["people"] if row["status"] in {"same", "kept"}]
+    if existing:
+        st.caption("Bereits verknüpft · bleibt erhalten")
+        st.dataframe(
+            _styled(
+                pd.DataFrame(
+                    [
+                        {
+                            "Person": row["name"],
+                            "Funktion": role_label(row["role"]),
+                            "Figur": row["character"] or "",
+                            "Ergebnis": PEOPLE_STATUS[row["status"]],
+                        }
+                        for row in existing
+                    ]
+                ),
+                [row["status"] for row in existing],
+            ),
+            hide_index=True,
+            width="stretch",
+            alt="Bestehende Beteiligte, deren Verknüpfungen erhalten bleiben",
+        )
+    st.caption(
+        "Ergebnis wird nach jeder bestätigten Änderung neu abgeglichen. Gespeichert wird erst beim Zusammenführen."
+    )
+    return live, adjustments, valid
 
 
 def _header(review: dict) -> None:
@@ -354,7 +475,15 @@ def _header(review: dict) -> None:
         render_web_link("Quelle öffnen", review["source"]["url"])
 
 
+@st.fragment
 def _conflict_case(case_id: str) -> None:
+    try:
+        _render_conflict_case(case_id)
+    except (ValueError, KeyError, TypeError, SQLAlchemyError, ProcrastinateException) as exc:
+        st.error(f"Datenabgleich fehlgeschlagen: {exc}")
+
+
+def _render_conflict_case(case_id: str) -> None:
     suggested = production_review(case_id)
     candidates = {row["id"]: row for row in suggested["candidates"]}
     options = [*candidates, NEW_PRODUCTION]
@@ -384,18 +513,20 @@ def _conflict_case(case_id: str) -> None:
     )
     _header(review)
     st.subheader("Felder")
-    _field_table(review)
+    fields = st.empty()
     st.subheader("Beteiligte")
-    _people_table(review)
+    review, adjustments, valid = _people_table(review, f"omit_credits_{case_id}_{choice}")
+    with fields.container():
+        _field_table(review)
     revision_key = f"conflict_revision_{case_id}_{choice}"
     shown_revision = st.session_state.get(revision_key, review["revision"])
     st.session_state[revision_key] = review["revision"]
     left_col, right_col, both_col = st.columns(3)
-    shortcut = _review_shortcut(case_id, {"left": not create, "right": True, "both": not create})
+    shortcut = _review_shortcut(case_id, {"left": valid and not create, "right": valid, "both": valid and not create})
     use_left = left_col.button(
         "Zusammenführen · Bestand bevorzugen",
         icon=":material/arrow_back:",
-        disabled=create,
+        disabled=create or not valid,
         width="stretch",
         key=f"left_{case_id}",
         wrap=True,
@@ -407,6 +538,7 @@ def _conflict_case(case_id: str) -> None:
             width="stretch",
             key=f"resolve_{case_id}",
             wrap=True,
+            disabled=not valid,
         )
         or shortcut == "right"
     )
@@ -415,7 +547,7 @@ def _conflict_case(case_id: str) -> None:
         icon=":material/call_split:",
         width="stretch",
         key=f"add_anyway_{case_id}",
-        disabled=create,
+        disabled=create or not valid,
         wrap=True,
         help="Upload als eigene Produktion anlegen und den bestehenden Datensatz unverändert behalten.",
     ) or (shortcut == "both" and not create)
@@ -425,7 +557,7 @@ def _conflict_case(case_id: str) -> None:
             "Beide Angaben werden in der bestehenden Produktion zusammengeführt. Bei abweichenden Werten "
             "entscheidet die gewählte Seite; fehlende Werte und Listen werden ergänzt."
         )
-    if save or use_left or add_anyway:
+    if valid and (save or use_left or add_anyway):
         choices = dict.fromkeys(review["conflicts"], "existing" if use_left else "incoming")
         try:
             if add_anyway:
@@ -438,11 +570,15 @@ def _conflict_case(case_id: str) -> None:
                 target_id=None if create else choice,
                 create=create,
                 choices=choices,
+                **adjustments,
             )
         except ValueError as exc:
-            if "Data changed" not in str(exc):
-                raise
-            st.error("Daten wurden zwischenzeitlich geändert. Der Vergleich ist aktualisiert - bitte erneut prüfen.")
+            if "Data changed" in str(exc):
+                st.error(
+                    "Daten wurden zwischenzeitlich geändert. Der Vergleich ist aktualisiert - bitte erneut prüfen."
+                )
+            else:
+                st.error(f"Zusammenführung fehlgeschlagen: {exc}")
         else:
             st.session_state["_flash"] = f"Gespeichert: {review['incoming_label']}"
             st.session_state.pop("conflict_case", None)
