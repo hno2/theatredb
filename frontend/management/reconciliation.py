@@ -47,6 +47,7 @@ from backend.reconciliation import (
 )
 from backend.reconciliation_jobs import enqueue_keep_both
 from backend.texts import TEXT_METADATA_FIELDS
+from frontend.management.mentions import render as render_mentions
 from frontend.management.merge import FIELD_LABELS
 from frontend.management.merge import format_value as _format
 from frontend.management.merge import styled as _styled
@@ -1252,7 +1253,12 @@ def _render_tabs() -> None:
     if processing:
         _review_progress(processing)
     kinds = ["production", "person", "text", "organization", "award"]
-    labels = [*[f"{KINDS[kind]} ({counts.get(kind, 0)})" for kind in kinds], IMPORT_TAB, "Duplikate suchen / melden"]
+    labels = [
+        *[f"{KINDS[kind]} ({counts.get(kind, 0)})" for kind in kinds],
+        IMPORT_TAB,
+        "Duplikate suchen / melden",
+        "Erwähnungen in Beschreibungen",
+    ]
     st.caption(f"{sum(counts.values())} insgesamt offen · Jeder Typ zeigt seine gesamte Prüfwarteschlange.")
     key = "reconciliation_tab"
     selected = st.session_state.get(key, labels[0])
@@ -1269,8 +1275,10 @@ def _render_tabs() -> None:
                     render_review_queue(kinds[index])
                 elif index == len(kinds):
                     _import_tab()
-                else:
+                elif index == len(kinds) + 1:
                     _duplicates_tab()
+                else:
+                    render_mentions()
 
 
 def render() -> None:

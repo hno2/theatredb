@@ -70,6 +70,7 @@ from backend.writes import (  # ruff: ignore[unused-import] -- compatibility exp
 type Entity = Organization | Person | Production | Text | Award
 EMPTY = (None, "", [], {})
 LOG = logging.getLogger(__name__)
+MENTION_OPERATION = "description_mention"
 
 
 def normalize(value: str) -> str:
@@ -866,7 +867,9 @@ def list_cases(
 ) -> list[dict]:
     """List persistent review cases, including decisions for audit and follow-up."""
     with get_session() as session:
-        stmt = select(ReconciliationCase).where(ReconciliationCase.status == status)
+        stmt = select(ReconciliationCase).where(
+            ReconciliationCase.status == status, ReconciliationCase.operation != MENTION_OPERATION
+        )
         if exclude_operations:
             stmt = stmt.where(col(ReconciliationCase.operation).not_in(list(exclude_operations)))
         if exclude_source_ids:
@@ -903,7 +906,9 @@ def list_cases(
 def count_cases(*, status: str = "pending", kind: EntityType | str | None = None) -> dict[str, int]:
     """Count every review operation in SQL, without loading queue payloads."""
     with get_session() as session:
-        stmt = select(ReconciliationCase.entity_type, func.count()).where(ReconciliationCase.status == status)
+        stmt = select(ReconciliationCase.entity_type, func.count()).where(
+            ReconciliationCase.status == status, ReconciliationCase.operation != MENTION_OPERATION
+        )
         if kind is not None:
             stmt = stmt.where(ReconciliationCase.entity_type == _kind(kind))
         return {
@@ -1300,6 +1305,8 @@ def preview_case(case_id: uuid.UUID | str, *, target_id: uuid.UUID | str | None 
         case = session.get(ReconciliationCase, uuid.UUID(str(case_id)))
         if case is None:
             raise ValueError("Review case not found")
+        if case.operation == MENTION_OPERATION:
+            _require_general_case(case)
         return _preview(session, case, target_id)
 
 
@@ -2509,6 +2516,8 @@ def _selected_changes(entity: Entity, options: dict, selected: list[str]) -> dic
 
 
 def _require_general_case(case: ReconciliationCase) -> None:
+    if case.operation == MENTION_OPERATION:
+        raise ValueError("Use the description mention inbox to resolve this case")
     if case.operation == "ambiguous_credits":
         raise ValueError("Split this legacy case into individual person credits first")
 

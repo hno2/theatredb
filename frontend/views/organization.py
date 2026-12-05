@@ -33,6 +33,7 @@ from frontend.views.helpers import (
     theatre_city,
     theatre_label,
 )
+from frontend.views.mentions import render_description
 from frontend.views.personal import render_card_actions
 
 LOG = logging.getLogger(__name__)
@@ -289,7 +290,7 @@ def render_location(data: dict) -> None:
         else:
             st.info("Für dieses Theater sind noch keine gültigen Standortkoordinaten hinterlegt.")
     if data.get("description"):
-        st.write(data["description"])
+        render_description(data["description"], "organization", data.get("id"))
 
 
 def production_card_heading(label: str, production_id: str) -> str:

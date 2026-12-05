@@ -24,6 +24,7 @@ dependencies = [
 	"fastapi>=0.165.0",
 	"uvicorn>=0.48.0",
 	"nameparser>=3.2.1,<4",
+	"markdown-it-py>=4.3.0",
 ]
 
 [dependency-groups]
@@ -90,7 +91,7 @@ preview = true
   "undocumented-public-function",
   "missing-type-function-argument",
   "missing-return-type-private-function",
-  "missing-return-type-undocumented-public-function"
+  "missing-return-type-public-function"
 ]
 [tool.ruff.lint.pydocstyle]
 convention = "google"
