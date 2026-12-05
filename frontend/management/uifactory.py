@@ -61,18 +61,31 @@ def _production_choices(query: str = "", *, ids: tuple[str, ...] = ()) -> dict[s
         }
 
 
-@st.cache_data(ttl=300, show_spinner="Auswahl wird geladen …")
-def _fk_choices(model_cls: type[SQLModel], display: str) -> dict[str, str]:
-    """Cached id → label map for foreign-key pickers (e.g. ~65k texts)."""
+@st.cache_data(ttl=300, max_entries=128, show_spinner="Auswahl wird geladen …")
+def _fk_entities(
+    model_cls: type[SQLModel], display: str, query: str = "", ids: tuple[str, ...] = ()
+) -> list[SQLModel]:
+    """Load bounded FK search results plus explicitly selected rows."""
     column = getattr(model_cls, display)
+    primary_key = sa_inspect(model_cls).primary_key[0]
+    query = query.strip()
+    if not ids and len(query) < 2:
+        return []
+
+    entities: dict[str, SQLModel] = {}
     with get_session() as session:
-        rows = session.exec(select(sa_inspect(model_cls).primary_key[0], column).order_by(column))
-        return {str(identifier): label for identifier, label in rows}
+        if len(query) >= 2:
+            stmt = select(model_cls).where(column.icontains(query, autoescape=True)).order_by(column, primary_key)
+            entities.update({_id_of(entity): entity for entity in session.exec(stmt.limit(50))})
+        if ids:
+            stmt = select(model_cls).where(primary_key.in_([UUID(value) for value in ids]))
+            entities.update({_id_of(entity): entity for entity in session.exec(stmt)})
+    return list(entities.values())
 
 
 def _clear_choice_caches() -> None:
     _production_choices.clear()
-    _fk_choices.clear()
+    _fk_entities.clear()
 
 
 @dataclass(slots=True)
@@ -216,8 +229,8 @@ def _render_fk_select(field: _FieldUI, d: FormValue, *, form_key: str) -> FormVa
     if field.fk_model is None:
         v = st.text_input(field.label, value="" if d is None else str(d))
         return v.strip() or None
+    query = st.session_state.get(f"{form_key}_fk_search_{field.name}", "").strip()
     if field.fk_model is Production:
-        query = st.session_state.get(f"{form_key}_fk_search_{field.name}", "").strip()
         choices = _production_choices(query) if len(query) >= 2 else {}
         if d:
             choices.update(_production_choices(ids=(str(d),)))
@@ -227,10 +240,16 @@ def _render_fk_select(field: _FieldUI, d: FormValue, *, form_key: str) -> FormVa
             for identifier, (name, theatre, premiere) in choices.items()
         }
     else:
+        entities = _fk_entities(
+            field.fk_model,
+            field.fk_display,
+            query=query if len(query) >= 2 else "",
+            ids=(str(d),) if d else (),
+        )
         labels = (
-            field.fk_labels(list_entities(field.fk_model, order_by=_order_expr(field.fk_model, field.fk_display)))
+            field.fk_labels(entities)
             if field.fk_labels
-            else _fk_choices(field.fk_model, field.fk_display)
+            else {_id_of(entity): str(getattr(entity, field.fk_display, "")) for entity in entities}
         )
     id_by_label = {label: identifier for identifier, label in labels.items()}
     options = list(id_by_label)
@@ -258,15 +277,19 @@ def _render_fk_select(field: _FieldUI, d: FormValue, *, form_key: str) -> FormVa
     is_existing = selected in id_by_label
     people: list[str] = []
     if field.related_people_role and not is_existing:
+        people_query = st.session_state.get(f"{form_key}_fk_people_search_{field.name}", "").strip()
         person_names = [
-            str(p.model_dump(mode="python").get("name", "")) for p in list_entities(Person, order_by=Person.name)
+            str(person.model_dump(mode="python").get("name", ""))
+            for person in _fk_entities(Person, "name", query=people_query if len(people_query) >= 2 else "")
         ]
+        people_key = f"{form_key}_fk_people_{field.name}"
+        person_names = list(dict.fromkeys([*person_names, *st.session_state.get(people_key, [])]))
         people = st.multiselect(
             f"↳ {field.related_people_label}",
             options=person_names,
             default=[],
             accept_new_options=True,
-            key=f"{form_key}_fk_people_{field.name}",
+            key=people_key,
         )
 
     if not is_existing:
@@ -811,7 +834,13 @@ def _render_inline_relations(  # ruff: ignore[complex-structure]
                         for identifier, info in (_production_choices(ids=ids) if ids else {}).items()
                     }
                 else:
-                    fk_lookups[f.name] = dict(_fk_choices(f.fk_model, f.fk_display))
+                    ids = tuple(sorted({str(getattr(member, f.name)) for member in members if getattr(member, f.name)}))
+                    entities = _fk_entities(f.fk_model, f.fk_display, ids=ids) if ids else []
+                    fk_lookups[f.name] = (
+                        f.fk_labels(entities)
+                        if f.fk_labels
+                        else {_id_of(entity): str(getattr(entity, f.fk_display, "")) for entity in entities}
+                    )
 
         st.subheader(f":material/group: {title}")
 
@@ -842,17 +871,7 @@ def _render_inline_relations(  # ruff: ignore[complex-structure]
 
         add_form_key = f"add_{child_name}_{parent_id}"
         add_errors = _FormErrors.load(add_form_key)
-        for field in fields:
-            if field.fk_model is Production:
-                st.text_input(
-                    f"{field.label} suchen",
-                    key=f"{add_form_key}_fk_search_{field.name}",
-                    type="search",
-                    live="500ms",
-                    help="Mindestens zwei Zeichen eingeben. Bis zu 50 Treffer, neueste Produktionen zuerst.",
-                    on_change=_clear_form_widget_state,
-                    args=(add_form_key, [field]),
-                )
+        _render_fk_search_fields(fields, add_form_key)
         with st.form(add_form_key, clear_on_submit=False):
             new_vals = {f.name: _render_field(f, {}, form_key=add_form_key, errors=add_errors.fields) for f in fields}
             if add_errors.global_error:
@@ -1251,6 +1270,7 @@ def _render_edit_form(
     revision = st.session_state.get(_edit_revision_key(sel_row["id"]), 0)
     edit_form_key = f"edit_{model_cls.__name__.lower()}_{sel_row['id']}" + (f"_r{revision}" if revision else "")
     edit_errors: _FormErrors = _FormErrors.load(edit_form_key)
+    _render_fk_search_fields(fields, edit_form_key)
     with st.form(edit_form_key, clear_on_submit=False):
         vals = {f.name: _render_field(f, sel_row, form_key=edit_form_key, errors=edit_errors.fields) for f in fields}
         save, delete = st.columns(2)
@@ -1278,6 +1298,7 @@ def _render_add_form(model_cls: type[SQLModel], fields: list[_FieldUI], actor: s
     st.subheader(":material/add_circle: Add")
     add_form_key = f"add_{model_cls.__name__.lower()}"
     add_errors = _FormErrors.load(add_form_key)
+    _render_fk_search_fields(fields, add_form_key)
     with st.form(add_form_key, clear_on_submit=False):
         vals = {f.name: _render_field(f, {}, form_key=add_form_key, errors=add_errors.fields) for f in fields}
         if add_errors.global_error:
@@ -1294,6 +1315,31 @@ def _render_add_form(model_cls: type[SQLModel], fields: list[_FieldUI], actor: s
                 add_errors.clear(add_form_key)
                 _clear_form_widget_state(add_form_key, fields)
             st.rerun()
+
+
+def _render_fk_search_fields(fields: list[_FieldUI], form_key: str) -> None:
+    for field in fields:
+        if field.fk_model is not None:
+            st.text_input(
+                f"{field.label} suchen",
+                key=f"{form_key}_fk_search_{field.name}",
+                type="search",
+                live="500ms",
+                help=(
+                    "Mindestens zwei Zeichen eingeben. Bis zu 50 Treffer."
+                    if field.fk_model is not Production
+                    else "Mindestens zwei Zeichen eingeben. Bis zu 50 Treffer, neueste Produktionen zuerst."
+                ),
+                on_change=_clear_form_widget_state,
+                args=(form_key, [field]),
+            )
+        if field.related_people_role:
+            st.text_input(
+                f"{field.related_people_label} suchen",
+                key=f"{form_key}_fk_people_search_{field.name}",
+                type="search",
+                live="500ms",
+            )
 
 
 def _render_sources_for_selected(model_cls: type[SQLModel], sel_row: dict) -> None:

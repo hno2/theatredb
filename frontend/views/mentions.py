@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 
 import streamlit as st
@@ -120,20 +121,30 @@ _COMPONENT = component(
 )
 
 
-@st.cache_data(ttl=30)
+@st.cache_resource(ttl=30, max_entries=1, refresh_mode="background")
 def _catalog() -> mentions.Catalog:
-    """Cache lightweight labels for 30 seconds; graph and decisions are read fresh."""
+    """Share the candidate index; graph and decisions are read fresh."""
     return mentions.load_catalog()
+
+
+def _inline_linking_enabled() -> bool:
+    value = os.getenv("THEATERDB_INLINE_LINKING", "1")
+    if value not in {"0", "1"}:
+        raise RuntimeError("THEATERDB_INLINE_LINKING must be 0 or 1")
+    return value == "1"
 
 
 def render_description(description: str, kind: str, entity_id: object, *, key: str = "") -> None:
     """Keep ordinary Markdown native; mount rich previews only for resolved links."""
-    labels = _catalog()
-    if not entity_id or not labels.candidates:
+    if not _inline_linking_enabled() or not entity_id or not description:
         st.markdown(description)
         return
     # shortcut: CCv2 renders source Markdown, use native rendering for Streamlit directives until needed.
     if re.search(r":[a-z-]+\[|:material/|:[\w+-]+:|\$[^$\n]+\$|```mermaid", description):
+        st.markdown(description)
+        return
+    labels = _catalog()
+    if not labels.candidates:
         st.markdown(description)
         return
     html, previews = mentions.render_description(kind, str(entity_id), description, labels)

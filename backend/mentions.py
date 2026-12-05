@@ -14,6 +14,7 @@ from typing import Literal
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 from pydantic import TypeAdapter
+from sqlalchemy import select as sa_select
 from sqlmodel import Session, col, select
 
 from backend.config import ENTITY_MODELS, canonical_role
@@ -108,14 +109,42 @@ class Catalog:
 def catalog(session: Session) -> Catalog:
     """Load only labels and summary facts; previews are fetched for resolved targets."""
     candidates = []
-    for identity, name, aliases, roles in session.exec(select(Person.id, Person.name, Person.alt_names, Person.type)):
+    for identity, name, aliases, roles in session.connection().execute(
+        sa_select(col(Person.id), col(Person.name), col(Person.alt_names), col(Person.type))
+    ):
         candidates.append(Candidate(EntityType.PERSON, identity, name, tuple(aliases), facts=", ".join(roles or [])))
-    titles: dict[uuid.UUID, list[str]] = {}
-    for identity, title in session.exec(select(TextTitle.text_id, TextTitle.title)):
-        titles.setdefault(identity, []).append(title)
-    for identity, title, created, published in session.exec(select(Text.id, Text.title, Text.created, Text.published)):
+    text_rows = session.connection().execute(
+        sa_select(col(Text.id), col(Text.title), col(Text.created), col(Text.published), col(TextTitle.title))
+        .outerjoin(TextTitle, col(TextTitle.text_id) == col(Text.id))
+        .order_by(col(Text.id))
+    )
+    current_id: uuid.UUID | None = None
+    current_title = ""
+    current_created: dt.date | dt.datetime | None = None
+    current_published: dt.date | dt.datetime | None = None
+    aliases: list[str] = []
+
+    def add_text_candidate(
+        identity: uuid.UUID,
+        title: str,
+        created: dt.date | dt.datetime | None,
+        published: dt.date | dt.datetime | None,
+        aliases: list[str],
+    ) -> None:
         years = tuple(sorted({date.year for date in (created, published) if date}))
-        candidates.append(Candidate(EntityType.TEXT, identity, title, tuple(titles.get(identity, [])), years))
+        candidates.append(Candidate(EntityType.TEXT, identity, title, tuple(aliases), years))
+
+    for identity, title, created, published, alias in text_rows:
+        if identity != current_id:
+            if current_id is not None:
+                add_text_candidate(current_id, current_title, current_created, current_published, aliases)
+            current_id, current_title = identity, title
+            current_created, current_published = created, published
+            aliases = []
+        if alias:
+            aliases.append(alias)
+    if current_id is not None:
+        add_text_candidate(current_id, current_title, current_created, current_published, aliases)
     for identity, name, city in session.exec(select(Organization.id, Organization.name, Organization.address_locality)):
         candidates.append(Candidate(EntityType.ORGANIZATION, identity, name, facts=city or ""))
     return Catalog(candidates)

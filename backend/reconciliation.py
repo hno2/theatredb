@@ -1252,8 +1252,6 @@ def _review_sources(
     duplicate: dict | None,
     credit_target: Entity | None,
 ) -> dict[str, list[dict]]:
-    sources = {source.id: source for source in session.exec(select(Source))}
-
     def state_rows(state: dict | None) -> list[dict]:
         records = (state or {}).get("source_records", [])
         rows = [*(state or {}).get("sources", []), *records]
@@ -1293,9 +1291,17 @@ def _review_sources(
                 select(EntitySource).where(EntitySource.entity_type == kind, EntitySource.entity_id == credit_target.id)
             )
         )
+    left = state_rows(target)
+    right = state_rows(duplicate) if duplicate else incoming
+    source_ids = {uuid.UUID(str(row["source_id"])) for row in (*left, *right)}
+    sources = (
+        {source.id: source for source in session.exec(select(Source).where(col(Source.id).in_(source_ids)))}
+        if source_ids
+        else {}
+    )
     return {
-        "left": _review_source_links(state_rows(target), sources),
-        "right": _review_source_links(state_rows(duplicate) if duplicate else incoming, sources),
+        "left": _review_source_links(left, sources),
+        "right": _review_source_links(right, sources),
     }
 
 

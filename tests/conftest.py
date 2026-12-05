@@ -7,7 +7,7 @@ from backend import gnd, wikidata
 from backend.mentions import Catalog
 from frontend.management import authority
 from frontend.management.filters import field_value_options
-from frontend.management.uifactory import _fk_choices, _production_choices
+from frontend.management.uifactory import _fk_entities, _production_choices
 from frontend.views import mentions
 
 
@@ -26,7 +26,7 @@ def _no_authority_network(monkeypatch):
         authority._predecessors,
         field_value_options,
         _production_choices,
-        _fk_choices,
+        _fk_entities,
     ):
         cached.clear()
 

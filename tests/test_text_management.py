@@ -21,6 +21,7 @@ from backend.models import (
     TextTitle,
 )
 from backend.texts import resolve_text_case
+from frontend.management import uifactory
 from frontend.management.texts import text_labels
 
 TEXT_APP = Path(__file__).resolve().parents[1] / "frontend" / "management" / "texts.py"
@@ -56,6 +57,23 @@ def test_text_picker_distinguishes_translations(db):
     assert labels[str(root.id)] != labels[str(translation.id)]
     assert "de" in labels[str(translation.id)]
     assert "Schlegel" in labels[str(translation.id)]
+
+
+def test_fk_search_loads_bounded_matches_and_selected_row(db):
+    with Session(db) as session:
+        session.add_all([Text(title=f"Matching title {index:02d}") for index in range(55)])
+        selected = Text(title="Outside search")
+        session.add(selected)
+        session.commit()
+        selected_id = str(selected.id)
+
+    uifactory._fk_entities.clear()
+    try:
+        results = uifactory._fk_entities(Text, "title", "Matching", (selected_id,))
+        assert len(results) == 51
+        assert selected_id in {str(text.model_dump(mode="python")["id"]) for text in results}
+    finally:
+        uifactory._fk_entities.clear()
 
 
 def test_text_picker_batches_roots_and_credits(db):

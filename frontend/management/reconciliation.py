@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import re
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import pandas as pd
 import streamlit as st
@@ -23,7 +24,7 @@ from backend.config import ROLE_LABELS as ROLES
 from backend.config import SCRAPE_FRESHNESS as FRESHNESS
 from backend.config import SCRAPE_SCOPES as SCOPES
 from backend.data_quality import public_summary, season_label
-from backend.entity_management import list_entities
+from backend.entity_management import entities_by_ids, entity_page
 from backend.import_status import FIELDS, scrape_overview, theatre_status
 from backend.models import Organization
 from backend.orif import as_staged
@@ -64,9 +65,10 @@ from frontend.views.organization import (
 NEW_PRODUCTION = "__new__"
 
 
-@st.cache_data(ttl=30)
-def _theatre_names() -> dict[str, str]:
-    return {str(org.id): theatre_label(org.name, org.address_locality) for org in list_entities(Organization)}
+@st.cache_data(ttl=30, max_entries=256)
+def _theatre_name(organization_id: str) -> str:
+    organizations = entities_by_ids(Organization, {UUID(organization_id)})
+    return theatre_label(organizations[0].name, organizations[0].address_locality) if organizations else ""
 
 
 def _label(record: dict) -> str:
@@ -78,7 +80,7 @@ def _label(record: dict) -> str:
         or ""
     ]
     if record.get("organization_id"):
-        details.append(_theatre_names().get(record["organization_id"], ""))
+        details.append(_theatre_name(record["organization_id"]))
     return " · ".join([name, *[detail for detail in details if detail]])
 
 
@@ -102,8 +104,9 @@ def _import_tab() -> None:
         "neue Produktionen angelegt. Unterschiedliche bekannte Premierenjahre bleiben getrennt. "
         "Nur echte Widersprüche landen im Reiter **Produktionen**."
     )
-    theatres = sorted(list_entities(Organization), key=lambda org: org.name.casefold())
-    if not theatres:
+    query = st.text_input("Theater suchen", key="upload_theatre_search", type="search", live="500ms")
+    theatres, total = entity_page(Organization, query, limit=50, offset=0)
+    if not total:
         st.info("Noch kein Theater vorhanden. Bitte zuerst unter Verwaltung → Organisationen anlegen.")
         return
     by_id = {str(org.id): org for org in theatres}
@@ -112,7 +115,7 @@ def _import_tab() -> None:
         "Theater",
         list(by_id),
         index=None,
-        placeholder="Theater suchen und wählen",
+        placeholder="Theater auswählen",
         format_func=theatre_labels.__getitem__,
         key="upload_theatre",
     )

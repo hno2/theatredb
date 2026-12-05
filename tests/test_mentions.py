@@ -64,6 +64,17 @@ def test_same_title_uses_person_production_graph_and_staging_year(graph):
     assert matches[0].evidence[str(graph[2].id)][0].role == "director"
 
 
+def test_catalog_loads_variant_titles_with_text_candidates(graph):
+    engine, person, _first, second, *_ = graph
+    with Session(engine) as session:
+        session.add(TextTitle(text_id=second.id, title="König Lear"))
+        session.commit()
+        labels = mentions.catalog(session)
+        matches = mentions.find_mentions(session, (EntityType.PERSON, person.id), "König Lear", labels)[1]
+    assert len(matches) == 1
+    assert matches[0].candidates[0].id == second.id
+
+
 def test_medium_and_multiple_connected_versions_stay_unlinked(graph):
     engine, person, _first, second, *_ = graph
     with Session(engine) as session:
@@ -385,6 +396,7 @@ def test_mention_management_refuses_anonymous_access():
 
 def test_description_view_uses_shared_links_and_repeated_component_mounts(graph, monkeypatch):
     _, person, *_ = graph
+    monkeypatch.setenv("THEATERDB_INLINE_LINKING", "1")
     monkeypatch.setattr(view, "_catalog", mentions.load_catalog)
     app = AppTest.from_string(
         "from frontend.views.mentions import render_description\n"
@@ -395,8 +407,18 @@ def test_description_view_uses_shared_links_and_repeated_component_mounts(graph,
     assert len(app.get("bidi_component")) == 2
 
 
+def test_inline_linking_can_be_disabled_without_loading_catalog(monkeypatch):
+    rendered = []
+    monkeypatch.setenv("THEATERDB_INLINE_LINKING", "0")
+    monkeypatch.setattr(view.st, "markdown", rendered.append)
+    monkeypatch.setattr(view, "_catalog", lambda: pytest.fail("catalog should not load"))
+    view.render_description("A Hamlet mention", "person", "person-id")
+    assert rendered == ["A Hamlet mention"]
+
+
 def test_verified_filter_hides_unreachable_theatre_links(graph, monkeypatch):
     _, person, *_ = graph
+    monkeypatch.setenv("THEATERDB_INLINE_LINKING", "1")
     mount = Mock()
     monkeypatch.setattr(view, "_catalog", mentions.load_catalog)
     monkeypatch.setattr(view, "_COMPONENT", mount)
