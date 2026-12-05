@@ -35,10 +35,13 @@ from .models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionTag,
     SeasonPerson,
     SeasonProduction,
     Source,
     SourceMixin,
+    Tag,
+    TagStatus,
     Text,
     TextContribution,
     TextTitle,
@@ -460,9 +463,25 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False) -> 
             .order_by(col(OrganizationSeasonCheck.season_start_year))
         ).all()
         season_people, season_productions = season_entries(session, resolved_id)
+        card_tags = production_card_tags(session, organization.productions)
+        form_matches = session.exec(
+            select(ProductionTag.production_id, ProductionTag.tag_code)
+            .join(Production, col(Production.id) == col(ProductionTag.production_id))
+            .join(Tag, col(Tag.code) == col(ProductionTag.tag_code))
+            .where(
+                Production.organization_id == resolved_id,
+                Tag.facet == "form",
+                ProductionTag.status == TagStatus.PUBLISHED,
+            )
+        ).all()
+        forms: dict[UUID, list[str]] = {}
+        for production_id, code in form_matches:
+            forms.setdefault(production_id, []).append(code)
         entries = [
             {
                 **_snapshot(production),
+                "card_tags": card_tags[production.id],
+                "form_codes": forms.get(production.id, []),
                 "memberships": [
                     {**_snapshot(membership), "person": _snapshot(membership.person)}
                     for membership in production.memberships

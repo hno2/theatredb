@@ -138,6 +138,7 @@ def credits(monkeypatch) -> tuple[dict, dict, dict, Mock]:
 def test_production_profile_shows_theatre_navigation_facts_and_cast_without_tabs(credits) -> None:
     current, _, _, fetch = credits
     current["organization"]["address_locality"] = "Wien"
+    current["performance_dates"] = ["2099-12-01", "2099-12-02", "2099-12-03"]
     app = AppTest.from_string(PRODUCTION_SCRIPT)
     app.session_state.profile = current
     app.run()
@@ -150,7 +151,7 @@ def test_production_profile_shows_theatre_navigation_facts_and_cast_without_tabs
     assert "← Theater · Wien" in back
     assert "?kind=organization&amp;id=theatre&amp;verified_only=0" in back
     html = "\n".join(element.value for element in app.markdown)
-    assert "Premiere: 03.01.2026 · 90 Minuten · Ab 0 Jahren" in html
+    assert "Premiere: 03.01.2026 · 01.12.2099, 02.12.2099 (+1 weitere) · 90 Minuten · Ab 0 Jahren" in html
     assert "<strong>Regie</strong>:" in html
     assert "<strong>Schauspiel</strong>:" in html and ">Alex</a> (Hamlet)" in html
     assert "Eine Produktion" in html

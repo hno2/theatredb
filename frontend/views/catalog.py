@@ -21,12 +21,17 @@ from backend.entity_management import (
 )
 from backend.models import Organization, Person, Production, Text
 from backend.search import SearchError, parse_search
-from backend.taxonomy import FACETS, LAYER_LABELS, facet_options
-from backend.user_management import get_session
+from backend.taxonomy import FACETS, LAYER_LABELS
 from frontend.i18n import gettext_text
 from frontend.management.filters import field_value_options, render_filter_section, render_sort
 from frontend.management.uifactory import _FieldUI
-from frontend.public_data import catalog_page, catalog_suggestions, catalog_theatre_locations, public_cache
+from frontend.public_data import (
+    catalog_page,
+    catalog_suggestions,
+    catalog_theatre_locations,
+    public_cache,
+    public_facet_options,
+)
 from frontend.views.catalog_map import parse_bbox, theatre_map
 from frontend.views.helpers import entity_anchor, entity_link, has_coordinates, render_tags, theatre_city
 from frontend.views.organization import _PRODUCTION_CARD_CSS, parse_date, render_production_card
@@ -116,8 +121,7 @@ def _summary(kind: str) -> list[tuple[str, int]]:
 
 @public_cache
 def _facet_fields() -> list[_FieldUI]:
-    with get_session() as session:
-        options = facet_options(session)
+    options = public_facet_options()
     return [
         _FieldUI(
             f"tag_{facet}",
@@ -143,7 +147,7 @@ def _extra_filter_fields(kind: str) -> list[_FieldUI]:
 
 def _render_entry(kind: str, entry: dict) -> None:
     if kind == "production":
-        render_production_card(entry, compact=True)
+        render_production_card(entry)
         return
     if kind == "text":
         with st.container(border=True, gap="small"):

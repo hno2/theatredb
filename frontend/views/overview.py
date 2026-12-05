@@ -32,7 +32,7 @@ def organization_data(organizations: list[Organization]) -> pd.DataFrame:
                 "country": (org.address_country or "").strip(),
                 "lat": org.latitude,
                 "lon": org.longitude,
-                "detail": f"detail?{urlencode({'kind': 'organization', 'id': str(org.id), **filter_params})}",
+                "detail": f"detail?{urlencode({'kind': 'organization', 'id': str(org.id), **filter_params}, doseq=True)}",
             }
             for org in organizations
         ],

@@ -80,7 +80,7 @@ def render_discovery(initial_kind: str = "organization") -> None:
             )
     for entry in entries:
         if kind == "production":
-            render_production_card(entry, compact=True)
+            render_production_card(entry)
             continue
         with st.container(border=True):
             entity_link(entry["name"], kind, entry["id"])

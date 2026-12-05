@@ -17,7 +17,7 @@ params = st.query_params
 
 
 def _render_directory_link(kind: str | None) -> None:
-    filter_query = urlencode(theatre_filter_link_params())
+    filter_query = urlencode(theatre_filter_link_params(), doseq=True)
     path = CATALOG_ROUTES.get(kind or "", "detail")
     label = CATALOGS[kind][1] if kind in CATALOGS else "Übersicht"
     directory_url = f"{path}?{filter_query}" if filter_query else path

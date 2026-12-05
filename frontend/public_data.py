@@ -15,6 +15,7 @@ from sqlmodel import SQLModel
 
 from backend import entity_management, user_management
 from backend.entity_management import CatalogModel
+from backend.taxonomy import facet_options
 
 
 @dataclass
@@ -61,6 +62,13 @@ def public_cache[**P, R](loader: Callable[P, R]) -> CachedRead[P, R]:
     result = cast(CachedRead[P, R], read)
     result.clear = cached.clear
     return result
+
+
+@public_cache
+def public_facet_options() -> dict[str, list[tuple[str, str]]]:
+    """Share active taxonomy options across public filters."""
+    with user_management.get_session() as session:
+        return facet_options(session)
 
 
 def _filter_key(filters: Sequence[ColumnElement[bool]]) -> tuple[str, ...]:

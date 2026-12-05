@@ -15,15 +15,23 @@ from backend.entity_management import (
     catalog_page,
     catalog_suggestions,
     catalog_summary,
+    get_organization_profile,
     get_people_productions,
     json_field_filter,
 )
 from backend.models import Organization, Person, Production, ProductionMembership, Text, TextContribution, TextTitle
-from backend.taxonomy import backfill_source_tags, set_production_tags, sync_vocabulary
+from backend.taxonomy import (
+    backfill_source_tags,
+    decide_suggestion,
+    facet_filters,
+    set_production_tags,
+    sync_vocabulary,
+)
 from backend.user_management import get_session
 from frontend.management import filters
 from frontend.management.filters import field_value_options
 from frontend.views import catalog
+from frontend.views import organization as organization_view
 from frontend.views import text as text_view
 from frontend.views.catalog_map import parse_bbox
 from frontend.views.helpers import theatre_label
@@ -201,6 +209,62 @@ def test_catalog_combines_url_taxonomy_facets(catalog_db):
         assert "tag_form" not in app.query_params and "tag_premiere" not in app.query_params
     finally:
         catalog._facet_fields.clear()
+
+
+def test_sparte_chip_colors_follow_card_palette_and_escape_labels(monkeypatch):
+    styles = []
+    monkeypatch.setattr(filters.st, "html", styles.append)
+    filters.render_form_filter_colors(
+        {"form.schauspiel": 'Schauspiel "</style>', "form.oper": "Oper & Operette", "form.performance": "Performance"}
+    )
+    assert len(styles) == 1
+    assert "#a05542" in styles[0] and "#873f87" in styles[0]
+    assert ".st-key-tag_form span[data-tag] { background-color: #666; color: white; }" in styles[0]
+    assert "</style>" not in styles[0][:-8]
+    assert "Performance" not in styles[0]
+
+
+def test_theatre_sparte_matches_catalog_published_tags(catalog_db):
+    with get_session() as session:
+        sync_vocabulary(session)
+        theatre = session.exec(select(Organization).where(Organization.name == "Z Bühne")).one()
+        first = session.exec(select(Production).where(Production.name == "Hamlet")).one()
+        second = session.exec(select(Production).where(Production.name == "Hamlet später")).one()
+        rejected = session.exec(select(Production).where(Production.name == "Hamlet morgen")).one()
+        set_production_tags(session, first.id, {"form.tanz"}, "editor")
+        set_production_tags(session, second.id, {"form.oper"}, "editor")
+        decide_suggestion(session, rejected.id, "form.tanz", accept=False, actor_id="editor")
+        session.commit()
+        theatre_id = str(theatre.id)
+
+    profile = get_organization_profile(theatre_id)
+    for selected in (["form.tanz"], ["form.tanz", "form.oper"]):
+        matching = organization_view.filter_productions(profile["productions"], "", "", [], (), forms=selected)
+        catalog_rows, _ = catalog_page(Production, "", facet_filters({"form": selected}), limit=20)
+        assert {row["name"] for row in matching} == {row["name"] for row in catalog_rows}
+    assert {row["name"] for row in matching} == {"Hamlet", "Hamlet später"}
+
+
+def test_entity_links_restore_shared_sparte_without_carrying_other_filters(catalog_db):
+    with get_session() as session:
+        sync_vocabulary(session)
+        session.commit()
+    app = AppTest.from_string("""
+import streamlit as st
+from frontend.views.helpers import entity_url
+st.text(entity_url("organization", "theatre"))
+""")
+    app.session_state["_shared_production_forms"] = ["form.oper", "form.schauspiel"]
+    app.query_params["q"] = "not-shared"
+    app.run()
+    assert not app.exception
+    assert "tag_form=Oper+%26+Operette" in app.text[0].value
+    assert "tag_form=Schauspiel" in app.text[0].value
+    assert "not-shared" not in app.text[0].value
+    app.query_params["tag_form"] = "Tanz"
+    app.run()
+    assert "tag_form=Tanz" in app.text[0].value
+    assert "tag_form=Schauspiel" not in app.text[0].value
 
 
 @pytest.mark.parametrize(
@@ -929,7 +993,8 @@ from frontend.views.organization import render_production_card
 render_production_card({
     "id": "production",
     "name": 'Hamlet <script>alert("title")</script>',
-    "premiere": "invalid",
+    "premiere": "2099-11-30",
+    "performance_dates": ["2099-12-01", "2099-12-03T19:30", "2099-12-02"],
     "organization": {"id": "theatre", "name": "Bühne", "address_locality": "Wien"},
     "duration": 90,
     "suggested_min_age": 0,
@@ -938,7 +1003,7 @@ render_production_card({
     "tags": ["<script>tag</script>"],
     "text": {"title": "<script>text</script>"},
     "memberships": [{"role_name": "director", "person": {"name": "<script>person</script>"}}],
-}, compact=True)
+})
 """).run()
     assert not app.exception
     card = _production_cards(app)[0]
@@ -947,10 +1012,10 @@ render_production_card({
     assert 'class="production-card-chevron" aria-hidden="true"' in card
     assert ">Bühne · Wien</a>" in card
     assert "90 Minuten · Ab 0 Jahren" in card
-    assert '<p role="alert">Ungültiges Premierendatum: invalid</p>' in card
-    assert "<summary>Beschreibung</summary>" in card and "<summary>Kritiken</summary>" in card
+    assert "Premiere: 30.11.2099 · 01.12.2099, 02.12.2099 (+1 weitere)</p>" in card
+    assert "<summary>Beschreibung</summary>" not in card and "<summary>Kritiken</summary>" in card
     assert "<script>" not in card and "<img" not in card
-    assert "&lt;script&gt;" in card and "&lt;img" in card
+    assert "&lt;script&gt;" in card and "&lt;img" not in card
 
 
 @pytest.mark.parametrize(
@@ -990,6 +1055,7 @@ def test_published_card_type_overrides_source_and_is_visible(catalog_db):
         set_production_tags(session, production.id, {"form.oper"}, "editor")
         session.commit()
         production_id = str(production.id)
+        organization_id = str(production.organization_id)
         person_id = str(person.id)
         stagings = library.stagings(session, production.text_id)
     rows, _ = catalog_page(Production, "", [], limit=12)
@@ -997,11 +1063,14 @@ def test_published_card_type_overrides_source_and_is_visible(catalog_db):
     assert "Oper & Operette" in row["card_tags"]
     assert "Schauspiel" not in row["card_tags"]
     person_row = next(row for row in get_people_productions([person_id]) if row["id"] == production_id)
+    theatre_row = next(
+        row for row in get_organization_profile(organization_id)["productions"] if row["id"] == production_id
+    )
     staging = next(row for row in stagings if str(row["id"]) == production_id)
-    assert person_row["card_tags"] == staging["card_tags"] == row["card_tags"]
+    assert person_row["card_tags"] == theatre_row["card_tags"] == staging["card_tags"] == row["card_tags"]
     app = AppTest.from_string(f"""
 from frontend.views.organization import render_production_card
-render_production_card({row!r})
+render_production_card({theatre_row!r}, show_organization=False, theatre_profile=True)
 """).run()
     assert not app.exception
     card = _production_cards(app)[0]

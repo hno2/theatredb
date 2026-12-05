@@ -101,8 +101,10 @@ def has_coordinates(lat: float | None, lon: float | None) -> bool:
 
 def entity_url(kind: str, entity_id: str, *, include_unverified: bool = False, path: str = "") -> str:
     """Build the shared detail URL with current theatre filters."""
-    filters = {"verified_only": "0"} if include_unverified else theatre_filter_link_params()
-    query = urlencode({"kind": kind, "id": entity_id, **filters})
+    filters = theatre_filter_link_params()
+    if include_unverified:
+        filters["verified_only"] = "0"
+    query = urlencode({"kind": kind, "id": entity_id, **filters}, doseq=True)
     return f"{path}?{query}"
 
 

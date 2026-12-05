@@ -5,11 +5,12 @@ import socket
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from html import escape
-from textwrap import shorten
+from operator import itemgetter
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from urllib.response import addinfourl
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -21,8 +22,14 @@ from backend.date_precision import parse_date as parse_domain_date
 from backend.entity_management import entities_by_ids, get_organization_profile
 from backend.models import Source
 from backend.orif import orif_document
-from frontend.management.filters import filter_panel, render_active_filters, render_sort, reset_filters
-from frontend.public_data import public_cache
+from frontend.management.filters import (
+    filter_panel,
+    render_active_filters,
+    render_form_filter_colors,
+    render_sort,
+    reset_filters,
+)
+from frontend.public_data import public_cache, public_facet_options
 from frontend.views.helpers import (
     entity_anchor,
     entity_link,
@@ -35,6 +42,7 @@ from frontend.views.helpers import (
 )
 from frontend.views.mentions import render_description
 from frontend.views.personal import render_card_actions
+from frontend.views.settings import SHARED_FORMS
 
 LOG = logging.getLogger(__name__)
 
@@ -241,6 +249,43 @@ def premiere_label(production: dict) -> str:
     return str(production["premiere_year"]) if production.get("premiere_year") else "Nicht hinterlegt"
 
 
+def upcoming_performance_text(production: dict, *, now: datetime | None = None) -> str | None:
+    """Summarize the next two future performances without repeating the premiere."""
+    local_now = now or datetime.now(ZoneInfo("Europe/Berlin"))
+    if local_now.tzinfo is not None:
+        local_now = local_now.astimezone(ZoneInfo("Europe/Berlin")).replace(tzinfo=None)
+
+    premiere_value = production.get("premiere")
+    premiere = parse_date(premiere_value) if isinstance(premiere_value, str) and len(premiere_value) >= 10 else None
+    performances = []
+    for value in production.get("performance_dates") or []:
+        try:
+            performance = datetime.fromisoformat(value)
+        except TypeError, ValueError:
+            LOG.warning("Invalid performance date: %r", value)
+            continue
+        if performance.tzinfo is not None:
+            performance = performance.astimezone(ZoneInfo("Europe/Berlin")).replace(tzinfo=None)
+        if performance.date() == premiere:
+            continue
+        if performance.date() < local_now.date():
+            continue
+        if "T" in value and performance < local_now:
+            continue
+        performances.append((performance, "T" in value))
+
+    performances.sort(key=itemgetter(0))
+    if not performances:
+        return None
+
+    labels = [
+        performance.strftime("%d.%m.%Y %H:%M" if has_time else "%d.%m.%Y") for performance, has_time in performances[:2]
+    ]
+    remaining = len(performances) - len(labels)
+    suffix = f" (+{remaining} weitere)" if remaining else ""
+    return f"{', '.join(labels)}{suffix}"
+
+
 def is_theapolis_url(url: str) -> bool:
     """Identify archive links that should not be labeled as official theatre sites."""
     host = urlsplit(url).hostname or ""
@@ -344,7 +389,7 @@ def render_production_card_content(
 
 
 def render_production_card(
-    production: dict, *, compact: bool = False, show_organization: bool = True, person_profile: bool = False
+    production: dict, *, show_organization: bool = True, person_profile: bool = False, theatre_profile: bool = False
 ) -> None:
     """Make the card a detail link while keeping theatre links independently usable."""
     parts = [
@@ -356,7 +401,18 @@ def render_production_card(
         label = theatre_label(organization["name"], organization.get("address_locality"))
         theatre = entity_anchor(label, "organization", organization["id"], path="detail")
         parts.append(f'<p class="production-card-theatre">{theatre}</p>')
-    if person_profile:
+    if theatre_profile:
+        if credits := production_credit_line(production, html=True):
+            parts.append(f'<p class="production-card-meta">{credits}</p>')
+        parts.append(_production_premiere_html(production))
+        details = []
+        if production.get("suggested_min_age") is not None:
+            details.append(f"Ab {production['suggested_min_age']} Jahren")
+        if production.get("duration") is not None:
+            details.append(f"{production['duration']} Minuten")
+        if details:
+            parts.append(f'<p class="production-card-meta">{escape(" · ".join(details))}</p>')
+    elif person_profile:
         parts.append(_production_premiere_html(production))
         directors = {
             str(person.get("id") or person["name"]): person["name"]
@@ -368,9 +424,6 @@ def render_production_card(
             parts.append(f'<p class="production-card-meta">Regie: {escape(", ".join(directors.values()))}</p>')
     else:
         parts.extend(_production_summary_html(production))
-        if description := production.get("description"):
-            copy = f'<p class="production-card-copy">{escape(description)}</p>'
-            parts.append(f"<details><summary>Beschreibung</summary>{copy}</details>" if compact else copy)
         if critics := production.get("critics"):
             reviews = "".join(f'<p class="production-card-copy">{escape(critic)}</p>' for critic in critics)
             parts.append(f"<details><summary>Kritiken</summary>{reviews}</details>")
@@ -383,10 +436,15 @@ def render_production_card(
 def _production_premiere_html(production: dict) -> str:
     premiere = parse_date(production.get("premiere"))
     if premiere or production.get("premiere_year"):
-        return f'<p class="production-card-meta">Premiere: {escape(premiere_label(production))}</p>'
-    if production.get("premiere"):
-        return f'<p role="alert">Ungültiges Premierendatum: {escape(production["premiere"])}</p>'
-    return '<p class="production-card-meta">Premiere nicht hinterlegt</p>'
+        label = f"Premiere: {premiere_label(production)}"
+    elif production.get("premiere"):
+        label = f"Ungültiges Premierendatum: {production['premiere']}"
+    else:
+        label = "Premiere nicht hinterlegt"
+    performances = upcoming_performance_text(production)
+    content = " · ".join(filter(None, (label, performances)))
+    attributes = 'role="alert"' if production.get("premiere") and not premiere else 'class="production-card-meta"'
+    return f"<p {attributes}>{escape(content)}</p>"
 
 
 def _production_summary_html(production: dict) -> list[str]:
@@ -415,7 +473,7 @@ def _production_summary_html(production: dict) -> list[str]:
     return parts
 
 
-def production_credit_line(production: dict) -> str:
+def production_credit_line(production: dict, *, html: bool = False) -> str:
     """Group distinct directors first, followed by performers, preserving source order."""
     groups: dict[str, dict[str, str]] = {"director": {}, "actor": {}}
     for membership in production.get("memberships") or []:
@@ -424,41 +482,17 @@ def production_credit_line(production: dict) -> str:
             role = "actor"
         person = membership.get("person") or {}
         if role in groups and person.get("name"):
-            name = re.sub(r"([\\`*_{}\[\]()<>#!|])", r"\\\1", person["name"])
+            name = escape(person["name"]) if html else re.sub(r"([\\`*_{}\[\]()<>#!|])", r"\\\1", person["name"])
             groups[role].setdefault(str(person.get("id") or person["name"]), name)
     parts = []
     if groups["director"]:
-        parts.append("Regie: " + ", ".join(f"**{name}**" for name in groups["director"].values()))
+        parts.append(
+            "Regie: "
+            + ", ".join(f"<strong>{name}</strong>" if html else f"**{name}**" for name in groups["director"].values())
+        )
     if groups["actor"]:
         parts.append("mit " + ", ".join(groups["actor"].values()))
     return " · ".join(parts)
-
-
-def render_theatre_production(production: dict) -> None:
-    """Show an unboxed production preview; keep complete details on its linked profile."""
-    entity_link(production["name"], "production", str(production["id"]))
-    if credits := production_credit_line(production):
-        st.markdown(credits)
-    premiere = parse_date(production.get("premiere"))
-    facts = [
-        f":material/event: Premiere {premiere_label(production)}"
-        if premiere or production.get("premiere_year")
-        else ":material/event: Premiere unbekannt"
-    ]
-    if production.get("suggested_min_age") is not None:
-        facts.append(f":material/family_restroom: Ab {production['suggested_min_age']} Jahren")
-    if production.get("duration") is not None:
-        facts.append(f":material/schedule: {production['duration']} Minuten")
-    st.caption(" · ".join(facts))
-    render_tags(production.get("tags") or [])
-    if production.get("premiere") and premiere is None:
-        st.warning(f"Ungültiges Premierendatum: {production['premiere']}")
-    if production.get("description"):
-        preview = escape(shorten(production["description"], width=200, placeholder="…"))
-        st.html(
-            '<p style="display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; '
-            f'overflow: hidden; margin: 0;">{preview}</p>'
-        )
 
 
 def age_label(production: dict) -> str:
@@ -474,14 +508,17 @@ def filter_productions(
     ages: list[str],
     premiere_range: tuple[date, ...],
     tags: list[str] | None = None,
+    forms: list[str] | None = None,
 ) -> list[dict]:
     """Combine literal title, credited-person, age and inclusive premiere filters."""
     matching = []
     for production in productions:
         if search.casefold() not in production["name"].casefold():
             continue
-        if (ages and age_label(production) not in ages) or (
-            tags and not set(tags).intersection(production.get("tags") or [])
+        if (
+            (ages and age_label(production) not in ages)
+            or (tags and not set(tags).intersection(production.get("tags") or []))
+            or (forms and not set(forms).intersection(production.get("form_codes") or []))
         ):
             continue
         contributors = [
@@ -518,6 +555,7 @@ def filter_and_sort_productions(
     scope_id: str,
     *,
     empty_message: str = "Keine Produktionen für diese Suche und Filter gefunden.",
+    theatre_profile: bool = False,
 ) -> tuple[list[dict], str]:
     """Render the shared production filters and return ordered results and a pagination key."""
     search = st.text_input(
@@ -533,6 +571,8 @@ def filter_and_sort_productions(
         "Premiere im Zeitraum": f"production_dates_{scope_id}",
         "Person": f"production_person_{scope_id}",
     }
+    if theatre_profile:
+        keys["Sparte"] = "tag_form"
     toolbar = st.container(horizontal=True, vertical_alignment="top", gap="medium")
     with toolbar, filter_panel(f"production_filters_{scope_id}", len(keys)) as grid:
         ratings = sorted({row["suggested_min_age"] for row in productions if row.get("suggested_min_age") is not None})
@@ -579,8 +619,34 @@ def filter_and_sort_productions(
                 type="search",
                 live="500ms",
             ).strip()
+        forms: list[str] = []
+        form_labels = dict(public_facet_options().get("form", [])) if theatre_profile else {}
+        if theatre_profile:
+            with grid.cell():
+                render_form_filter_colors(form_labels)
+                forms = st.multiselect(
+                    "Profil: Sparte",
+                    list(form_labels),
+                    key="tag_form",
+                    bind="query-params",
+                    format_func=lambda code: form_labels.get(code, code),
+                    placeholder="Auswählen",
+                    help="Mindestens eines der gewählten Merkmale; mehrere Merkmalsgruppen müssen alle zutreffen.",
+                )
+            previous_forms = st.session_state.get(SHARED_FORMS)
+            st.session_state[SHARED_FORMS] = forms
+            if previous_forms is not None and previous_forms != forms:
+                st.rerun()
         active = {
-            label: value for label, value in zip(keys, (ages, tags, premiere_range, person), strict=True) if value
+            label: value
+            for label, value in zip(
+                keys,
+                (ages, tags, premiere_range, person, forms)
+                if theatre_profile
+                else (ages, tags, premiere_range, person),
+                strict=True,
+            )
+            if value
         }
         st.button(
             "Filter zurücksetzen",
@@ -601,7 +667,7 @@ def filter_and_sort_productions(
         )
     if len(premiere_range) == 1:
         st.info("Bitte auch das Enddatum wählen. Der Zeitraumfilter ist noch nicht aktiv.")
-    matching = filter_productions(productions, search, person, ages, premiere_range, tags)
+    matching = filter_productions(productions, search, person, ages, premiere_range, tags, forms)
     dated, undated = production_dates(matching)
     dated.sort(key=lambda item: (item[0], item[1]["name"].casefold()), reverse=descending)
     ordered = [row for _, row in dated] + sorted(undated, key=lambda row: row["name"].casefold())
@@ -611,7 +677,9 @@ def filter_and_sort_productions(
     st.caption(f"{len(matching)} von {len(productions)} Produktionen")
     if not matching:
         st.info(empty_message)
-    page_key = f"theatre_page_{scope_id}_{search}_{person}_{ages}_{premiere_range}_{tags}_{sort_by}_{descending}"
+    page_key = (
+        f"theatre_page_{scope_id}_{search}_{person}_{ages}_{premiere_range}_{tags}_{forms}_{sort_by}_{descending}"
+    )
     return ordered, page_key
 
 
@@ -625,14 +693,14 @@ def render_production_list(productions: list[dict], organization_id: str) -> Non
     if not productions:
         st.info("Für dieses Theater sind noch keine Produktionen erfasst.")
         return
-    ordered, page_key = filter_and_sort_productions(productions, organization_id)
+    ordered, page_key = filter_and_sort_productions(productions, organization_id, theatre_profile=True)
     if not ordered:
         return
     page = st.pagination((len(ordered) + 11) // 12, key=page_key) if len(ordered) > 12 else 1
-    with st.container(gap="medium"):
-        for production in ordered[(page - 1) * 12 : page * 12]:
-            with st.container(gap="xsmall"):
-                render_theatre_production(production)
+    grid = st.grid(3, min_column_width=280, gap="medium")
+    for production in ordered[(page - 1) * 12 : page * 12]:
+        with grid.cell():
+            render_production_card(production, show_organization=False, theatre_profile=True)
 
 
 def _render_compact_source(source: dict, name: str, url: str | None, metadata: list[str]) -> None:

@@ -18,6 +18,7 @@ from frontend.views.organization import (
     premiere_label,
     render_sources,
     render_web_link,
+    upcoming_performance_text,
     web_url,
 )
 from frontend.views.personal import render_actions
@@ -280,6 +281,7 @@ def _render_heading(data: dict, organization: dict, memberships: list[dict]) -> 
     premiere = premiere_label(data)
     facts = [
         f"Premiere: {premiere}" if premiere != "Nicht hinterlegt" else "",
+        upcoming_performance_text(data) or "",
         f"{data['duration']} Minuten" if data.get("duration") is not None else "",
         f"Ab {data['suggested_min_age']} Jahren" if data.get("suggested_min_age") is not None else "",
     ]

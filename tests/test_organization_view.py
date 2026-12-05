@@ -1,5 +1,5 @@
 import logging
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, Mock
@@ -25,7 +25,7 @@ from backend.models import (
     Text,
     TextContribution,
 )
-from frontend.views import organization
+from frontend.views import organization, settings
 
 PROFILE_SCRIPT = """
 import streamlit as st
@@ -49,6 +49,33 @@ ProfileFixture = tuple[AppTest, dict[str, Any], Mock]
 )
 def test_parse_date(raw: str | None, expected: date | None) -> None:
     assert organization.parse_date(raw) == expected
+
+
+def test_upcoming_performance_text_shows_two_future_dates_and_remaining_count() -> None:
+    text = organization.upcoming_performance_text(
+        {
+            "premiere": "2026-12-06",
+            "performance_dates": [
+                "2026-12-05T19:00",
+                "2026-12-06T19:00",
+                "2026-12-09",
+                "2026-12-08T19:30",
+                "2026-12-07",
+            ],
+        },
+        now=datetime(2026, 12, 6, 12),
+    )
+    assert text == "07.12.2026, 08.12.2026 19:30 (+1 weitere)"
+
+
+def test_upcoming_performance_text_handles_timezone_offsets() -> None:
+    assert (
+        organization.upcoming_performance_text(
+            {"performance_dates": ["2026-12-06T18:00:00Z", "2026-12-06T18:30:00+01:00"]},
+            now=datetime(2026, 12, 6, 18, 45),
+        )
+        == "06.12.2026 19:00"
+    )
 
 
 @pytest.mark.parametrize(
@@ -88,6 +115,15 @@ def profile(monkeypatch: pytest.MonkeyPatch) -> ProfileFixture:
     monkeypatch.setattr(organization, "entities_by_ids", lambda model, ids: [source] if source.id in ids else [])
     links = Mock()
     monkeypatch.setattr(organization, "entity_link", links)
+    monkeypatch.setattr(organization, "public_facet_options", lambda: {"form": [("form.oper", "Oper & Operette")]})
+    render_card = organization.render_production_card
+
+    def track_card(production: dict, **kwargs: bool) -> None:
+        links(production["name"], "production", production["id"])
+        render_card(production, **kwargs)
+
+    monkeypatch.setattr(organization, "render_production_card", track_card)
+    monkeypatch.setattr(organization, "orif_document", lambda *args: None)
     data = {
         "id": "theater-1",
         "name": "Bühne & Haus",
@@ -150,9 +186,8 @@ def test_profile_has_map_address_and_readable_sources(profile: ProfileFixture) -
     captions = [element.value for element in app.caption]
     assert "Eintrag im Theaterarchiv" in captions
     assert "Geprüft · Erfasst am 05.11.2026" in captions
-    assert (
-        ":material/event: Premiere 01.02.2025 · :material/family_restroom: Ab 0 Jahren · :material/schedule: 90 Minuten"
-    ) in captions
+    assert any("Premiere: 01.02.2025" in element.proto.body for element in app.get("html"))
+    assert any("Ab 0 Jahren · 90 Minuten" in element.proto.body for element in app.get("html"))
     assert not any("source_id" in value or "external_url" in value for value in text)
     assert links.call_args_list[0].args == ("Neu", "production", "new")
 
@@ -160,13 +195,34 @@ def test_profile_has_map_address_and_readable_sources(profile: ProfileFixture) -
 def test_theatre_production_tags_are_pills_and_filterable(profile: ProfileFixture) -> None:
     app, _, links = profile
     app.run()
-    assert any(element.value == ":gray-badge[Drama]" for element in app.markdown)
+    assert any("<span>Drama</span>" in element.proto.body for element in app.get("html"))
     tags = app.multiselect(key="production_tags_theater-1")
     assert tags.options == ["Drama"]
     links.reset_mock()
     tags.set_value(["Drama"]).run()
     assert not app.exception
     assert [call.args[2] for call in links.call_args_list] == ["new"]
+
+
+def test_theatre_sparte_filter_handles_multiple_values_and_reset(
+    profile: ProfileFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, data, links = profile
+    data["productions"][0]["form_codes"] = ["form.oper"]
+    data["productions"][1]["form_codes"] = ["form.schauspiel"]
+    options = lambda: {"form": [("form.oper", "Oper"), ("form.schauspiel", "Schauspiel")]}
+    monkeypatch.setattr(organization, "public_facet_options", options)
+    monkeypatch.setattr(settings, "public_facet_options", options)
+    app.query_params["tag_form"] = ["Oper", "Schauspiel"]
+    app.run()
+    assert not app.exception
+    assert app.multiselect(key="tag_form").value == ["form.oper", "form.schauspiel"]
+    assert {call.args[2] for call in links.call_args_list} == {"old", "new"}
+    assert app.session_state["_shared_production_forms"] == ["form.oper", "form.schauspiel"]
+    app.button(key="production_filters_theater-1__reset").click().run()
+    assert not app.exception
+    assert app.multiselect(key="tag_form").value == []
+    assert app.session_state["_shared_production_forms"] == []
 
 
 def test_season_tab_counts_distinct_recorded_years(profile: ProfileFixture) -> None:
@@ -309,7 +365,7 @@ def test_list_order_and_undated_entries(profile: ProfileFixture) -> None:
     app, _, links = profile
     app.run()
     assert [call.args[2] for call in links.call_args_list] == ["new", "old", "invalid", "none"]
-    assert any("Ungültiges Premierendatum" in element.value for element in app.warning)
+    assert any("Ungültiges Premierendatum" in element.proto.body for element in app.get("html"))
     links.reset_mock()
     app.button(key="production_order_theater-1_direction").click().run()
     assert not app.exception
@@ -422,7 +478,7 @@ def test_theatre_shows_venues_memberships_and_credit_summary(profile: ProfileFix
     assert "Plätze: 500" in captions
     assert "Platzzahl nicht hinterlegt" in captions
     assert "Beginn: 02.01.2020 · Ende: 04.03.2025" in captions
-    assert "Regie: **Alex**" in [element.value for element in app.markdown]
+    assert any("Regie: <strong>Alex</strong>" in element.proto.body for element in app.get("html"))
     assert "Spielstätten :grey-badge[2]" in [item.value for item in app.subheader]
     assert "Menschen am Theater :grey-badge[1]" in [item.value for item in app.subheader]
     assert any(call.args == ("Alex", "person", "director") for call in links.call_args_list)
@@ -454,34 +510,22 @@ def test_credit_names_are_literal_markdown_not_links() -> None:
     assert organization.production_credit_line(data) == r"Regie: **\[Alex\]\(https://example.org\)**"
 
 
-def test_preview_is_short_unboxed_and_does_not_replace_full_description(profile: ProfileFixture) -> None:
+def test_theatre_productions_use_cards_without_descriptions(profile: ProfileFixture) -> None:
     app, data, _ = profile
-    description = "Eine ausführliche Beschreibung mit vielen Worten. " * 30
+    description = '<img src=x onerror="alert(1)"> Text & Beschreibung'
     data["productions"][1]["description"] = description
+    data["productions"][1]["performance_dates"] = ["2099-12-01", "2099-12-02T19:30", "2099-12-03"]
     app.run()
     assert not app.exception
-    previews = [element.proto.body for element in app.get("html")]
-    assert len(previews) == 1
-    assert "-webkit-line-clamp: 2" in previews[0]
-    assert previews[0].endswith("…</p>")
-    assert len(previews[0].split('margin: 0;">')[1].removesuffix("</p>")) <= 200
-    assert description not in [element.value for element in app.markdown]
+    cards = [
+        element.proto.body for element in app.get("html") if '<article class="production-card">' in element.proto.body
+    ]
+    assert len(cards) == 4
+    card = next(value for value in cards if "id=new" in value)
+    assert "Premiere: 01.02.2025 · 01.12.2099, 02.12.2099 19:30 (+1 weitere)</p>" in card
+    assert "Beschreibung" not in card and "<img" not in card
+    assert "Kritiken" not in card
     assert data["productions"][1]["description"] == description
-    assert "Kritiken" not in [expander.label for expander in app.expander]
-    facts = [element.value for element in app.caption if ":material/schedule:" in element.value]
-    assert len(facts) == 1
-    assert all(icon in facts[0] for icon in (":material/event:", ":material/family_restroom:", ":material/schedule:"))
-
-
-def test_preview_escapes_source_html(profile: ProfileFixture) -> None:
-    app, data, _ = profile
-    data["productions"][1]["description"] = '<img src=x onerror="alert(1)"> Text & Beschreibung'
-    app.run()
-    assert not app.exception
-    html = app.get("html")[0].proto.body
-    assert "<img" not in html
-    assert "&lt;img" in html
-    assert "Text &amp; Beschreibung" in html
 
 
 def test_age_and_date_range_filters_combine_and_can_be_cleared(profile: ProfileFixture) -> None:
@@ -567,7 +611,7 @@ def test_undated_only_theatre_disables_premiere_filter(profile: ProfileFixture) 
     app.run()
     assert not app.exception
     assert app.date_input[0].disabled
-    assert any("Premiere unbekannt" in element.value for element in app.caption)
+    assert any("Premiere nicht hinterlegt" in element.proto.body for element in app.get("html"))
 
 
 @pytest.mark.parametrize("count", [12, 500])
@@ -604,8 +648,8 @@ def test_profile_batches_productions_and_credits_without_recursive_queries(monke
     event.listen(engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
     try:
         data = entity_management.get_organization_profile(theatre_id)
-        # Two bounded queries load season people and productions in addition to the base profile.
-        assert len(statements) <= 10, statements
+        # Taxonomy and season entries are loaded in batches alongside the base profile.
+        assert len(statements) <= 12, statements
         assert len(data["productions"]) == count
         assert data["venues"] == {"Studio": 100}
         assert len(data["sources"]) == 1

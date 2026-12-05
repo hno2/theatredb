@@ -13,10 +13,12 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import SQLModel, col, select
 
+from backend.config import PRODUCTION_CARD_COLORS
 from backend.entity_management import get_unique_field_values, json_field_filter
 from backend.models import Award, Organization, Person, Production, Text
 from backend.search_normalization import contains_search
-from backend.taxonomy import facet_filters, unmapped_source_tags
+from backend.taxonomy import VOCABULARY, facet_filters, unmapped_source_tags
+from frontend.views.settings import SHARED_FORMS
 
 if TYPE_CHECKING:
     from frontend.management.uifactory import _FieldUI
@@ -102,8 +104,32 @@ def _render_range(field: _FieldUI, key: str, *, years: bool, shareable: bool) ->
     )
 
 
+def render_form_filter_colors(labels: dict[str, str]) -> None:
+    """Color selected Sparte chips using the same palette as production cards."""
+    colors = {
+        code: color
+        for code, label, _, _ in VOCABULARY
+        if code.startswith("form.")
+        for color, aliases in PRODUCTION_CARD_COLORS.values()
+        if label.casefold() in (alias.casefold() for alias in aliases)
+    }
+    rules = [
+        ".st-key-tag_form span[data-tag] { background-color: #666; color: white; }",
+        ".st-key-tag_form span[data-tag] button { color: inherit; }",
+    ]
+    for code, label in labels.items():
+        if color := colors.get(code):
+            escaped = "".join(f"\\{ord(char):x} " for char in label)
+            selector = f'.st-key-tag_form span[aria-label="{escaped}"]'
+            rules.append(f"{selector} {{ background-color: {color}; color: white; }}")
+    # shortcut: Streamlit chip markup is not a public API, revisit after Streamlit upgrades.
+    st.html("<style>" + "".join(rules) + "</style>")
+
+
 def _render_facet_filter(field: _FieldUI, key: str, bind: Any) -> tuple[list[SqlFilter], Any]:  # ruff: ignore[any-type]
     labels = field.option_labels or {}
+    if key == "tag_form" and bind:
+        render_form_filter_colors(labels)
     selected = st.multiselect(
         field.label,
         field.options or [],
@@ -113,6 +139,8 @@ def _render_facet_filter(field: _FieldUI, key: str, bind: Any) -> tuple[list[Sql
         placeholder="Auswählen",
         help="Mindestens eines der gewählten Merkmale; mehrere Merkmalsgruppen müssen alle zutreffen.",
     )
+    if key == "tag_form" and bind:
+        st.session_state[SHARED_FORMS] = selected
     return facet_filters({field.name: selected}), [labels.get(code, code) for code in selected] or None
 
 
