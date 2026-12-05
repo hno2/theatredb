@@ -1,8 +1,8 @@
 import streamlit as st
 
-from backend.config import role_label
+from backend.config import canonical_role, role_label
 from backend.orif import orif_documents
-from frontend.public_data import get_people_productions
+from frontend.public_data import get_people_productions, get_person_works
 from frontend.views.helpers import (
     entity_link,
     production_people,
@@ -62,23 +62,38 @@ def render_person_header(data: dict) -> None:
 def render_person(data: dict) -> None:
     """Show a person profile with credits and documented collaborations."""
     render_person_header(data)
-    productions = get_people_productions([str(data["id"])])
+    person_id = str(data["id"])
+    has_works = any(canonical_role(role) in {"author", "composer"} for role in data.get("type") or [])
+    works = get_person_works(person_id) if has_works else []
+    productions = get_people_productions([person_id])
     theatres, people = collaboration_groups(productions, str(data["id"]))
-    production_tab, collaboration_tab, source_tab = st.tabs(
-        [
-            f"Produktionen :grey-badge[{len(productions)}]",
-            f"Zusammenarbeit :grey-badge[{len(theatres)}]",
-            f"Quellen & Nachweise :grey-badge[{len(data.get('sources') or [])}]",
-        ],
-        key=f"person_tabs_{data['id']}",
-        on_change="rerun",
+    labels = [
+        f"Produktionen :grey-badge[{len(productions)}]",
+        f"Zusammenarbeit :grey-badge[{len(theatres)}]",
+        f"Quellen & Nachweise :grey-badge[{len(data.get('sources') or [])}]",
+    ]
+    tabs = (
+        st.tabs(
+            [f"Werke :grey-badge[{len(works)}]", *labels],
+            key=f"person_tabs_{person_id}",
+            on_change="rerun",
+        )
+        if has_works
+        else st.tabs(labels, key=f"person_tabs_{person_id}", on_change="rerun")
     )
+    if has_works:
+        works_tab, production_tab, collaboration_tab, source_tab = tabs
+        if works_tab.open:
+            with works_tab:
+                _render_works(works, person_id)
+    else:
+        production_tab, collaboration_tab, source_tab = tabs
     if production_tab.open:
         with production_tab:
-            _render_productions(productions, str(data["id"]))
+            _render_productions(productions, person_id)
     if collaboration_tab.open:
         with collaboration_tab:
-            _render_collaborations(theatres, people, str(data["id"]))
+            _render_collaborations(theatres, people, person_id)
     if source_tab.open:
         with source_tab:
             render_sources(data.get("sources") or [])
@@ -88,6 +103,16 @@ def render_person(data: dict) -> None:
             st.caption("Interne Kennung dieses Eintrags")
             st.code(str(data["id"]), language=None)
             render_orif_download(orif_documents(productions), data["name"], str(data["id"]))
+
+
+def _render_works(works: list[dict], person_id: str) -> None:
+    st.subheader("Werke")
+    if not works:
+        st.info("Für diese Person sind noch keine Werke erfasst.")
+        return
+    page = st.pagination((len(works) + 11) // 12, key=f"person_works_{person_id}") if len(works) > 12 else 1
+    for work in works[(page - 1) * 12 : page * 12]:
+        entity_link(work["title"], "text", work["id"])
 
 
 def _render_productions(productions: list[dict], person_id: str) -> None:

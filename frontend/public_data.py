@@ -162,6 +162,12 @@ def get_people_productions(person_ids: list[str]) -> list[dict[str, Any]]:
 
 
 @public_cache
+def get_person_works(person_id: str) -> list[dict[str, Any]]:
+    """Cache a person's credited author and composer works."""
+    return entity_management.get_person_works(person_id)
+
+
+@public_cache
 def _people_productions(person_ids: tuple[str, ...]) -> list[dict[str, Any]]:
     return entity_management.get_people_productions(list(person_ids))
 

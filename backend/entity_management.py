@@ -413,6 +413,23 @@ def get_people_productions(person_ids: list[str]) -> list[dict[str, Any]]:
         ]
 
 
+def get_person_works(person_id: str) -> list[dict[str, Any]]:
+    """Fetch distinct texts credited to a person as author or composer."""
+    person_uuid = UUID(person_id)
+    with get_session() as session:
+        text_ids = {
+            text_id
+            for text_id, role in session.exec(
+                select(TextContribution.text_id, TextContribution.role).where(TextContribution.person_id == person_uuid)
+            )
+            if canonical_role(role) in {"author", "composer"}
+        }
+        if not text_ids:
+            return []
+        texts = session.exec(select(Text).where(col(Text.id).in_(text_ids)).order_by(col(Text.title), col(Text.id)))
+        return [_snapshot(text) for text in texts]
+
+
 def get_organization_profile(entity_id: str, *, verified_only: bool = False) -> dict[str, Any]:
     """Load theatre display/filter data in batches, without following reverse relationships."""
     with get_session() as session:

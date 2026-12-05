@@ -130,6 +130,7 @@ def credits(monkeypatch) -> tuple[dict, dict, dict, Mock]:
     fetch = Mock(return_value=[current, other, away])
     monkeypatch.setattr(production, "get_people_productions", fetch)
     monkeypatch.setattr(person, "get_people_productions", fetch)
+    monkeypatch.setattr(person, "get_person_works", Mock(return_value=[]))
     monkeypatch.setattr(organization, "entities_by_ids", lambda model, ids: [])
     return current, other, away, fetch
 
@@ -414,6 +415,26 @@ def test_person_profile_has_linked_collaborations_and_biography(credits) -> None
     assert "?kind=production&amp;id=other" in html
 
 
+@pytest.mark.parametrize("role", ["author", "composer"])
+def test_author_and_composer_profiles_start_with_numbered_works(credits, monkeypatch, role: str) -> None:
+    monkeypatch.setattr(
+        person,
+        "get_person_works",
+        Mock(return_value=[{"id": "text-1", "title": "Ein Werk"}, {"id": "text-2", "title": "Zweites Werk"}]),
+    )
+    app = AppTest.from_string(PERSON_SCRIPT)
+    app.session_state.profile = {"id": "alice", "name": "Alex", "type": [role]}
+
+    app.run()
+
+    assert not app.exception
+    assert [tab.label for tab in app.tabs][:2] == ["Werke :grey-badge[2]", "Produktionen :grey-badge[3]"]
+    assert "Werke" in [item.value for item in app.subheader]
+    html = "\n".join(element.value for element in app.markdown)
+    assert "?kind=text&amp;id=text-1" in html
+    assert "?kind=text&amp;id=text-2" in html
+
+
 def test_person_collaborations_are_lazy_and_paged(credits) -> None:
     current, _, _, fetch = credits
     fetch.return_value = [
@@ -561,6 +582,36 @@ def test_people_productions_query_is_scoped_distinct_and_detached(monkeypatch) -
         entity_management.get_people_productions(["not-a-uuid"])
     with pytest.raises(ValueError):
         entity_management.get_entity_graph(Production, "not-a-uuid")
+    engine.dispose()
+
+
+def test_person_works_query_includes_only_unique_author_and_composer_texts(monkeypatch) -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    person_record = Person(name="Alex")
+    authored, composed, translated, unrelated = (
+        Text(title=title) for title in ("Autorwerk", "Komposition", "Übersetzung", "Fremdes Werk")
+    )
+    with Session(engine) as session:
+        session.add_all([person_record, authored, composed, translated, unrelated])
+        session.add_all(
+            [
+                TextContribution(person=person_record, text=authored, role="author"),
+                TextContribution(person=person_record, text=authored, role="author"),
+                TextContribution(person=person_record, text=composed, role="composer"),
+                TextContribution(person=person_record, text=translated, role="translator"),
+                TextContribution(person=Person(name="Other"), text=unrelated, role="author"),
+            ]
+        )
+        session.commit()
+        person_id = str(person_record.id)
+        expected = {str(authored.id), str(composed.id)}
+    monkeypatch.setattr(entity_management, "get_session", lambda: Session(engine))
+
+    works = entity_management.get_person_works(person_id)
+
+    assert [work["title"] for work in works] == ["Autorwerk", "Komposition"]
+    assert {work["id"] for work in works} == expected
     engine.dispose()
 
 
