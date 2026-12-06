@@ -13,6 +13,7 @@ import streamlit as st
 
 from backend import library
 from backend.config import LINEAGE_LABELS, TEXT_GENRES, canonical_role, role_label
+from backend.texts import inherited_text_authors
 from backend.user_management import get_session
 from frontend.i18n import gettext_text as _
 from frontend.i18n import localized_field
@@ -71,6 +72,13 @@ def author_links(data: dict) -> list[str]:
         and person.get("name")
     }
     return [entity_anchor(name, "person", person_id, path="detail") for person_id, name in authors.items()]
+
+
+@public_cache
+def source_author_links(text_id: str) -> list[tuple[str, str]]:
+    """Load authors credited on predecessor texts, without duplicating credits."""
+    with get_session() as session:
+        return [(str(person_id), name) for person_id, name in inherited_text_authors(session, uuid.UUID(text_id))]
 
 
 def cast_range(data: dict, field: str = "total_cast") -> str:
@@ -347,6 +355,18 @@ def render_text_page(data: dict) -> None:
     render_entity_title(data["title"], "text", data.get("id"))
     if authors := author_links(data):
         st.markdown(f"<h3>{' · '.join(authors)}</h3>", unsafe_allow_html=True)
+    direct_ids = {
+        str(person["id"])
+        for credit in data.get("contributions") or []
+        if canonical_role(credit.get("role")) == "author" and (person := credit.get("person") or {}).get("id")
+    }
+    original_authors = [
+        entity_anchor(name, "person", person_id, path="detail")
+        for person_id, name in source_author_links(str(data["id"]))
+        if person_id not in direct_ids
+    ]
+    if original_authors:
+        st.markdown(f"Vorlage: {' · '.join(original_authors)}", unsafe_allow_html=True)
     if subtitle := localized_field(data, "subtitle"):
         st.markdown(subtitle)
     genre = data.get("genre") or ""

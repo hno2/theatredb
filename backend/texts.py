@@ -7,6 +7,7 @@ import uuid
 from collections import Counter, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from operator import itemgetter
 from typing import Any
 
 from sqlalchemy import or_
@@ -42,6 +43,7 @@ FAMILY_RELATIONS = frozenset({LineageRelation.TRANSLATION, LineageRelation.ADAPT
 LABEL_ROLES = ("author", "translator", "adapter")
 CREDIT_ROLES = ("composer", "author", "lyricist", "translator", "adapter")
 TRANSLATION_SOURCE_REVIEW = "Confirm the source work for this translation."
+ADAPTATION_SOURCE_REVIEW = "Confirm the source work for this adaptation."
 
 
 @dataclass(slots=True)
@@ -302,6 +304,26 @@ def work_family(session: Session, text_id: uuid.UUID) -> list[Text]:
     )
 
 
+def inherited_text_authors(session: Session, text_id: uuid.UUID) -> list[tuple[uuid.UUID, str]]:
+    """Find authors of translation/adaptation predecessors, never authors of based-on works."""
+    if session.get(Text, text_id) is None:
+        raise ValueError("Text not found")
+    ancestors, _ = _walk_lineage(session, {text_id}, FAMILY_RELATIONS, reverse=True)
+    ancestors.discard(text_id)
+    if not ancestors:
+        return []
+    people = {
+        person_id: name
+        for person_id, name, role in session.exec(
+            select(Person.id, Person.name, TextContribution.role)
+            .join(TextContribution, col(TextContribution.person_id) == col(Person.id))
+            .where(col(TextContribution.text_id).in_(ancestors))
+        )
+        if canonical_role(role) == "author"
+    }
+    return sorted(people.items(), key=itemgetter(1, 0))
+
+
 def _family_components(
     session: Session, text_ids: set[uuid.UUID]
 ) -> tuple[dict[uuid.UUID, frozenset[uuid.UUID]], set[uuid.UUID]]:
@@ -462,8 +484,6 @@ def _link_case(session: Session, payload: dict, candidates: list[Text], reason: 
 
 def _lineage_relation(value: LineageRelation | str) -> LineageRelation:
     relation = LineageRelation(value)
-    if relation not in {LineageRelation.TRANSLATION, LineageRelation.BASED_ON}:
-        raise ValueError("Text sources must use translation or based_on lineage")
     return relation
 
 
@@ -508,7 +528,7 @@ def resolve_text(
     text = Text.model_validate({"title": title, "languages": [language] if language else [], "genre": genre})
     session.add(text)
     session.flush()
-    if source is None or lineage_relation != LineageRelation.TRANSLATION:
+    if source is None or lineage_relation == LineageRelation.BASED_ON:
         people.add_credits(text, authors, "author")
     people.add_credits(text, translators, "translator")
     people.add_credits(text, adapters, "adapter")
@@ -529,9 +549,6 @@ def _match_text(
         if isinstance(candidates, ReconciliationCase):
             return candidates
         matches = candidates
-    if adapters := payload.get("adapters"):
-        adapter_names = {normalize(name) for name in adapters}
-        matches = [match for match in matches if adapter_names == _names(session, [match], "adapter")]
     author_names = {normalize(name) for name in payload["authors"]}
     families, uncertain = _author_matches(session, matches, author_names, strict=people.review_nonexact)
     if len(families) > 1:
@@ -632,20 +649,20 @@ def _source_title_matches(
 ) -> list[Text] | ReconciliationCase:
     matches = [match for match in matches if match.id != source.id]
     relation = LineageRelation(payload.get("lineage_relation", LineageRelation.BASED_ON))
-    linked_ids = set(
-        session.exec(
-            select(TextLineage.derived_text_id).where(
-                TextLineage.source_text_id == source.id, TextLineage.relation == relation
-            )
-        ).all()
+    linked_ids = (
+        {text.id for text in work_family(session, source.id)}
+        if relation in FAMILY_RELATIONS
+        else set(
+            session.exec(
+                select(TextLineage.derived_text_id).where(
+                    TextLineage.source_text_id == source.id, TextLineage.relation == relation
+                )
+            ).all()
+        )
     )
     linked = [match for match in matches if match.id in linked_ids]
     if not linked and matches:
-        reason = (
-            TRANSLATION_SOURCE_REVIEW
-            if relation == LineageRelation.TRANSLATION
-            else ("Confirm the source work for this adaptation.")
-        )
+        reason = TRANSLATION_SOURCE_REVIEW if relation == LineageRelation.TRANSLATION else ADAPTATION_SOURCE_REVIEW
         result = _link_case(session, payload, matches, reason)
         if isinstance(result, ReconciliationCase):
             result.context = {
@@ -687,7 +704,7 @@ def _choose_family_text(
     session: Session, family: list[Text], title_matches: list[Text], payload: dict, people: CreditPeople
 ) -> Text | ReconciliationCase:
     title, language = payload["title"], payload["language"]
-    if payload["translators"]:
+    if payload["translators"] or payload.get("adapters"):
         return _resolve_translation(session, family, payload, people)
     matching = [text for text in family if text in title_matches]
     matching_language = [
@@ -712,11 +729,13 @@ def _resolve_translation(
     session: Session, family: list[Text], payload: dict, people: CreditPeople
 ) -> Text | ReconciliationCase:
     translator_names = {normalize(name) for name in payload["translators"]}
+    adapter_names = {normalize(name) for name in payload.get("adapters", [])}
     language = payload["language"]
     matches = [
         text
         for text in family
-        if translator_names <= _names(session, [text], "translator")
+        if translator_names == _names(session, [text], "translator")
+        and adapter_names == _names(session, [text], "adapter")
         and (not language or not text.languages or text.languages[0] == language.lower())
     ]
     if len(matches) == 1:
@@ -724,14 +743,27 @@ def _resolve_translation(
         return matches[0]
     if len(matches) > 1:
         return _link_case(session, payload, matches, "Several texts share these translator credits.")
+    ambiguous = [
+        text
+        for text in family
+        if translator_names & _names(session, [text], "translator")
+        or adapter_names & _names(session, [text], "adapter")
+    ]
+    if ambiguous:
+        return _link_case(session, payload, ambiguous, "Version credits overlap but do not match exactly.")
     roots = family_roots(session, family[0].id)
     if len(roots) != 1:
         return _link_case(session, payload, roots, "Several possible source texts for this translation.")
+    if _names(session, roots, "translator") or _names(session, roots, "adapter"):
+        return _link_case(session, payload, roots, "Confirm the original work before adding a version.")
     text = Text.model_validate({"title": payload["title"], "languages": [language or "de"], "genre": roots[0].genre})
     session.add(text)
     session.flush()
     people.add_credits(text, payload["translators"], "translator")
-    add_lineage(session, roots[0].id, text.id, LineageRelation.TRANSLATION)
+    people.add_credits(text, payload.get("adapters", []), "adapter")
+    add_lineage(
+        session, roots[0].id, text.id, LineageRelation.ADAPTATION if adapter_names else LineageRelation.TRANSLATION
+    )
     return text
 
 
@@ -762,15 +794,18 @@ def resolve_staged_text(
                 "title": data["title"],
                 "authors": authors,
                 "translators": data.get("translators", []),
+                "adapters": data.get("adapters", []),
                 "language": data.get("language"),
-                "lineage_relation": LineageRelation.TRANSLATION.value,
+                "lineage_relation": (
+                    LineageRelation.ADAPTATION.value if data.get("adapters") else LineageRelation.TRANSLATION.value
+                ),
             }
             case = _link_case(
                 session, incoming, candidates, "Select the original work before importing its translation."
             )
             if isinstance(case, ReconciliationCase):
                 pending = {key: value for key, value in data.items() if key != "original_title"}
-                pending["lineage_relation"] = LineageRelation.TRANSLATION.value
+                pending["lineage_relation"] = incoming["lineage_relation"]
                 case.context = {
                     **case.context,
                     "pending_derived": pending,
@@ -791,8 +826,9 @@ def resolve_staged_text(
             data.get("language"),
             root,
             people=people,
+            adapters=data.get("adapters", []),
             genre=data.get("genre"),
-            lineage_relation=LineageRelation.TRANSLATION,
+            lineage_relation=LineageRelation.ADAPTATION if data.get("adapters") else LineageRelation.TRANSLATION,
         )
     else:
         result = resolve_text(
@@ -1087,7 +1123,7 @@ def _create_reviewed_text(session: Session, case: ReconciliationCase) -> Text:
     session.add(text)
     session.flush()
     people = CreditPeople(session)
-    if case.incoming.get("lineage_relation") != LineageRelation.TRANSLATION:
+    if case.incoming.get("lineage_relation") not in FAMILY_RELATIONS:
         people.add_credits(text, case.incoming.get("authors", []), "author")
     for role in ("translator", "composer", "lyricist", "adapter", "editor"):
         people.add_credits(text, case.incoming.get(f"{role}s", []), role)
@@ -1144,12 +1180,21 @@ def _reviewed_text(session: Session, case: ReconciliationCase, text: Text, actor
     if case.context.get("pending_derived"):
         return _complete_derived(session, case, text, actor_id)
     translators = case.incoming.get("translators", [])
+    adapters = case.incoming.get("adapters", [])
     people = CreditPeople(session)
     known_translators = _names(session, [text], "translator")
+    known_adapters = _names(session, [text], "adapter")
     if (
-        translators
-        and not {normalize(name) for name in translators} <= known_translators
-        and (case.reason != TRANSLATION_SOURCE_REVIEW or known_translators)
+        (translators or adapters)
+        and (
+            {normalize(name) for name in translators} != known_translators
+            or {normalize(name) for name in adapters} != known_adapters
+        )
+        and (
+            case.reason not in {TRANSLATION_SOURCE_REVIEW, ADAPTATION_SOURCE_REVIEW}
+            or known_translators
+            or known_adapters
+        )
     ):
         result = _resolve_translation(
             session,
@@ -1158,6 +1203,7 @@ def _reviewed_text(session: Session, case: ReconciliationCase, text: Text, actor
                 "title": case.incoming["title"],
                 "authors": case.incoming.get("authors", []),
                 "translators": translators,
+                "adapters": adapters,
                 "language": case.incoming.get("language"),
             },
             people,

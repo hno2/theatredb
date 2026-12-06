@@ -99,6 +99,23 @@ def test_publisher_history_rolls_back_with_import(session) -> None:
     assert not session.exec(select(SourceRecord)).all()
 
 
+def test_new_adapter_evidence_on_existing_publisher_record_requires_review(session) -> None:
+    record = {
+        "title": "Hamlet",
+        "original_title": "Hamlet",
+        "authors": ["Shakespeare"],
+        "translators": ["Schlegel"],
+        "url": "https://example.org/hamlet",
+    }
+    original = ingest_text_metadata(session, "theatertexte.de", [record])[0]
+    assert isinstance(original, Text)
+    result = ingest_text_metadata(session, "theatertexte.de", [{**record, "adapters": ["Zadek"]}])[0]
+    assert isinstance(result, ReconciliationCase) and "adapters" in result.reason
+    assert result.context["candidate_ids"] == [str(original.id)]
+    assert not session.exec(select(TextContribution).where(TextContribution.role == "adapter")).all()
+    assert len(session.exec(select(TextLineage)).all()) == 1
+
+
 def test_publisher_import_reuses_article_and_spacing_title_variants(session) -> None:
     results = ingest_text_metadata(
         session,

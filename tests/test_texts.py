@@ -26,6 +26,7 @@ from backend.texts import (
     add_title,
     credit_line,
     family_roots,
+    inherited_text_authors,
     resolve_staged_text,
     resolve_text,
     resolve_text_case,
@@ -103,6 +104,25 @@ def test_family_excludes_based_on_and_rejects_cycles(session):
     assert [row.id for row in family_roots(session, german.id)] == [musical.id]
     with pytest.raises(ValueError, match="cycle"):
         add_lineage(session, german.id, novel.id, "based_on")
+
+
+def test_inherited_text_authors_follow_versions_but_not_based_on(session):
+    source, root, translation, adaptation = (
+        Text(title=title) for title in ("Source", "Hamlet", "Translation", "Version")
+    )
+    author, earlier = Person(name="Shakespeare"), Person(name="Earlier author")
+    session.add_all([source, root, translation, adaptation, author, earlier])
+    session.flush()
+    session.add_all(
+        [
+            TextContribution(text_id=root.id, person_id=author.id, role="author"),
+            TextContribution(text_id=source.id, person_id=earlier.id, role="author"),
+        ]
+    )
+    add_lineage(session, source.id, root.id, LineageRelation.BASED_ON)
+    add_lineage(session, root.id, translation.id, LineageRelation.TRANSLATION)
+    add_lineage(session, translation.id, adaptation.id, LineageRelation.ADAPTATION)
+    assert inherited_text_authors(session, adaptation.id) == [(author.id, author.name)]
 
 
 def test_family_view_loads_lineage_and_production_data(session):
@@ -193,6 +213,16 @@ def test_translation_resolver_matches_alias_and_translator_idempotently(session)
     assert len(session.exec(select(Text)).all()) == 2
     assert session.exec(select(TextLineage)).one().relation == LineageRelation.TRANSLATION
     assert len(session.exec(select(TextContribution)).all()) == 2
+
+
+def test_translation_credit_subset_needs_review(session):
+    root = resolve_text(session, "Hamlet", ["Shakespeare"])
+    assert isinstance(root, Text)
+    version = resolve_text(session, "Hamlet", ["Shakespeare"], ["Schlegel", "Eschenburg"])
+    assert isinstance(version, Text) and version.id != root.id
+    result = resolve_text(session, "Hamlet", ["Shakespeare"], ["Schlegel"])
+    assert isinstance(result, ReconciliationCase)
+    assert result.status == "pending" and str(version.id) in result.context["candidate_ids"]
 
 
 def test_authors_disambiguate_families_or_open_one_review_case(session):

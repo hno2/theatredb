@@ -406,6 +406,7 @@ def test_approving_adaptation_review_attaches_confirmed_source_and_metadata(sess
     assert isinstance(case, ReconciliationCase)
     approved = resolve_text_case(session, case.id, target_id=existing.id, actor_id="test")
     assert approved.id == existing.id
+    assert case.target_id == existing.id
     assert approved.keywords == ["Theme"]
     assert session.exec(select(TextLineage)).one().derived_text_id == existing.id
     assert len(session.exec(select(TextContribution).where(TextContribution.role == "adapter")).all()) == 1

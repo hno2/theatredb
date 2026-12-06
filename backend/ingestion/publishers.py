@@ -23,9 +23,12 @@ from backend.models import (
     TextContribution,
 )
 from backend.reconciliation import canonical_url, normalize, resolve_id, stable_digest
+from backend.text_identity import text_author_ids
 from backend.texts import (
     TRANSLATION_SOURCE_REVIEW,
     CreditPeople,
+    _author_family_texts,
+    _names,
     family_roots,
     fill_text_metadata,
     matching_texts,
@@ -247,6 +250,8 @@ def _replay(
         for key in ("original_title", "original_language", "based_on")
         if metadata.get(key) and not previous.get(key)
     )
+    if metadata.get("adapters") and not stored.payload.get("adapters"):
+        conflicts.append("adapters")
     if conflicts:
         key = "publisher_text:" + stable_digest([str(source.id), stored.record_key, metadata])
         case = session.exec(select(ReconciliationCase).where(ReconciliationCase.key == key)).first()
@@ -323,11 +328,23 @@ def _requested_review(
     )
     case = session.exec(select(ReconciliationCase).where(ReconciliationCase.key == key)).first()
     if case is None:
-        candidate_ids = (
-            [resolve_id(session, EntityType.TEXT, stored.entity_id)]
-            if stored is not None
-            else [text.id for text in matching_texts(session, record.title, record.authors, CreditPeople(session))]
-        )
+        if stored is not None:
+            candidate_ids = [resolve_id(session, EntityType.TEXT, stored.entity_id)]
+        else:
+            people = CreditPeople(session)
+            candidate_ids = [
+                text.id
+                for title in dict.fromkeys(filter(None, (record.title, record.original_title)))
+                for text in matching_texts(session, title, record.authors, people)
+            ]
+            if source.name == "theatertexte.de" and record.authors:
+                ids = {identifier for name in record.authors for identifier in people.candidate_ids(name)}
+                for text in _author_family_texts(session, ids):
+                    title_key = normalize(text.title)
+                    if len(title_key) >= 4 and any(
+                        title_key in normalize(title) for title in (record.title, record.original_title or "")
+                    ):
+                        candidate_ids.append(text.id)
         case = ReconciliationCase(
             key=key,
             entity_type=EntityType.TEXT,
@@ -346,6 +363,36 @@ def _requested_review(
             raise ValueError("Approved publisher review points to a missing text")
         return target
     return case
+
+
+def _theatertexte_review_reason(session: Session, record: PublisherText, people: CreditPeople) -> str | None:
+    """Do not treat an unlinked version, or a plausible different title, as an original."""
+    if not (record.translators or record.adapters) or record.based_on:
+        return None
+    if not record.authors:
+        return "Autor des Originalwerks fehlt; bitte Vorlage dieser Fassung auswählen."
+    title = record.original_title or record.title
+    matches = matching_texts(session, title, record.authors, people)
+    author_ids = [people.candidate_ids(name) for name in record.authors]
+    if any(len(ids) > 1 for ids in author_ids):
+        return "Autor des Originalwerks ist mehrdeutig; bitte Vorlage dieser Fassung auswählen."
+    roots = {root.id: root for match in matches for root in family_roots(session, match.id)}
+    root_authors = text_author_ids(session, set(roots))
+    expected = {ids[0] for ids in author_ids if ids}
+    matching_roots = [
+        root for root in roots.values() if len(expected) == len(author_ids) and root_authors.get(root.id) == expected
+    ]
+    if matching_roots:
+        if all(_names(session, [root], "translator") or _names(session, [root], "adapter") for root in matching_roots):
+            return "Originalwerk fehlt oder ist selbst als Fassung erfasst; bitte Vorlage prüfen."
+        return None
+    if not record.original_title:
+        return "Originaltitel fehlt; bitte Vorlage dieser Fassung auswählen."
+    for candidate in _author_family_texts(session, expected):
+        key = normalize(candidate.title)
+        if len(key) >= 4 and (key in normalize(title) or key in normalize(record.title)):
+            return "Mögliche Vorlage mit abweichendem Titel; bitte Originalwerk prüfen."
+    return None
 
 
 def ingest_text_metadata(
@@ -373,8 +420,14 @@ def ingest_text_metadata(
             exclude_none=True,
         )
         stored = _source_record(session, source.id, record)
-        if record.review_reason:
-            result = _requested_review(session, source, record, metadata, stored)
+        reason = (
+            _theatertexte_review_reason(session, record, people)
+            if publisher == "theatertexte.de" and stored is None and not record.review_reason
+            else None
+        )
+        if record.review_reason or reason:
+            reviewed_record = record if record.review_reason else record.model_copy(update={"review_reason": reason})
+            result = _requested_review(session, source, reviewed_record, metadata, stored)
         else:
             result = (
                 _replay(session, source, stored, metadata, people)

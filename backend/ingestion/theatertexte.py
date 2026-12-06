@@ -121,7 +121,7 @@ def _publisher(main: LexborNode) -> str:
     raise ValueError("Missing theatertexte publisher name")
 
 
-def _detail_fields(metadata: dict, sidebar: LexborNode, main: LexborNode) -> None:
+def _detail_fields(metadata: dict, sidebar: LexborNode, main: LexborNode) -> None:  # ruff: ignore[complex-structure]
     heading = sidebar.css_first('span[style*="font-size:22px"]')
     description = main.child
     while description is not None and description.tag in {"-text", "-comment"}:
@@ -133,7 +133,12 @@ def _detail_fields(metadata: dict, sidebar: LexborNode, main: LexborNode) -> Non
     if heading is not None and heading.parent is not None:
         title_spans = heading.parent.css("span")
         if len(title_spans) > 1 and (subtitle := _text(title_spans[1])):
-            metadata["subtitle"] = subtitle
+            metadata["original_title"] = (
+                subtitle[1:-1].strip() if subtitle.startswith("(") and subtitle.endswith(")") else None
+            )
+            if not metadata["original_title"]:
+                metadata.pop("original_title")
+                metadata["subtitle"] = subtitle
     for paragraph in sidebar.css("p"):
         spans = [_text(span) for span in paragraph.css("span")]
         if spans and spans[0] in {"Sprechtheater", "Musiktheater"}:
@@ -162,6 +167,8 @@ def _credit_fields(metadata: dict, fields: dict[str, str]) -> None:
             metadata["original_language"] = code
     if translator := fields.get("Übersetzer:in(nen)"):
         metadata["translators"] = _names(translator)
+    if adapter := fields.get("Bearbeiter:in(nen)"):
+        metadata["adapters"] = _names(adapter)
 
 
 def parse_detail(html: str, url: str) -> Work:
@@ -188,6 +195,14 @@ def parse_detail(html: str, url: str) -> Work:
     }
     _detail_fields(metadata, sidebar, main)
     _credit_fields(metadata, fields)
+    if metadata.get("original_title") and not (metadata.get("translators") or metadata.get("adapters")):
+        metadata["subtitle"] = f"({metadata.pop('original_title')})"
+    if len(names) > 1 and not (metadata.get("translators") or metadata.get("adapters")):
+        description = metadata.get("description", "")
+        if re.search(r"\b(?:übersetz\w*|bearbeit\w*|textfassung\w*)", description, re.IGNORECASE):
+            metadata["review_reason"] = (
+                "Mehrere Autoren; Beschreibung nennt Übersetzung oder Bearbeitung. Rollen prüfen."
+            )
     history = [line.strip() for line in fields.get("Aufführungsgeschichte", "").splitlines() if line.strip()]
     publisher = _publisher(main)
     metadata["source_metadata"] = {

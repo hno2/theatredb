@@ -427,6 +427,21 @@ runs check every archive month since the last successful run and fetch only
 previously unseen works, even after a long gap. This additions-only refresh
 does **not** detect edits or withdrawals of older works.
 
+For a complete redownload, choose a **new, empty** directory rather than the
+existing snapshot directory:
+
+```bash
+uv run python -m backend.ingestion.theatertexte download --directory data/staged/theatertexte-redownload
+uv run python -m backend.ingestion.theatertexte import --directory data/staged/theatertexte-redownload
+```
+
+The download can be resumed in that directory. Import is a separate database
+write and does not undo earlier imports; changed source observations and
+uncertain work relationships enter review rather than silently rewriting texts.
+Theatertexte parenthesized original titles and named translators/adapters are
+retained. When no original can be established, or only descriptive prose
+indicates contributor roles, the observation waits for review.
+
 Snapshots retain work metadata, the publisher name, a work-specific publisher
 URL when present, and performance-history lines. Registration prompts, publisher
 contact information, portraits and terms are excluded. Imports use the shared

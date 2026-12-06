@@ -237,8 +237,10 @@ administrative tools for imports, review, and data maintenance.
   unless stated. A previously unlinked version may be linked automatically
   when the title, complete author set, original, translator identities, and
   metadata are unambiguous. Competing translations or conflicts wait for
-  review. Available-translation and premiere text is stored as Markdown notes,
-  never mistaken for a specific translated edition.
+  review. Confirming a source-work link for a version without known translator
+  or adapter credits keeps the selected text and adds the incoming credits,
+  rather than creating another version. Available-translation and premiere text
+  is stored as Markdown notes, never mistaken for a specific translated edition.
 
 ## Production taxonomy
 
