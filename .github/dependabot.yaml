@@ -18,3 +18,10 @@ updates:
     groups:
       default:
         patterns: ["*"]
+  - package-ecosystem: "npm"
+    directory: "/frontend/map_assets"
+    schedule:
+      interval: "weekly"
+    groups:
+      default:
+        patterns: ["*"]
