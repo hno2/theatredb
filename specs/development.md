@@ -172,6 +172,25 @@ to GHCR, and deploys its digest to the existing Compose project. The GitHub
 The image embeds the tested commit SHA for the sidebar GitHub link, including
 when rolling back to an older image.
 
+### Procrastinate schema upgrades
+
+Alembic does not apply Procrastinate's SQL schema migrations. When upgrading to
+a Procrastinate version with migrations, apply that version's `_pre_` scripts
+before deploying it, deploy the same image to `app`, `api` and `crawl-worker`,
+then apply its `_post_` scripts. Follow the
+[Procrastinate migration guide](https://procrastinate.readthedocs.io/en/stable/howto/production/migrations.html)
+and use the scripts from the target image (`procrastinate schema
+--migrations-path`). `procrastinate schema --apply` is for an empty database,
+not an existing queue.
+
+The 3.12.0 upgrade requires `03.12.00_01_pre_add_lock_mode`,
+`03.12.00_02_pre_retry_job_fail_on_queueing_lock_conflict` and
+`03.12.00_03_pre_add_todo_doing_lock_index` before deployment, followed by
+`03.12.00_50_post_add_lock_mode` and
+`03.12.00_51_post_drop_id_lock_index` after all services run the new image.
+The `03_pre` and `51_post` scripts use `CREATE/DROP INDEX CONCURRENTLY` and
+must run outside a transaction.
+
 ### One-time setup
 
 Configure production before enabling automatic deployment on `main`. Run these
