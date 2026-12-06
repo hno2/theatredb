@@ -167,6 +167,16 @@ administrative tools for imports, review, and data maintenance.
   groups with references and audit history. Conflicting metadata/source IDs,
   translators/adapters, known languages, or source-work lineage prevent automatic
   consolidation.
+- **Verwaltung → Texte → Fassungen aufräumen** searches candidates and a separate
+  original work, then reviews relationship and author-credit changes in batches.
+  Suggested selection requires matching title keys and complete known author
+  identities; publisher credit observations can suggest translator/adapter
+  roles. Editors can change each credit action and must preview before saving.
+  Source links and production text IDs stay untouched; no texts are merged.
+  Conflicting work families and changed previews are rejected. `Vorlage / nach`
+  remains a separate work and does not rewrite author credits. **Kein Bezug**
+  records a reversible review decision without changing credits or lineage;
+  previously rejected candidates can be shown and reconsidered.
 - Theapolis premiere types (including `UA`) become production tags.
   Organization directory descriptions and public person biographies are
   downloaded and fill empty descriptions; supplied production descriptions

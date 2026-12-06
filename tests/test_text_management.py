@@ -76,6 +76,54 @@ def test_fk_search_loads_bounded_matches_and_selected_row(db):
         uifactory._fk_entities.clear()
 
 
+def test_cleanup_review_selects_previews_and_saves(db):
+    root = Text(title="Hamlet", languages=["en"])
+    version = Text(title="Hamlet", languages=["de"])
+    version_id = version.id
+    author, translator = Person(name="Shakespeare"), Person(name="Translator")
+    with Session(db) as session:
+        session.add_all([root, version, author, translator])
+        session.flush()
+        session.add_all(
+            [
+                TextContribution(text_id=root.id, person_id=author.id, role="author"),
+                TextContribution(text_id=version.id, person_id=author.id, role="author"),
+                TextContribution(text_id=version.id, person_id=translator.id, role="translator"),
+                Production(name="Stage", text_id=version.id),
+            ]
+        )
+        session.commit()
+
+    def app_script():
+        from sqlmodel import select  # ruff: ignore[import-outside-top-level]
+
+        from backend.models import Text  # ruff: ignore[import-outside-top-level]
+        from backend.text_cleanup import cleanup_snapshot  # ruff: ignore[import-outside-top-level]
+        from backend.user_management import get_session  # ruff: ignore[import-outside-top-level]
+        from frontend.management.text_cleanup import _review  # ruff: ignore[import-outside-top-level]
+
+        with get_session() as session:
+            root = session.exec(select(Text).where(Text.languages == ["en"])).one()
+            version = session.exec(select(Text).where(Text.languages == ["de"])).one()
+            _review(session, str(root.id), "Hamlet", cleanup_snapshot(session, root.id, [version.id]))
+
+    app = AppTest.from_function(app_script).run()
+    assert not app.exception
+    next(checkbox for checkbox in app.checkbox if checkbox.label == "Vorgeschlagene Fassungen auswählen").check().run()
+    assert not app.exception
+    assert app.dataframe[1].value["Aktion"].tolist() == ["Entfernen"]
+    next(button for button in app.button if button.label == "Vorschau erstellen").click().run()
+    assert not app.exception
+    assert any("Shakespeare" in item.value and "Entfernen" in item.value for item in app.markdown)
+    next(button for button in app.button if button.label == "Geprüfte Änderungen speichern").click().run()
+    assert not app.exception
+    with Session(db) as session:
+        assert session.exec(select(TextLineage)).one().relation == "translation"
+        assert session.exec(select(Production)).one().text_id == version_id
+        credits = session.exec(select(TextContribution).where(TextContribution.text_id == version_id)).all()
+        assert [credit.role for credit in credits] == ["translator"]
+
+
 def test_text_picker_batches_roots_and_credits(db):
     with Session(db) as session:
         session.add_all(Text(title=f"Work {index}") for index in range(100))

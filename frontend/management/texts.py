@@ -31,6 +31,7 @@ from backend.texts import (
 from backend.user_management import get_session
 from backend.wikidata import create_text_stub, search_texts
 from frontend.management.authority import render_authority_panel
+from frontend.management.text_cleanup import render_text_cleanup
 from frontend.management.uifactory import _actor_id, render_sqlmodel_crud
 
 
@@ -407,6 +408,7 @@ def main() -> None:
             }
         ],
     )
+    render_text_cleanup()
     _inbox()
 
 

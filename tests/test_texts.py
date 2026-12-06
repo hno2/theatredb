@@ -9,16 +9,29 @@ from sqlmodel import Session, SQLModel, create_engine, select
 
 from backend import user_management
 from backend.models import (
+    EntityType,
     LineageRelation,
     Person,
     Production,
     ReconciliationCase,
+    Source,
+    SourceRecord,
     Text,
     TextContribution,
     TextLineage,
     TextTitle,
 )
-from backend.reconciliation import merge_entities, preview_entity_merge
+from backend.reconciliation import merge_entities, preview_entity_merge, stable_digest
+from backend.text_cleanup import (
+    ADAPTER,
+    KEEP,
+    NO_RELATION,
+    REMOVE,
+    TRANSLATOR,
+    apply_cleanup,
+    cleanup_snapshot,
+    search_cleanup_texts,
+)
 from backend.text_identity import duplicate_text_groups, text_author_ids, text_title_keys
 from backend.texts import (
     CreditPeople,
@@ -123,6 +136,155 @@ def test_inherited_text_authors_follow_versions_but_not_based_on(session):
     add_lineage(session, root.id, translation.id, LineageRelation.TRANSLATION)
     add_lineage(session, translation.id, adaptation.id, LineageRelation.ADAPTATION)
     assert inherited_text_authors(session, adaptation.id) == [(author.id, author.name)]
+
+
+def test_cleanup_links_versions_and_corrects_only_reviewed_credits(session):
+    root = Text(title="Hamlet", languages=["en"])
+    version = Text(title="Hamlet", languages=["de"])
+    author, translator, other = (Person(name=name) for name in ("Shakespeare", "Translator", "Other author"))
+    source = Source(name="Publisher")
+    session.add_all([root, version, author, translator, other, source])
+    session.flush()
+    root_credit = TextContribution(text_id=root.id, person_id=author.id, role="author")
+    copied = TextContribution(text_id=version.id, person_id=author.id, role="author")
+    mislabeled = TextContribution(text_id=version.id, person_id=translator.id, role="author")
+    uncertain = TextContribution(text_id=version.id, person_id=other.id, role="author")
+    production = Production(name="Stage", text_id=version.id)
+    record = SourceRecord(
+        source_id=source.id,
+        entity_type=EntityType.TEXT,
+        entity_id=version.id,
+        record_key="1",
+        payload={"authors": ["Shakespeare"], "translators": ["Translator"]},
+    )
+    session.add_all([root_credit, copied, mislabeled, uncertain, production, record])
+    session.commit()
+    snapshot = cleanup_snapshot(session, root.id, [version.id])
+    row = snapshot["rows"][0]
+    assert {item["name"]: item["action"] for item in row["authors"]} == {
+        "Shakespeare": REMOVE,
+        "Translator": TRANSLATOR,
+        "Other author": KEEP,
+    }
+    decisions = [
+        {
+            "id": str(version.id),
+            "relation": TRANSLATOR,
+            "authors": {item["id"]: item["action"] for item in row["authors"]},
+        }
+    ]
+    apply_cleanup(session, root.id, decisions, stable_digest(snapshot), "test")
+    session.commit()
+    assert session.get(TextContribution, copied.id) is None
+    assert session.get(TextContribution, mislabeled.id).role == "translator"
+    assert session.get(TextContribution, uncertain.id).role == "author"
+    assert session.get(TextContribution, root_credit.id).role == "author"
+    assert session.get(Production, production.id).text_id == version.id
+    assert session.get(SourceRecord, record.id).entity_id == version.id
+    assert session.exec(select(TextLineage)).one().relation == LineageRelation.TRANSLATION
+
+
+def test_cleanup_does_not_guess_roles_and_rejects_stale_preview(session):
+    root, version = Text(title="Hamlet"), Text(title="Hamlet")
+    author, adapter = Person(name="Author"), Person(name="Possible adapter")
+    session.add_all([root, version, author, adapter])
+    session.flush()
+    session.add_all(
+        [
+            TextContribution(text_id=root.id, person_id=author.id, role="author"),
+            TextContribution(text_id=version.id, person_id=author.id, role="author"),
+            TextContribution(text_id=version.id, person_id=adapter.id, role="author"),
+        ]
+    )
+    session.commit()
+    snapshot = cleanup_snapshot(session, root.id, [version.id])
+    assert all(item["action"] == KEEP for item in snapshot["rows"][0]["authors"])
+    decisions = [
+        {
+            "id": str(version.id),
+            "relation": ADAPTER,
+            "authors": {item["id"]: item["action"] for item in snapshot["rows"][0]["authors"]},
+        }
+    ]
+    version.languages = ["de"]
+    session.commit()
+    with pytest.raises(ValueError, match="seit der Vorschau"):
+        apply_cleanup(session, root.id, decisions, stable_digest(snapshot), "test")
+    assert not session.exec(select(TextLineage)).all()
+
+
+def test_cleanup_blocks_joining_another_family_and_based_on_credit_changes(session):
+    root, other, version = (Text(title=title) for title in ("Hamlet", "Other", "Version"))
+    author = Person(name="Author")
+    session.add_all([root, other, version, author])
+    session.flush()
+    credit = TextContribution(text_id=version.id, person_id=author.id, role="author")
+    session.add(credit)
+    add_lineage(session, other.id, version.id, LineageRelation.TRANSLATION)
+    session.commit()
+    snapshot = cleanup_snapshot(session, root.id, [version.id])
+    decision = {"id": str(version.id), "relation": ADAPTER, "authors": {str(credit.id): KEEP}}
+    with pytest.raises(ValueError, match="Andere Werkfamilie"):
+        apply_cleanup(session, root.id, [decision], stable_digest(snapshot), "test")
+    session.rollback()
+    decision["relation"] = "Vorlage / nach"
+    decision["authors"][str(credit.id)] = REMOVE
+    with pytest.raises(ValueError, match="bleiben Autoren"):
+        apply_cleanup(session, root.id, [decision], stable_digest(snapshot), "test")
+
+
+def test_cleanup_search_includes_title_aliases_and_limits(session):
+    root, other = Text(title="Other"), Text(title="Hamlet II")
+    session.add_all([root, other])
+    session.flush()
+    add_title(session, root, "Hamlet")
+    rows, truncated = search_cleanup_texts(session, "Hamlet", limit=1)
+    assert len(rows) == 1 and truncated
+
+
+def test_cleanup_rejection_can_be_reconsidered_without_losing_credits(session):
+    root, version = Text(title="Hamlet"), Text(title="Hamlet hat Husten")
+    author = Person(name="Author")
+    session.add_all([root, version, author])
+    session.flush()
+    credit = TextContribution(text_id=version.id, person_id=author.id, role="author")
+    session.add(credit)
+    session.commit()
+    snapshot = cleanup_snapshot(session, root.id, [version.id])
+    decision = {"id": str(version.id), "relation": NO_RELATION, "authors": {str(credit.id): KEEP}}
+    apply_cleanup(session, root.id, [decision], stable_digest(snapshot), "test")
+    session.commit()
+    case = session.exec(select(ReconciliationCase)).one()
+    assert case.status == "rejected" and session.get(TextContribution, credit.id) is not None
+    snapshot = cleanup_snapshot(session, root.id, [version.id])
+    assert snapshot["rows"][0]["rejection"]["id"] == str(case.id)
+    decision["relation"] = "Vorlage / nach"
+    apply_cleanup(session, root.id, [decision], stable_digest(snapshot), "test")
+    session.commit()
+    assert case.status == "approved"
+    assert session.exec(select(TextLineage)).one().relation == "based_on"
+
+
+def test_cleanup_rolls_back_whole_batch_on_conflict(session):
+    root, first, other, second = [Text(title=title) for title in ("Original", "First", "Other", "Second")]
+    person = Person(name="Author")
+    session.add_all([root, first, other, second, person])
+    session.flush()
+    copied = TextContribution(text_id=first.id, person_id=person.id, role="author")
+    session.add(copied)
+    add_lineage(session, other.id, second.id, LineageRelation.TRANSLATION)
+    session.commit()
+    root_id, first_id, second_id, copied_id = root.id, first.id, second.id, copied.id
+    snapshot = cleanup_snapshot(session, root_id, [first_id, second_id])
+    decisions = [
+        {"id": str(first_id), "relation": TRANSLATOR, "authors": {str(copied_id): REMOVE}},
+        {"id": str(second_id), "relation": ADAPTER, "authors": {}},
+    ]
+    with pytest.raises(ValueError, match="Andere Werkfamilie"):
+        apply_cleanup(session, root_id, decisions, stable_digest(snapshot), "test")
+    session.rollback()
+    assert session.get(TextContribution, copied_id) is not None
+    assert session.exec(select(TextLineage)).one().source_text_id == other.id
 
 
 def test_family_view_loads_lineage_and_production_data(session):
