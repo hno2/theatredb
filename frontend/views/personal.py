@@ -41,7 +41,7 @@ def render_rating(rating: int) -> None:
     )
 
 
-def save(action: Callable, *args: object, done: str) -> None:
+def save(action: Callable, *args: object, done: str, on_success: Callable[[], None] | None = None) -> None:
     """Run one owner-scoped write in its own transaction; toast only after commit."""
     try:
         with get_session() as session:
@@ -50,6 +50,8 @@ def save(action: Callable, *args: object, done: str) -> None:
     except ValueError as error:
         st.toast(str(error), icon=":material/error:")
     else:
+        if on_success:
+            on_success()
         st.toast(done, icon=":material/check:")
 
 
@@ -95,8 +97,9 @@ def _visits(user: Principal, visits: list, label: str, *, prefix: str = "") -> N
         left, right = st.columns([4, 1], vertical_alignment="center")
         left.caption(f"{label} {visit.visited_on.strftime('%d.%m.%Y') if visit.visited_on else '(ohne Datum)'}")
         right.button(
-            "Löschen",
+            "",
             icon=":material/delete:",
+            type="tertiary",
             key=f"{prefix}del_{visit.id}",
             help="Eintrag löschen",
             on_click=save,
@@ -108,43 +111,78 @@ def _visits(user: Principal, visits: list, label: str, *, prefix: str = "") -> N
 def _opinion_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict, *, prefix: str = "") -> None:
     key = f"{prefix}opinion_{user.id}_{target_id}"
 
-    def submit() -> None:
-        stars = st.session_state[f"{key}_stars"]
-        rating = None if stars is None else stars + 1
-        save(
-            library.set_opinion, user.id, kind, target_id, rating, st.session_state[f"{key}_review"], done="Gespeichert"
-        )
+    def submit(field: str) -> None:
+        def update(session: Session) -> None:
+            current = library.status(session, user.id, kind, target_id)
+            stars = st.session_state[f"{key}_stars"]
+            rating = (None if stars is None else stars + 1) if field == "stars" else current["rating"]
+            review = st.session_state[f"{key}_review"] if field == "review" else current["review"]
+            library.set_opinion(session, user.id, kind, target_id, rating, review)
 
-    with st.form(key, border=False):
-        st.feedback("stars", key=f"{key}_stars", default=None if state["rating"] is None else state["rating"] - 1)
-        st.text_area("Rezension (privat)", value=state["review"] or "", key=f"{key}_review", max_chars=10_000)
-        st.form_submit_button("Speichern", icon=":material/save:", on_click=submit)
+        failed = f"{key}_{field}_failed"
+        st.session_state[failed] = True
+
+        def clear_error() -> None:
+            st.session_state[failed] = False
+
+        save(update, done="Gespeichert", on_success=clear_error)
+
+    if not st.session_state.get(f"{key}_stars_failed"):
+        st.session_state[f"{key}_stars"] = None if state["rating"] is None else state["rating"] - 1
+    if not st.session_state.get(f"{key}_review_failed"):
+        st.session_state[f"{key}_review"] = state["review"] or ""
+
+    st.markdown("**Deine Bewertung**")
+    st.feedback(
+        "stars",
+        key=f"{key}_stars",
+        on_change=submit,
+        args=("stars",),
+    )
+    st.text_area(
+        "Rezension (privat)",
+        key=f"{key}_review",
+        max_chars=10_000,
+        placeholder="Was möchtest du festhalten?",
+        on_change=submit,
+        args=("review",),
+    )
+    st.caption("Privat · Änderungen werden automatisch gespeichert.")
 
 
 def _playlist_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict, *, prefix: str = "") -> None:
     key = f"{prefix}list_{user.id}_{target_id}"
     with get_session() as session:
         lists = {str(item.id): item.name for item in library.playlists(session, user.id)}
-    for playlist_id in state["playlists"]:
-        st.caption(f":material/check: {lists.get(str(playlist_id), '')}")
+
+    def add(session: Session, name: str) -> None:
+        playlist_id = library.create_playlist(session, user.id, name).id
+        library.add_to_playlist(session, user.id, playlist_id, kind, target_id)
 
     def submit() -> None:
-        def add(session: Session, name: str, chosen: str | None) -> None:
-            playlist_id = uuid.UUID(chosen) if chosen else library.create_playlist(session, user.id, name).id
-            library.add_to_playlist(session, user.id, playlist_id, kind, target_id)
+        value = st.session_state[f"{key}_pick"]
+        if not value:
+            return
 
-        save(
-            add,
-            st.session_state.get(f"{key}_new", ""),
-            st.session_state.get(f"{key}_pick"),
-            done="Zur Liste hinzugefügt",
-        )
+        def clear() -> None:
+            st.session_state[f"{key}_pick"] = None
 
-    with st.form(key, clear_on_submit=True, border=False):
-        if lists:
-            st.selectbox("Liste", list(lists), format_func=lists.__getitem__, index=None, key=f"{key}_pick")
-        st.text_input("Neue Liste", placeholder="z. B. Must see", key=f"{key}_new")
-        st.form_submit_button("Hinzufügen", icon=":material/playlist_add:", on_click=submit)
+        save(add, value, done="Zur Liste hinzugefügt", on_success=clear)
+
+    st.markdown("**In Listen sammeln**")
+    selected = [lists[str(playlist_id)] for playlist_id in state["playlists"] if str(playlist_id) in lists]
+    if selected:
+        st.caption("Bereits in: " + ", ".join(sorted(selected)))
+    st.selectbox(
+        "Liste suchen oder erstellen",
+        list(lists.values()),
+        index=None,
+        placeholder="Liste suchen oder Namen eingeben",
+        accept_new_options=True,
+        key=f"{key}_pick",
+        on_change=submit,
+    )
+    st.caption("Liste auswählen oder neuen Namen mit Enter bestätigen.")
 
 
 def render_collection_actions(user: Principal, entry: dict, key: str) -> None:
@@ -248,7 +286,7 @@ def _render_card_actions(user: Principal, kind: str, target_id: uuid.UUID, state
             key=f"{key}_want",
             on_click=save,
             args=(library.set_want, user.id, kind, target_id, not want),
-            kwargs={"done": "Merkliste aktualisiert"},
+            kwargs={"done": "Von der Merkliste entfernt" if want else "Auf der Merkliste gespeichert"},
         )
         with st.popover(
             "",
@@ -297,7 +335,7 @@ def render_actions(kind: str, target_id: str | uuid.UUID, productions: dict[str,
         key=f"want_{user.id}_{target_id}",
         on_click=save,
         args=(library.set_want, user.id, kind, target_id, not want),
-        kwargs={"done": "Merkliste aktualisiert"},
+        kwargs={"done": "Von der Merkliste entfernt" if want else "Auf der Merkliste gespeichert"},
         width="stretch",
     )
     if kind == "text":

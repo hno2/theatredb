@@ -302,13 +302,89 @@ def test_signed_in_actions_save_wish_and_stars(app_db):
     app.session_state.who = auth.Principal(user, "Reader", is_admin=False)
     app.run()
     app.button(key=f"want_{user}_{target}").click().run()
-    app.feedback[0].set_value(3)
-    app.text_area[0].input("Großartig")
-    app.button[-2].click().run()  # opinion form submit (playlist form is last)
+    app.feedback[0].set_value(3).run()
+    with Session(app_db) as session:
+        assert library.status(session, user, "text", target)["rating"] == 4
+    app.text_area[0].input("Großartig").run()
     assert not app.exception
+    assert any(toast.value == "Gespeichert" for toast in app.get("toast"))
     with Session(app_db) as session:
         entry = session.exec(select(LibraryEntry)).one()
     assert (entry.want_to_see, entry.rating, entry.review) == (True, 4, "Großartig")
+    app.feedback[0].set_value(None).run()
+    with Session(app_db) as session:
+        state = library.status(session, user, "text", target)
+        assert (state["rating"], state["review"]) == (None, "Großartig")
+
+
+def _enter_new_selectbox_option(selectbox, value):
+    # AppTest cannot serialize new selectbox options; its wire value is the entered string.
+    selectbox.options.append(value)
+    selectbox.set_value(value).run()
+
+
+def test_list_selection_and_creation_save_automatically(app_db):
+    with Session(app_db) as session:
+        text = Text(title="Text")
+        session.add(text)
+        session.commit()
+        target = text.id
+        user = _user(session)
+        playlist = library.create_playlist(session, user, "Bestehende Liste")
+        playlist_id = playlist.id
+        session.commit()
+    app = AppTest.from_string(ACTIONS)
+    app.session_state.target = target
+    app.session_state.who = auth.Principal(user, "Reader", is_admin=False)
+    app.run()
+    app.selectbox(key=f"list_{user}_{target}_pick").set_value("Bestehende Liste").run()
+    with Session(app_db) as session:
+        assert library.status(session, user, "text", target)["playlists"] == {playlist_id}
+    assert any(toast.value == "Zur Liste hinzugefügt" for toast in app.get("toast"))
+    _enter_new_selectbox_option(app.selectbox(key=f"list_{user}_{target}_pick"), "Neue Liste")
+    assert not app.exception
+    with Session(app_db) as session:
+        assert len(library.status(session, user, "text", target)["playlists"]) == 2
+    assert app.selectbox(key=f"list_{user}_{target}_pick").value is None
+    _enter_new_selectbox_option(app.selectbox(key=f"list_{user}_{target}_pick"), "x" * 101)
+    assert any("1 bis 100 Zeichen" in toast.value for toast in app.get("toast"))
+    assert app.selectbox(key=f"list_{user}_{target}_pick").value == "x" * 101
+
+
+def test_rating_controls_stay_in_sync_and_keep_failed_review(app_db, monkeypatch):
+    with Session(app_db) as session:
+        production = Production(name="Staging")
+        session.add(production)
+        session.commit()
+        target = production.id
+        user = _user(session)
+    app = AppTest.from_string("""
+import streamlit as st
+from frontend.views.personal import render_actions, render_card_actions
+st.session_state["_principal"] = st.session_state.who
+render_actions("production", st.session_state.target)
+render_card_actions(st.session_state.target)
+""")
+    app.session_state.target = target
+    app.session_state.who = auth.Principal(user, "Reader", is_admin=False)
+    app.run()
+    app.text_area[0].input("Mein Eindruck").run()
+    assert app.text_area[1].value == "Mein Eindruck"
+    app.feedback[1].set_value(4).run()
+    assert app.feedback[0].value == 4
+    with Session(app_db) as session:
+        state = library.status(session, user, "production", target)
+        assert (state["rating"], state["review"]) == (5, "Mein Eindruck")
+
+    def reject(*args: object) -> None:
+        raise ValueError("Speichern fehlgeschlagen")
+
+    monkeypatch.setattr(library, "set_opinion", reject)
+    app.text_area[0].input("Noch nicht gespeichert").run()
+    assert app.text_area[0].value == "Noch nicht gespeichert"
+    assert any(toast.value == "Speichern fehlgeschlagen" for toast in app.get("toast"))
+    with Session(app_db) as session:
+        assert library.status(session, user, "production", target)["review"] == "Mein Eindruck"
 
 
 CARD = """
@@ -341,8 +417,7 @@ def test_card_actions_hidden_when_anonymous_and_filled_when_set(app_db):
     style = app.get("html")[0].proto.body
     assert "_want " in style
     assert "_rating " not in style
-    app.feedback[0].set_value(2)
-    next(button for button in app.button if "opinion_" in (button.key or "")).click().run()
+    app.feedback[0].set_value(2).run()
     assert not app.exception
     rating = next(item for item in app.get("popover") if item.proto.popover.help == "3 von 5 Sternen")
     assert rating.proto.popover.type == "tertiary"
@@ -375,6 +450,12 @@ def test_seen_card_action_remains_tertiary_after_visit(app_db):
     seen = next(item for item in app.get("popover") if item.proto.popover.help == "1 mal gesehen")
     assert seen.proto.popover.type == "tertiary"
     assert "_seen " in app.get("html")[0].proto.body
+    delete = next(button for button in app.button if button.help == "Eintrag löschen")
+    assert not delete.label and delete.proto.type == "tertiary"
+    delete.click().run()
+    assert any(toast.value == "Gelöscht" for toast in app.get("toast"))
+    with Session(app_db) as session:
+        assert not library.status(session, user, "production", target)["watches"]
 
 
 def test_review_without_rating_fills_star(app_db):
@@ -513,10 +594,10 @@ def test_collection_card_adds_list_and_rating_without_leaving_diary(app_db, monk
     app = _collection_app(app_db, monkeypatch, owner)
     app.query_params["tab"] = "tagebuch"
     app.run()
-    app.feedback[0].set_value(0)
-    next(button for button in app.button if "opinion_" in (button.key or "")).click().run()
-    next(field for field in app.text_input if field.label == "Neue Liste").input("Favorites")
-    next(button for button in app.button if button.label == "Hinzufügen").click().run()
+    app.feedback[0].set_value(0).run()
+    _enter_new_selectbox_option(
+        next(field for field in app.selectbox if field.label == "Liste suchen oder erstellen"), "Favorites"
+    )
     assert not app.exception
     assert app.session_state["collection_tabs"] == "Tagebuch :gray-badge[1]"
     assert app.tabs[2].label == "Listen :gray-badge[1]"
@@ -545,8 +626,7 @@ def test_collection_bookmark_is_only_action_that_removes_wish(app_db, monkeypatc
     }
     assert all(item.proto.popover.type == "tertiary" for item in controls)
     next(button for button in app.button if "watched_" in (button.key or "")).click().run()
-    app.feedback[0].set_value(2)
-    next(button for button in app.button if "opinion_" in (button.key or "")).click().run()
+    app.feedback[0].set_value(2).run()
     with Session(app_db) as session:
         assert library.status(session, owner, "production", target_id)["want"]
     display = next(item.proto.body for item in app.get("html") if "3/5" in item.proto.body)
