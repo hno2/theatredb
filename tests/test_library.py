@@ -307,7 +307,7 @@ def test_signed_in_actions_save_wish_and_stars(app_db):
         assert library.status(session, user, "text", target)["rating"] == 4
     app.text_area[0].input("Großartig").run()
     assert not app.exception
-    assert any(toast.value == "Gespeichert" for toast in app.get("toast"))
+    assert any(toast.value == "Gespeichert" for toast in app.toast)
     with Session(app_db) as session:
         entry = session.exec(select(LibraryEntry)).one()
     assert (entry.want_to_see, entry.rating, entry.review) == (True, 4, "Großartig")
@@ -340,14 +340,14 @@ def test_list_selection_and_creation_save_automatically(app_db):
     app.selectbox(key=f"list_{user}_{target}_pick").set_value("Bestehende Liste").run()
     with Session(app_db) as session:
         assert library.status(session, user, "text", target)["playlists"] == {playlist_id}
-    assert any(toast.value == "Zur Liste hinzugefügt" for toast in app.get("toast"))
+    assert any(toast.value == "Zur Liste hinzugefügt" for toast in app.toast)
     _enter_new_selectbox_option(app.selectbox(key=f"list_{user}_{target}_pick"), "Neue Liste")
     assert not app.exception
     with Session(app_db) as session:
         assert len(library.status(session, user, "text", target)["playlists"]) == 2
     assert app.selectbox(key=f"list_{user}_{target}_pick").value is None
     _enter_new_selectbox_option(app.selectbox(key=f"list_{user}_{target}_pick"), "x" * 101)
-    assert any("1 bis 100 Zeichen" in toast.value for toast in app.get("toast"))
+    assert any("1 bis 100 Zeichen" in toast.value for toast in app.toast)
     assert app.selectbox(key=f"list_{user}_{target}_pick").value == "x" * 101
 
 
@@ -382,7 +382,7 @@ render_card_actions(st.session_state.target)
     monkeypatch.setattr(library, "set_opinion", reject)
     app.text_area[0].input("Noch nicht gespeichert").run()
     assert app.text_area[0].value == "Noch nicht gespeichert"
-    assert any(toast.value == "Speichern fehlgeschlagen" for toast in app.get("toast"))
+    assert any(toast.value == "Speichern fehlgeschlagen" for toast in app.toast)
     with Session(app_db) as session:
         assert library.status(session, user, "production", target)["review"] == "Mein Eindruck"
 
@@ -453,7 +453,7 @@ def test_seen_card_action_remains_tertiary_after_visit(app_db):
     delete = next(button for button in app.button if button.help == "Eintrag löschen")
     assert not delete.label and delete.proto.type == "tertiary"
     delete.click().run()
-    assert any(toast.value == "Gelöscht" for toast in app.get("toast"))
+    assert any(toast.value == "Gelöscht" for toast in app.toast)
     with Session(app_db) as session:
         assert not library.status(session, user, "production", target)["watches"]
 

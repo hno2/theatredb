@@ -64,9 +64,7 @@ def _production_choices(query: str = "", *, ids: tuple[str, ...] = ()) -> dict[s
 
 
 @st.cache_data(ttl=300, max_entries=128, show_spinner="Auswahl wird geladen …")
-def _fk_entities(
-    model_cls: type[SQLModel], display: str, query: str = "", ids: tuple[str, ...] = ()
-) -> list[SQLModel]:
+def _fk_entities[T: SQLModel](model_cls: type[T], display: str, query: str = "", ids: tuple[str, ...] = ()) -> list[T]:
     """Load bounded FK search results plus explicitly selected rows."""
     column = getattr(model_cls, display)
     primary_key = sa_inspect(model_cls).primary_key[0]
@@ -74,7 +72,7 @@ def _fk_entities(
     if not ids and len(query) < 2:
         return []
 
-    entities: dict[str, SQLModel] = {}
+    entities: dict[str, T] = {}
     with get_session() as session:
         if len(query) >= 2:
             match, rank = manual_search(

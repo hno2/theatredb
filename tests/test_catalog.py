@@ -1057,6 +1057,7 @@ def test_published_card_type_overrides_source_and_is_visible(catalog_db):
         production_id = str(production.id)
         organization_id = str(production.organization_id)
         person_id = str(person.id)
+        assert production.text_id is not None
         stagings = library.stagings(session, production.text_id)
     rows, _ = catalog_page(Production, "", [], limit=12)
     row = next(row for row in rows if row["id"] == production_id)

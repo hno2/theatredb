@@ -481,6 +481,7 @@ def test_person_text_editor_edits_and_deletes_only_links(db) -> None:
     assert not app.exception
     assert app.tabs[2].label == "Text Contributions :grey-badge[0]"
     assert app.dataframe[1].value.empty
+    app.text_input(key=f"add_TextContribution_{person_id}_fk_search_text_id").set_value("Example").run()
     app.multiselect(key=f"add_TextContribution_{person_id}_fk_pick_text_id").set_value(["Example Text"])
     app.text_input(key=f"add_TextContribution_{person_id}_field_role").set_value("author")
     next(button for button in app.button if button.label == "Add to Text Contributions").click().run()
@@ -506,17 +507,22 @@ def test_person_text_contributions_sorted_and_text_choices_cached(db) -> None:
     queries = []
 
     def record_query(_connection: object, _cursor: object, statement: str, *_args: object) -> None:
-        if "text.title" in statement and "WHERE" not in statement:
+        if "text.title" in statement and "LIMIT" in statement:
             queries.append(statement)
 
     event.listen(db, "before_cursor_execute", record_query)
     try:
         app.run()
+        assert not queries
+        picker_key = f"add_TextContribution_{person_id}_fk_pick_text_id"
+        assert app.multiselect(key=picker_key).options == []
+        app.text_input(key=f"add_TextContribution_{person_id}_fk_search_text_id").set_value("al").run()
         app.run()
     finally:
         event.remove(db, "before_cursor_execute", record_query)
     assert not app.exception
     assert app.dataframe[1].value["text_id"].tolist() == ["alpha", "Beta", "Zeta"]
+    assert app.multiselect(key=picker_key).options == ["alpha"]
     assert len(queries) == 1
 
 
