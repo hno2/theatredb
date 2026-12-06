@@ -20,6 +20,7 @@ from backend.models import (
     normalize_text_languages,
 )
 from backend.reconciliation import normalize
+from backend.search_normalization import configure_search, manual_search
 from backend.texts import (
     add_lineage,
     add_title,
@@ -148,8 +149,16 @@ def _family(session: Session, text: Text) -> tuple[set[UUID], bool]:
 def _text_options(session: Session, query: str, excluded: set[UUID], suggested: str = "") -> dict[str, str]:
     stmt = select(Text).where(col(Text.id).not_in(excluded))
     if query:
-        aliases = select(TextTitle.text_id).where(col(TextTitle.title).icontains(query, autoescape=True))
-        stmt = stmt.where(or_(col(Text.title).icontains(query, autoescape=True), col(Text.id).in_(aliases)))
+        configure_search(session, query)
+        match, rank = manual_search(
+            Text,
+            col(Text.title),
+            query,
+            aliases=col(TextTitle.title),
+            alias_id=col(TextTitle.text_id),
+            filters=(col(Text.id).not_in(excluded),),
+        )
+        stmt = stmt.where(match).order_by(rank)
     rows = list(session.exec(stmt.order_by(col(Text.title), col(Text.id)).limit(50)))
     if suggested and all(str(row.id) != suggested for row in rows):
         suggested_row = session.get(Text, UUID(suggested))

@@ -16,6 +16,7 @@ from operator import itemgetter
 from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import Boolean, Integer, String, Uuid, and_, cast, func, literal, or_, tuple_, union_all, values
+from sqlalchemy import case as sql_case
 from sqlalchemy import column as sql_column
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.sql.elements import ColumnElement
@@ -53,7 +54,7 @@ from backend.people import (
     person_name_filter,
     person_production_ids,
 )
-from backend.search_normalization import contains_search
+from backend.search_normalization import configure_search, contains_search, manual_search
 from backend.taxonomy import prepare_production_merge
 from backend.text_identity import duplicate_text_groups
 from backend.user_management import get_session
@@ -121,10 +122,26 @@ def _entity_search_statement(
     label = getattr(model, "title" if kind == EntityType.TEXT else "name")
     stmt = select(model).where(*filters)
     if query.strip():
+        query = query.strip()
+        configure_search(session, query)
         try:
-            entity_id = uuid.UUID(query.strip())
+            entity_id = uuid.UUID(query)
         except ValueError:
-            stmt = stmt.where(label.icontains(query.strip(), autoescape=True))
+            fields = (
+                (col(Organization.address_locality), col(Organization.address_country))
+                if kind == EntityType.ORGANIZATION
+                else ()
+            )
+            match, rank = manual_search(
+                model,
+                label,
+                query,
+                fields=fields,
+                aliases=col(TextTitle.title) if kind == EntityType.TEXT else None,
+                alias_id=col(TextTitle.text_id) if kind == EntityType.TEXT else None,
+                filters=filters,
+            )
+            return stmt.where(match).order_by(rank, label, col(model.id)).offset(offset).limit(limit)
         else:
             stmt = stmt.where(model.id == resolve_id(session, kind, entity_id))
     return stmt.order_by(label, col(model.id)).offset(offset).limit(limit)
@@ -376,7 +393,7 @@ def _candidate_name_similarity(session: Session, row: Entity, title: str, contex
     return similarity, None
 
 
-def _candidates(
+def _candidates(  # ruff: ignore[complex-structure]
     session: Session,
     kind: EntityType,
     incoming: dict,
@@ -385,6 +402,7 @@ def _candidates(
     *,
     candidate_rows: Sequence[Entity] | None = None,
     related_names: dict[uuid.UUID, dict[str | None, set[str]]] | None = None,
+    manual_discovery: bool = False,
 ) -> list[dict]:
     model = ENTITY_MODELS[kind]
     label = getattr(model, "title" if kind == EntityType.TEXT else "name")
@@ -399,11 +417,19 @@ def _candidates(
         if kind == EntityType.PRODUCTION and organization_id:
             stmt = stmt.where(Production.organization_id == uuid.UUID(str(organization_id)))
         filters = _candidate_name_filters(session, kind, title)
+        ordering = []
+        if manual_discovery and session.get_bind().dialect.name == "postgresql":
+            if filters:
+                ordering.append(sql_case((or_(*filters), 0), else_=1))
+            filters.extend(
+                contains_search(label, token, fuzzy=True)
+                for token in sorted(normalize(title).split(), key=len, reverse=True)[:3]
+            )
         if linked:
             filters.append(col(model.id).in_(linked))
         if filters:
             stmt = stmt.where(or_(*filters))
-        rows = list(session.exec(stmt.order_by(label, col(model.id)).limit(200)).all())
+        rows = list(session.exec(stmt.order_by(*ordering, label, col(model.id)).limit(200)).all())
         # Source identities must not disappear behind the name-search limit or organization filter.
         known_ids = {row.id for row in rows}
         rows.extend(_get(session, kind, identity) for identity in linked - known_ids)
@@ -725,10 +751,12 @@ def _postgres_candidate_statement(kind: EntityType, records: list[dict]) -> Sele
         if kind == EntityType.PRODUCTION and organization_id:
             stmt = stmt.where(col(Production.organization_id) == uuid.UUID(str(organization_id)))
         tokens = sorted(normalize(title).split(), key=len, reverse=True)[:3]
-        filters = [label.icontains(token, autoescape=True) for token in tokens]
+        filters = [contains_search(label, token, fuzzy=True) for token in tokens]
+        exact = [contains_search(label, token) for token in tokens]
         if filters:
             stmt = stmt.where(or_(*filters))
-        branches.append(stmt.order_by(label, col(model.id)).limit(200))
+        ordering = [sql_case((or_(*exact), 0), else_=1)] if exact else []
+        branches.append(stmt.order_by(*ordering, label, col(model.id)).limit(200))
     candidates = union_all(*branches).subquery("candidate_pools")
     return (
         select(model, candidates.c.record_index)
@@ -819,6 +847,7 @@ def discover_duplicates(kind: EntityType | str, query: str = "", *, limit: int =
     kind = _kind(kind)
     results, seen = [], set()
     with get_session() as session:
+        configure_search(session, query or "discovery")
         records = [
             entity_snapshot(row)
             for row in session.exec(_entity_search_statement(session, kind, query, limit=limit, offset=0)).all()
@@ -842,6 +871,7 @@ def discover_duplicates(kind: EntityType | str, query: str = "", *, limit: int =
                     None,
                     candidate_rows=candidate_rows.get(index),
                     related_names=related_names,
+                    manual_discovery=True,
                 ):
                     if candidate["id"] == record["id"]:
                         continue

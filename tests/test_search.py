@@ -3,24 +3,47 @@ from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
 
+import psycopg
 import pytest
+from psycopg import sql
 from sqlalchemy import text
 from sqlmodel import Session, SQLModel, col, create_engine
 from streamlit.testing.v1 import AppTest
 
-from backend.entity_management import catalog_page
+from backend.entity_management import catalog_page, entity_page
 from backend.models import Organization, Person, Production, ProductionMembership, Text, TextTitle
+from backend.reconciliation import discover_duplicates, search_entities
 from backend.search import SearchError, catalog_search_params, parse_search
 from backend.search_normalization import fold_search
-from backend.user_management import _get_engine
+from backend.seasons import search_people, search_productions
+from backend.user_management import DATABASE_URL, migrate
+from frontend.management import uifactory
+from frontend.management.texts import _text_options
+
+
+@pytest.fixture(scope="module")
+def postgres_search_engine():
+    if os.getenv("THEATERDB_TEST_POSTGRES") != "1":
+        pytest.skip("Set THEATERDB_TEST_POSTGRES=1 for disposable PostgreSQL integration tests")
+    name = "theaterdb_search_test_" + uuid4().hex
+    with psycopg.connect(
+        DATABASE_URL.set(drivername="postgresql", database="postgres").render_as_string(hide_password=False),
+        autocommit=True,
+    ) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        engine = create_engine(DATABASE_URL.set(database=name))
+        try:
+            migrate(engine)
+            yield engine
+        finally:
+            engine.dispose()
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
 @pytest.fixture(params=["sqlite", "postgresql"])
 def search_db(request, monkeypatch):
     if request.param == "postgresql":
-        if os.getenv("THEATERDB_TEST_POSTGRES") != "1":
-            pytest.skip("Set THEATERDB_TEST_POSTGRES=1 for rollback-only local PostgreSQL integration tests")
-        engine = _get_engine()
+        engine = request.getfixturevalue("postgres_search_engine")
     else:
         engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
         SQLModel.metadata.create_all(engine)
@@ -48,6 +71,9 @@ def search_db(request, monkeypatch):
         )
         session.flush()
         monkeypatch.setattr("backend.entity_management.get_session", lambda: nullcontext(session))
+        monkeypatch.setattr("backend.reconciliation.get_session", lambda: nullcontext(session))
+        monkeypatch.setattr("frontend.management.uifactory.get_session", lambda: nullcontext(session))
+        monkeypatch.setattr("frontend.management.texts.get_session", lambda: nullcontext(session))
         yield session, name, first, second, third, work, author
         session.close()
         transaction.rollback()
@@ -90,6 +116,103 @@ def test_postgres_typo_and_normalization_agree_with_python(search_db):
     rows, total = catalog_page(Person, "Brcht", [col(Person.name) == "Bertolt Brecht"], limit=6)
     assert total >= 1
     assert rows[0]["name"] == "Bertolt Brecht"
+
+
+def test_manual_search_order_aliases_filters_and_literal_wildcards(search_db):
+    session, _, _, _, _, _, _ = search_db
+    names = [Person(name=name) for name in ("Brecht", "Brecht Junior", "Albrecht", "Brcht", "100%_Real", "100xxReal")]
+    works = [Text(title="Unrelated"), Text(title="Other")]
+    session.add_all(
+        [
+            *names,
+            *works,
+            TextTitle(text_id=works[0].id, title="Müller"),
+            TextTitle(text_id=works[0].id, title="Kaleidoskop"),
+        ]
+    )
+    session.flush()
+    scope = [col(Person.id).in_([person.id for person in names])]
+    first, total = entity_page(Person, "Brecht", limit=2, offset=0, filters=scope)
+    second, _ = entity_page(Person, "Brecht", limit=10, offset=2, filters=scope)
+    assert [row.name for row in first] == ["Brecht", "Albrecht"]
+    assert second[0].name == "Brecht Junior"
+    assert total == (4 if session.get_bind().dialect.name == "postgresql" else 3)
+    assert [row.name for row in entity_page(Person, "100%_", limit=10, offset=0, filters=scope)[0]] == ["100%_Real"]
+    assert [row.name for row in entity_page(Person, "%", limit=10, offset=0, filters=scope)[0]] == ["100%_Real"]
+    assert [row.name for row in entity_page(Person, "_", limit=10, offset=0, filters=scope)[0]] == ["100%_Real"]
+    assert entity_page(Person, str(names[0].id), limit=10, offset=0, filters=scope)[0][0].id == names[0].id
+    assert entity_page(Text, "Mueller", limit=10, offset=0, filters=[col(Text.id).in_([w.id for w in works])])[0] == [
+        works[0]
+    ]
+    assert str(works[0].id) in _text_options(session, "Mueller", set())
+    assert str(works[0].id) not in _text_options(session, "Mueller", {works[0].id})
+    assert any(row["id"] == str(works[0].id) for row in search_entities("text", "Mueller"))
+    if session.get_bind().dialect.name == "postgresql":
+        assert str(works[0].id) in _text_options(session, "Kaleidoskp", set())
+
+
+def test_manual_pickers_use_normalization_and_postgres_typo_matching(search_db):
+    session, _, _, _, _, _, _ = search_db
+    people = [Person(name=name) for name in ("Brecht", "Goethe", "Müller", "Unrelated")]
+    production = Production(name="Brecht")
+    theatre = Organization(name="Brecht")
+    located = Organization(name="Different", address_locality="Müller")
+    session.add_all([*people, production, theatre, located])
+    session.flush()
+    assert people[1].id in {person.id for person in search_people(session, "Göthe")}
+    assert people[2].id in {person.id for person in search_people(session, "Mueller")}
+    assert search_people(session, "B") == []
+    assert search_productions(session, "B") == []
+    assert people[3].id not in {person.id for person in search_people(session, "Brecht")}
+    scope = [col(Organization.id).in_([theatre.id, located.id])]
+    assert entity_page(Organization, "Mueller", limit=10, offset=0, filters=scope)[0] == [located]
+    uifactory._fk_entities.clear()
+    uifactory._production_choices.clear()
+    if session.get_bind().dialect.name == "postgresql":
+        assert people[0].id in {person.id for person in search_people(session, "Brcht")}
+        assert production.id in {row.id for row, _ in search_productions(session, "Brcht")}
+        assert theatre.id in {
+            row.id for row in entity_page(Organization, "Brcht", limit=10, offset=0, filters=scope)[0]
+        }
+        assert people[0].id in {row.id for row in uifactory._fk_entities(Person, "name", "Brcht")}
+        assert str(production.id) in uifactory._production_choices("Brcht")
+    else:
+        assert people[0].id not in {person.id for person in search_people(session, "Brcht")}
+    uifactory._fk_entities.clear()
+    uifactory._production_choices.clear()
+
+
+def test_duplicate_discovery_adds_only_review_candidates_for_typos(search_db):
+    session, _, _, _, _, _, _ = search_db
+    names = [Person(name="Brecht"), Person(name="Brcht"), Person(name="Unrelated")]
+    session.add_all(names)
+    session.flush()
+    pairs = discover_duplicates("person", "Brecht")
+    if session.get_bind().dialect.name == "postgresql":
+        pair = next(pair for pair in pairs if pair["left"]["id"] == str(names[0].id))
+        assert pair["right"]["id"] == str(names[1].id)
+        assert pair["right"]["recommendation"] == "review"
+    else:
+        assert all(pair["right"]["id"] != str(names[1].id) for pair in pairs)
+
+
+def test_postgres_manual_typo_pool_is_bounded_after_filters(search_db):
+    session, _, *_ = search_db
+    if session.get_bind().dialect.name != "postgresql":
+        pytest.skip("SQLite does not expand typo candidates")
+    names = [Person(name=f"Brcht {index:03}") for index in range(220)]
+    exact = Person(name="Brecht")
+    session.add_all([*names, exact])
+    session.flush()
+    scope = [col(Person.id).in_([person.id for person in names] + [exact.id])]
+    first, total = entity_page(Person, "Brecht", limit=1, offset=0, filters=scope)
+    assert first[0].id == exact.id
+    assert total == 201
+    last, _ = entity_page(Person, "Brecht", limit=5, offset=198, filters=scope)
+    assert len(last) == 3
+    subset = [col(Person.id).in_([names[-1].id, exact.id])]
+    assert entity_page(Person, "Brecht", limit=10, offset=0, filters=subset)[1] == 2
+    assert entity_page(Person, "Br", limit=500, offset=0, filters=scope)[1] == 221
 
 
 @pytest.mark.parametrize(

@@ -30,8 +30,9 @@ from backend.entity_management import (
     list_entities_where,
     update_entity,
 )
-from backend.models import Organization, Person, Production, Source, Text, TextContribution, TextLineage
+from backend.models import Organization, Person, Production, Source, Text, TextContribution, TextLineage, TextTitle
 from backend.reconciliation import count_people_for_merge, search_people_for_merge, stable_digest
+from backend.search_normalization import configure_search, manual_search
 from backend.user_management import get_session
 from frontend.auth import principal
 from frontend.management.filters import SqlFilter, render_filter_section
@@ -46,16 +47,17 @@ ProductionChoice = tuple[str, str | None, dt.datetime | None]
 def _production_choices(query: str = "", *, ids: tuple[str, ...] = ()) -> dict[str, ProductionChoice]:
     if not ids and len(query.strip()) < 2:
         return {}
-    stmt = (
-        select(Production.id, Production.name, Organization.name, Production.premiere)
-        .outerjoin(Organization, col(Organization.id) == col(Production.organization_id))
-        .order_by(col(Production.premiere).desc().nulls_last(), col(Production.name), col(Production.id))
+    stmt = select(Production.id, Production.name, Organization.name, Production.premiere).outerjoin(
+        Organization, col(Organization.id) == col(Production.organization_id)
     )
     if ids:
         stmt = stmt.where(col(Production.id).in_([UUID(value) for value in ids]))
     else:
-        stmt = stmt.where(col(Production.name).icontains(query.strip(), autoescape=True)).limit(50)
+        match, rank = manual_search(Production, col(Production.name), query.strip())
+        stmt = stmt.where(match).order_by(rank).limit(50)
+    stmt = stmt.order_by(col(Production.premiere).desc().nulls_last(), col(Production.name), col(Production.id))
     with get_session() as session:
+        configure_search(session, query)
         return {
             str(identifier): (name, theatre, premiere) for identifier, name, theatre, premiere in session.exec(stmt)
         }
@@ -75,7 +77,15 @@ def _fk_entities(
     entities: dict[str, SQLModel] = {}
     with get_session() as session:
         if len(query) >= 2:
-            stmt = select(model_cls).where(column.icontains(query, autoescape=True)).order_by(column, primary_key)
+            match, rank = manual_search(
+                model_cls,
+                column,
+                query,
+                aliases=col(TextTitle.title) if model_cls is Text else None,
+                alias_id=col(TextTitle.text_id) if model_cls is Text else None,
+            )
+            configure_search(session, query)
+            stmt = select(model_cls).where(match).order_by(rank, column, primary_key)
             entities.update({_id_of(entity): entity for entity in session.exec(stmt.limit(50))})
         if ids:
             stmt = select(model_cls).where(primary_key.in_([UUID(value) for value in ids]))

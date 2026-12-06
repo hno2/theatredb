@@ -12,7 +12,7 @@ from sqlalchemy import select as sa_select
 from sqlalchemy.orm import InstrumentedAttribute, Load, Mapper, raiseload, selectinload
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import TableValuedAlias
-from sqlmodel import Session, SQLModel, col, func, or_, select
+from sqlmodel import Session, SQLModel, col, func, select
 from sqlmodel.sql.expression import Select, SelectOfScalar
 
 from backend.config import RECLASSIFIED_ROLE_ALIASES, canonical_role
@@ -21,6 +21,7 @@ from backend.date_precision import DatePrecision
 from backend.reconciliation import resolve_id
 from backend.scd2 import add_scd2_event
 from backend.search import SearchModel, configure_search, public_search_filters, public_search_rank
+from backend.search_normalization import manual_search
 from backend.seasons import season_entries
 from backend.taxonomy import production_card_tags, production_tags
 from backend.user_management import get_session
@@ -191,22 +192,20 @@ def _matching_entities[ModelT: SQLModel](
             entity_id = UUID(search)
         except ValueError:
             fields = (
-                [label, col(Organization.address_locality), col(Organization.address_country)]
+                (col(Organization.address_locality), col(Organization.address_country))
                 if model_cls is Organization
-                else [label]
+                else ()
             )
-            if model_cls is Production and production_context:
-                fields.extend(
-                    (col(Organization.name), col(Organization.address_locality), col(Organization.address_country))
-                )
-            conditions = [field.icontains(search, autoescape=True) for field in fields]
-            if model_cls is Text:
-                conditions.append(
-                    identifier.in_(
-                        select(TextTitle.text_id).where(col(TextTitle.title).icontains(search, autoescape=True))
-                    )
-                )
-            stmt = stmt.where(or_(*conditions))
+            match, rank = manual_search(
+                model_cls,
+                label,
+                search,
+                fields=fields,
+                aliases=col(TextTitle.title) if model_cls is Text else None,
+                alias_id=col(TextTitle.text_id) if model_cls is Text else None,
+                filters=filters,
+            )
+            return stmt.where(match).order_by(rank, label, identifier)
         else:
             stmt = stmt.where(identifier == entity_id)
     return stmt.order_by(label, identifier)
@@ -217,6 +216,7 @@ def list_matching_entities[ModelT: SQLModel](
 ) -> list[ModelT]:
     """Return all entities matching a directory search."""
     with get_session() as session:
+        configure_search(session, search)
         return list(session.exec(_matching_entities(model_cls, search, filters)).all())
 
 
@@ -236,6 +236,7 @@ def entity_page[ModelT: SQLModel](
     """Search and filter before pagination, with IDs as deterministic sort tie-breakers."""
     stmt = _matching_entities(model_cls, search, filters)
     with get_session() as session:
+        configure_search(session, search)
         total = session.exec(select(func.count()).select_from(stmt.order_by(None).subquery())).one()
         return list(session.exec(stmt.limit(limit).offset(offset)).all()), total
 

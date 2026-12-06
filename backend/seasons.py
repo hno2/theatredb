@@ -8,6 +8,7 @@ from sqlmodel import Session, col, select
 from backend.date_precision import DatePrecision, date_interval, intervals_overlap
 from backend.models import Organization, OrganizationSeason, Person, Production, SeasonPerson, SeasonProduction
 from backend.scd2 import add_scd2_event, add_scd2_events
+from backend.search_normalization import configure_search, manual_search
 
 
 def create_season(session: Session, organization_id: UUID, year: int, *, actor_id: str | None) -> None:
@@ -66,13 +67,11 @@ def search_people(session: Session, query: str) -> list[Person]:
     """Find a bounded set of existing people."""
     if len(query.strip()) < 2:
         return []
+    query = query.strip()
+    configure_search(session, query)
+    match, rank = manual_search(Person, col(Person.name), query)
     return list(
-        session.exec(
-            select(Person)
-            .where(col(Person.name).icontains(query.strip(), autoescape=True))
-            .order_by(col(Person.name), col(Person.id))
-            .limit(50)
-        ).all()
+        session.exec(select(Person).where(match).order_by(rank, col(Person.name), col(Person.id)).limit(50)).all()
     )
 
 
@@ -80,12 +79,15 @@ def search_productions(session: Session, query: str) -> list[tuple]:
     """Find productions across theatres, including co-productions."""
     if len(query.strip()) < 2:
         return []
+    query = query.strip()
+    configure_search(session, query)
+    match, rank = manual_search(Production, col(Production.name), query)
     return list(
         session.exec(
             select(Production, Organization.name)
             .outerjoin(Organization, col(Organization.id) == col(Production.organization_id))
-            .where(col(Production.name).icontains(query.strip(), autoescape=True))
-            .order_by(col(Production.name), col(Production.id))
+            .where(match)
+            .order_by(rank, col(Production.name), col(Production.id))
             .limit(50)
         ).all()
     )

@@ -232,3 +232,21 @@ This intentionally avoids immutable wrappers around the mutable `unaccent`
 dictionary. Changing normalization requires rebuilding its indexes in a migration.
 SQLite uses the same normalization with substring matching, without typo expansion.
 Import/reconciliation identity matching is unchanged. Semantic search is not included.
+
+Manual directory and picker searches use the same folding. PostgreSQL adds typo
+candidates for terms of at least four characters, except terms containing `%`,
+`_` or `/`; shorter terms use literal substring matching. Exact and substring
+matches precede at most 200 typo-only candidates, with stable pagination.
+Pickers remain limited to 50 results and require at least two characters where
+previously required. Duplicate discovery retains its existing evidence and
+similarity thresholds; import and automatic identity decisions are unchanged.
+
+Migration `0024` requires permission to install `pg_trgm` (or an administrator
+must install it beforehand). Its function does not use `unaccent` or a mutable
+dictionary: it lowercases, decomposes Unicode with NFKD, removes combining
+marks U+0300–U+036F, and folds `ß`/`ae`/`oe`/`ue`. Normalization changes require
+a new migration and rebuilt indexes; PostgreSQL or collation/Unicode upgrades
+that change folding likewise require reindexing all seven `ix_*_search_*`
+indexes. Existing rows are indexed during migration; PostgreSQL maintains
+the expression indexes on subsequent writes. Downgrade drops those indexes and
+the function, but leaves the potentially shared `pg_trgm` extension installed.

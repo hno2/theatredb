@@ -12,9 +12,11 @@ from alembic.script import ScriptDirectory
 from psycopg import sql
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.pool import NullPool
-from sqlmodel import create_engine
+from sqlmodel import col, create_engine, select
 
 from backend import db, user_management
+from backend.models import Person
+from backend.search_normalization import manual_search
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -115,6 +117,46 @@ def test_migrations_match_models(postgres) -> None:
     user_management.init_db()
     _assert_at_head_without_drift(postgres)
     assert db.main(["status"]) == 0
+
+
+def test_search_migration_indexes_existing_and_updated_names(postgres) -> None:
+    with postgres.begin() as connection:
+        config = user_management.alembic_config(connection)
+        command.upgrade(config, "0023")
+        connection.execute(text("INSERT INTO person (id, name, alt_names) VALUES (gen_random_uuid(), 'Brecht', '[]')"))
+        connection.execute(
+            text("""
+                INSERT INTO person (id, name, alt_names)
+                SELECT gen_random_uuid(), md5(i::text), '[]' FROM generate_series(1, 15000) AS i
+            """)
+        )
+        command.upgrade(config, "0024")
+        connection.execute(text("ANALYZE person"))
+        connection.execute(text("SET LOCAL pg_trgm.word_similarity_threshold = 0.4"))
+        plan = "\n".join(
+            row[0]
+            for row in connection.execute(text("EXPLAIN SELECT id FROM person WHERE search_fold(name) %> 'brcht'"))
+        )
+        assert "ix_person_search_name" in plan
+        match, _ = manual_search(Person, col(Person.name), "Brecht")
+        query = (
+            select(Person.id).where(match).compile(dialect=connection.dialect, compile_kwargs={"literal_binds": True})
+        )
+        manual_plan = "\n".join(row[0] for row in connection.exec_driver_sql("EXPLAIN " + str(query)))
+        assert "ix_person_search_name" in manual_plan
+        assert connection.execute(text("SELECT name FROM person WHERE search_fold(name) %> 'brcht'")).scalar_one() == (
+            "Brecht"
+        )
+        connection.execute(text("UPDATE person SET name = 'Müller' WHERE name = 'Brecht'"))
+        assert connection.execute(text("SELECT name FROM person WHERE search_fold(name) = 'muller'")).scalar_one() == (
+            "Müller"
+        )
+        command.downgrade(config, "0023")
+        assert connection.execute(text("SELECT to_regprocedure('search_fold(text)')")).scalar_one() is None
+        command.upgrade(config, "0024")
+        assert connection.execute(text("SELECT name FROM person WHERE search_fold(name) = 'muller'")).scalar_one() == (
+            "Müller"
+        )
 
 
 def test_performance_dates_migration_preserves_existing_productions(postgres) -> None:

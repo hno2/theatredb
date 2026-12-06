@@ -5,14 +5,14 @@ import shlex
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import and_, case, false, func, or_, text
+from sqlalchemy import and_, case, false, func, or_
 from sqlalchemy.orm import Mapped
 from sqlalchemy.sql.elements import ColumnElement
-from sqlmodel import Session, col, select
+from sqlmodel import col, select
 from sqlmodel.sql.expression import SelectOfScalar
 
 from backend.models import Organization, Person, Production, ProductionMembership, Text, TextContribution, TextTitle
-from backend.search_normalization import contains_search, fold_search
+from backend.search_normalization import configure_search, contains_search, fold_search  # ruff: ignore[unused-import]
 from backend.taxonomy import VOCABULARY, facet_filters
 
 type SearchModel = type[Organization | Production | Person | Text]
@@ -189,12 +189,6 @@ def _term_filter(model: SearchModel, term: str) -> ColumnElement[bool]:
             .union(select(Production.id).where(col(Production.organization_id).in_(theatres)))
         )
     return or_(*matches)
-
-
-def configure_search(session: Session, query: str) -> None:
-    """Keep typo thresholds transaction-local so pooled connections cannot leak settings."""
-    if query.strip() and session.get_bind().dialect.name == "postgresql":
-        session.connection().execute(text("SET LOCAL pg_trgm.word_similarity_threshold = 0.4"))
 
 
 def public_search_filters(model: SearchModel, query: str) -> list[ColumnElement[bool]]:
