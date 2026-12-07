@@ -2,7 +2,7 @@ import datetime as dt
 import json
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast, get_args, get_origin
 from uuid import UUID
 
@@ -28,6 +28,7 @@ from backend.entity_management import (
     linked_sources,
     list_entities,
     list_entities_where,
+    update_entities,
     update_entity,
 )
 from backend.models import Organization, Person, Production, Source, Text, TextContribution, TextLineage, TextTitle
@@ -35,7 +36,7 @@ from backend.reconciliation import count_people_for_merge, search_people_for_mer
 from backend.search_normalization import configure_search, manual_search
 from backend.user_management import get_session
 from frontend.auth import principal
-from frontend.management.filters import SqlFilter, render_filter_section
+from frontend.management.filters import SqlFilter, render_active_filters, render_filter_section
 from frontend.management.merge import render_merge_action
 from frontend.views.organization import web_url
 
@@ -233,7 +234,7 @@ def _build_fields(model_cls: type[SQLModel], *, field_overrides: dict | None = N
     return fields
 
 
-def _render_fk_select(field: _FieldUI, d: FormValue, *, form_key: str) -> FormValue:
+def _render_fk_select(field: _FieldUI, d: FormValue, *, form_key: str, accept_new: bool = True) -> FormValue:
     if field.fk_model is None:
         v = st.text_input(field.label, value="" if d is None else str(d))
         return v.strip() or None
@@ -274,7 +275,7 @@ def _render_fk_select(field: _FieldUI, d: FormValue, *, form_key: str) -> FormVa
         options=options,
         default=default_choice,
         max_selections=1,
-        accept_new_options=True,
+        accept_new_options=accept_new,
         key=f"{form_key}_fk_pick_{field.name}",
     )
 
@@ -400,7 +401,9 @@ def _render_text(field: _FieldUI, d: str | None, key: str) -> FormValue:
     return st.text_input(field.label, value="" if d is None else d, key=key).strip() or None
 
 
-def _render_field(field: _FieldUI, defaults: dict[str, Any], *, form_key: str, errors: dict[str, str]) -> FormValue:
+def _render_field(
+    field: _FieldUI, defaults: dict[str, Any], *, form_key: str, errors: dict[str, str], accept_new_fk: bool = True
+) -> FormValue:
     d = defaults.get(field.name)
     err = _field_error(errors, field.name)
     key = _field_key(form_key, field.name)
@@ -430,7 +433,7 @@ def _render_field(field: _FieldUI, defaults: dict[str, Any], *, form_key: str, e
         case "json":
             val = _render_json(field, d, key)
         case "fk_select":
-            val = _render_fk_select(field, d, form_key=form_key)
+            val = _render_fk_select(field, d, form_key=form_key, accept_new=accept_new_fk)
         case "choice":
             options = [None, *(field.options or [])]
             val = st.selectbox(
@@ -1244,13 +1247,13 @@ def _render_table(
     kind = model_cls.__name__.lower()
     epoch = st.session_state.get(f"table_epoch_{kind}", 0)
     key = f"table_{kind}_{epoch}_{stable_digest(df['id'].tolist())}"
-    url_selected = st.session_state.get(f"table_selected_{kind}", [])[:1]
+    url_selected = st.session_state.get(f"table_selected_{kind}", [])
     sel = st.dataframe(
         df_view,
         hide_index=True,
         key=key,
         on_select="rerun",
-        selection_mode="single-row",
+        selection_mode="multi-row",
         selection_default={
             "selection": {"rows": [index for index, value in enumerate(df.index) if value in url_selected]}
         },
@@ -1303,7 +1306,7 @@ def _render_edit_form(
 
 
 def _render_add_form(model_cls: type[SQLModel], fields: list[_FieldUI], actor: str | None) -> None:
-    st.subheader(":material/add_circle: Add")
+    st.subheader(":material/add_circle: Neu anlegen")
     add_form_key = f"add_{model_cls.__name__.lower()}"
     add_errors = _FormErrors.load(add_form_key)
     _render_fk_search_fields(fields, add_form_key)
@@ -1322,6 +1325,97 @@ def _render_add_form(model_cls: type[SQLModel], fields: list[_FieldUI], actor: s
                 st.session_state["_flash"] = "Added."
                 add_errors.clear(add_form_key)
                 _clear_form_widget_state(add_form_key, fields)
+            st.rerun()
+
+
+def _bulk_display_value(field: _FieldUI, value: object) -> object:
+    if field.fk_model is None or not value:
+        return value
+    entities = entities_by_ids(field.fk_model, {UUID(str(value))})
+    labels = (
+        field.fk_labels(entities)
+        if field.fk_labels
+        else {_id_of(entity): str(getattr(entity, field.fk_display)) for entity in entities}
+    )
+    return labels.get(str(value), str(value))
+
+
+def _bulk_field_summary(
+    fields: list[_FieldUI], rows: list[dict]
+) -> tuple[dict[str, Any], set[str], list[dict[str, str]]]:
+    defaults = {}
+    mixed = set()
+    summary = []
+    for field in fields:
+        values = [
+            _domain_date_input(row.get(field.name), row.get(f"{field.name}_precision"))
+            if field.kind == "domain_date"
+            else row.get(field.name)
+            for row in rows
+        ]
+        if all(value == values[0] for value in values):
+            defaults[field.name] = rows[0].get(field.name)
+            defaults[f"{field.name}_precision"] = rows[0].get(f"{field.name}_precision")
+            display = _bulk_display_value(field, values[0])
+            summary.append({"Feld": field.label, "Wert": str(display) if display is not None else "—"})
+        else:
+            mixed.add(field.name)
+            summary.append({"Feld": field.label, "Wert": "Mehrere"})
+    return defaults, mixed, summary
+
+
+def _render_bulk_edit_form(
+    model_cls: type[SQLModel], fields: list[_FieldUI], rows: list[dict], actor: str | None
+) -> None:
+    st.subheader(f"{len(rows)} Einträge gemeinsam bearbeiten")
+    st.caption("Nur gewählte Felder werden geändert. „Mehrere“ bedeutet unterschiedliche Werte.")
+    fields = [field for field in fields if field.name not in QUALITY_FIELDS and field.kind != "json"]
+    defaults, mixed, summary = _bulk_field_summary(fields, rows)
+    st.dataframe(summary, hide_index=True, alt="Gemeinsame und unterschiedliche Feldwerte der Auswahl")
+    key = f"bulk_{model_cls.__name__.lower()}_{stable_digest(sorted(str(row['id']) for row in rows))}"
+    labels = {field.name: field.label for field in fields}
+    selected = st.multiselect("Felder ändern", list(labels), format_func=labels.__getitem__, key=f"{key}_fields")
+    chosen = [field for field in fields if field.name in selected]
+    if not chosen:
+        return
+    errors = _FormErrors.load(key)
+    _render_fk_search_fields(chosen, key)
+    with st.form(key):
+        payload = {}
+        append_fields = set()
+        for field in chosen:
+            if field.name in mixed:
+                st.caption(f"{field.label}: Mehrere")
+            if field.kind in {"list_text", "multiselect"}:
+                mode = st.selectbox(f"{field.label}: Aktion", ["Ergänzen", "Ersetzen"], key=f"{key}_mode_{field.name}")
+                if mode == "Ergänzen":
+                    append_fields.add(field.name)
+            payload[field.name] = _render_field(
+                replace(field, label=f"{field.label} (Mehrere)" if field.name in mixed else field.label),
+                {} if field.name in append_fields else defaults,
+                form_key=key,
+                errors=errors.fields,
+                accept_new_fk=False,
+            )
+        st.caption("Ersetzen überschreibt das gewählte Feld bei allen Einträgen; leere Werte löschen es.")
+        if errors.global_error:
+            st.error(errors.global_error)
+        if st.form_submit_button("Änderungen auf alle anwenden", icon=":material/save:", type="primary"):
+            try:
+                update_entities(
+                    model_cls,
+                    entity_ids=[str(row["id"]) for row in rows],
+                    payload=payload,
+                    actor_id=actor,
+                    append_fields=append_fields,
+                )
+            except (ValueError, TypeError, SQLAlchemyError) as exc:
+                _FormErrors(*_extract_validation_errors(exc)).save(key)
+            else:
+                errors.clear(key)
+                _clear_choice_caches()
+                st.session_state["_flash"] = f"{len(rows)} Einträge gespeichert."
+                _clear_form_widget_state(key, chosen)
             st.rerun()
 
 
@@ -1431,7 +1525,7 @@ def _render_crud_page(model_cls: type[SQLModel], fields: list[_FieldUI]) -> pd.D
         type="search",
         live="500ms",
     ).strip()
-    filters, filter_values = render_filter_section(model_cls, fields, key=kind)
+    filters, filter_values, resets = render_filter_section(model_cls, fields, key=kind)
     page_key = f"crud_page_{kind}_{stable_digest([query, filter_values])}"
     page = st.session_state.get(page_key, 1)
     df, matches = _load_df(model_cls, query, page, filters)
@@ -1440,12 +1534,20 @@ def _render_crud_page(model_cls: type[SQLModel], fields: list[_FieldUI]) -> pd.D
         st.session_state[page_key] = pages
         st.rerun()
     _render_item_count(model_cls, count_entities(model_cls) if query or filters else matches)
-    if query or filters:
-        st.caption(f"{matches} Treffer")
+    active = dict(filter_values)
+    active_resets = dict(resets)
+    if query:
+        active["Suche"] = query
+        active_resets["Suche"] = {f"crud_search_{kind}": ""}
+    render_active_filters(active, active_resets, key=f"filter_{kind}", count=f"{matches} Treffer")
     if pages > 1:
         st.pagination(pages, key=page_key)
     if df.empty:
-        st.info("Keine Einträge gefunden.")
+        st.info(
+            "Keine passenden Einträge. Setze die Filter zurück oder wähle „Neu anlegen“."
+            if active
+            else "Noch keine Einträge erfasst. Mit „Neu anlegen“ kannst du den ersten Eintrag hinzufügen."
+        )
     return df
 
 
@@ -1453,7 +1555,9 @@ def _render_add_controls(model_cls: type[SQLModel], fields: list[_FieldUI], acto
     if not any(field.fk_model for field in fields):
         _render_add_form(model_cls, fields, actor)
         return
-    add = st.expander("Eintrag hinzufügen", key=f"crud_add_{model_cls.__name__.lower()}", on_change="rerun")
+    add = st.expander(
+        "Neu anlegen", icon=":material/add:", key=f"crud_add_{model_cls.__name__.lower()}", on_change="rerun"
+    )
     if add.open:
         with add:
             _render_add_form(model_cls, fields, actor)
@@ -1467,6 +1571,7 @@ def render_sqlmodel_crud(
     inline_relations: list[dict] | None = None,
     merge_kind: str | None = None,
     selected_callback: Callable[[dict], None] | None = None,
+    bulk_callback: Callable[[list[dict]], None] | None = None,
     tabbed_relations: bool = False,
     edit_tab_label: str = "Edit",
     leading_tabs: list[tuple[str, Callable[[dict], None], Callable[[UUID], int] | None]] | None = None,
@@ -1479,6 +1584,7 @@ def render_sqlmodel_crud(
         title: Optional title for the page. Defaults to the model class name.
         merge_kind: Enable native people/text table merges for this entity type.
         selected_callback: Render additional detail for the selected entity.
+        bulk_callback: Render additional editing for multiple selected entities.
         tabbed_relations: Put editing and each relation in lazy tabs with relation counts.
         edit_tab_label: Label for the edit tab.
         leading_tabs: Additional lazy tabs before relation tabs, optionally with count callbacks.
@@ -1535,4 +1641,6 @@ def render_sqlmodel_crud(
         st.caption(f"Select row to edit {model_cls.__name__}.")
         _render_add_controls(model_cls, fields, actor)
     else:
-        st.caption(f"{len(selected)} Datensätze für die Zusammenführung ausgewählt.")
+        _render_bulk_edit_form(model_cls, fields, selected, actor)
+        if bulk_callback:
+            bulk_callback(selected)

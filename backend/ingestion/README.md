@@ -24,10 +24,11 @@ Händel-Festspiele. Extras and Kunst + Vermittlung calendar entries are excluded
 Department labels become source tags; Digitaltheater and Gastspiel also have
 controlled profile tags.
 
-Credit duties use the central mapping in `backend/config.py`: voice types map to
-`singer`, Dirigent/Dirigentin and Musikalische Leitung to `conductor`, and named
-instruments to `musician`. Unknown character/job labels default to `other`, not
-`actor`, and retain their original title during import. Job words (Mitarbeit,
+Credit duties use the central mapping in `backend/config.py`: voice types
+(including Bariton/Baritone) map to `singer`, Dirigent/Dirigentin and Musikalische
+Leitung to `conductor`, and named instruments or bands to `musician`. Unknown
+character/job labels default to `other`, not `actor`, and retain their original
+title during import. Job words (Mitarbeit,
 Assistenz, Einstudierung, Konzept, Beratung, …) map to `other` explicitly. A
 production tagged with exactly one department in `DEPARTMENT_PERFORMER_TYPES`
 (Schauspiel → `actor`, Oper → `singer`, Ballett → `dancer`) types its

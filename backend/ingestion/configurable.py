@@ -101,7 +101,7 @@ class CreditRule(ConfigModel):
     url: FieldRule | None = None
     carry_role: bool = False
     infer_type: bool = True
-    default_type: NonEmptyText = "actor"
+    default_type: NonEmptyText = "other"
     actor_labels: list[str] = Field(default_factory=list)
     ensemble_names: NonEmptyText | None = None
 
@@ -355,6 +355,7 @@ class ConfigurableScraper:
             for row in tree.css(group.selector):
                 own_role, spacer = self._row_role(row, group, base)
                 if spacer:
+                    previous_role = ""
                     continue
                 if own_role is None:
                     previous_role = ""

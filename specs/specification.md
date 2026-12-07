@@ -36,6 +36,14 @@ administrative tools for imports, review, and data maintenance.
   is always selectable; editors can create further seasons even before adding
   entries. Productions may be removed from a season without deleting them.
 - Search and filter productions across the full dataset.
+- Management supports multiple selected records and a shared field overview:
+  matching values are shown directly, differing values as “Mehrere”. Only explicitly
+  chosen fields are saved, atomically for the whole selection. Lists can be appended
+  without duplicates or deliberately replaced; bulk foreign-key edits select existing
+  records only. JSON and protected assessment fields remain outside bulk editing.
+  Productions use detail tabs for editing, Profil & Inhalt, and Cast & Crew.
+  Bulk profile/content editing can add “Schauspiel” to every selected production
+  without removing existing tags, or replace only chosen facets.
 - Upload theatre production JSON. Conflict-free changes can be applied
   automatically; ambiguous matches wait for review.
 - Import Theapolis data incrementally. Existing conflicting values are kept,

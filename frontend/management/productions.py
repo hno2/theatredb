@@ -1,6 +1,7 @@
 from uuid import UUID
 
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.models import Organization, Person, Production, ProductionMembership, TagStatus, Text
 from backend.taxonomy import (
@@ -60,11 +61,83 @@ def _tag_editor(row: dict) -> None:
                         st.rerun()
 
 
+def _apply_bulk_tag_changes(
+    ids: list[UUID],
+    options: dict[str, list[tuple[str, str]]],
+    modes: dict[str, str],
+    changes: dict[str, set[str]],
+    actor_id: str | None,
+) -> None:
+    with get_session() as session:
+        for identifier in ids:
+            if session.get(Production, identifier) is None:
+                raise ValueError("Eine ausgewählte Produktion existiert nicht mehr.")
+            codes = {
+                item["code"] for item in production_tags(session, identifier) if item["status"] == TagStatus.PUBLISHED
+            }
+            for facet, selected in changes.items():
+                if modes[facet] == "Ersetzen":
+                    codes.difference_update(code for code, _ in options[facet])
+                codes.update(selected)
+            set_production_tags(session, identifier, codes, actor_id)
+        session.commit()
+
+
+def _bulk_tag_editor(rows: list[dict]) -> None:
+    ids = [UUID(str(row["id"])) for row in rows]
+    with get_session() as session:
+        options = facet_options(session)
+        published = [
+            {item["code"] for item in production_tags(session, identifier) if item["status"] == TagStatus.PUBLISHED}
+            for identifier in ids
+        ]
+    key = "production_bulk_tags_" + "_".join(sorted(map(str, ids)))
+    with st.expander("Profil & Inhalt", expanded=True, icon=":material/sell:"):
+        st.caption("Ergänzen erhält vorhandene Merkmale. Ersetzen betrifft nur ausdrücklich gewählte Facetten.")
+        changed = st.multiselect(
+            "Facetten ändern", list(options), format_func=lambda facet: FACETS[facet][1], key=f"{key}_facets"
+        )
+        with st.form(key):
+            changes = {}
+            modes = {}
+            for facet in changed:
+                labels = dict(options[facet])
+                values = [codes & labels.keys() for codes in published]
+                common = values[0] if all(value == values[0] for value in values) else None
+                label = f"{LAYER_LABELS[FACETS[facet][0]]}: {FACETS[facet][1]}"
+                if common is None:
+                    st.caption(f"{label}: Mehrere")
+                else:
+                    st.caption(f"{label}: {', '.join(labels[code] for code in labels if code in common) or '—'}")
+                modes[facet] = st.selectbox(
+                    f"{FACETS[facet][1]}: Aktion", ["Ergänzen", "Ersetzen"], key=f"{key}_{facet}_mode"
+                )
+                changes[facet] = set(
+                    st.multiselect(
+                        label,
+                        list(labels),
+                        default=[code for code in labels if code in (common or set())],
+                        format_func=labels.__getitem__,
+                        key=f"{key}_{facet}",
+                    )
+                )
+            if st.form_submit_button("Merkmale auf alle anwenden", disabled=not changed, icon=":material/save:"):
+                try:
+                    _apply_bulk_tag_changes(ids, options, modes, changes, _actor_id())
+                except (ValueError, SQLAlchemyError) as exc:
+                    st.error(f"Merkmale konnten nicht gespeichert werden: {exc}")
+                else:
+                    st.session_state["_flash"] = f"Merkmale für {len(ids)} Produktionen gespeichert."
+                    st.rerun()
+
+
 def main() -> None:
     """Render performance management page."""
     render_sqlmodel_crud(
         model_cls=Production,
-        selected_callback=_tag_editor,
+        tabbed_relations=True,
+        leading_tabs=[("Profil & Inhalt", _tag_editor, None)],
+        bulk_callback=_bulk_tag_editor,
         field_overrides={
             "organization_id": {
                 "kind": "fk_select",

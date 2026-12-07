@@ -7,13 +7,20 @@ from frontend.public_data import catalog_page
 from frontend.views.helpers import entity_link, theatre_city
 from frontend.views.mentions import render_description
 from frontend.views.organization import render_production_card
-from frontend.views.settings import verified_only
+from frontend.views.settings import VERIFIED_ONLY, verified_only
 
 PAGE_SIZE = 12
 
 
 def _sync_page(source: str, target: str) -> None:
     st.session_state[target] = st.session_state[source]
+
+
+def _reset_search(key: str, *, clear_verified: bool = False) -> None:
+    st.session_state[key] = ""
+    if clear_verified:
+        st.session_state[VERIFIED_ONLY] = False
+        st.query_params[VERIFIED_ONLY] = "0"
 
 
 def render_pagination(page: int, pages: int, page_key: str, position: str) -> None:
@@ -46,6 +53,14 @@ def render_discovery(initial_kind: str = "organization") -> None:
         type="search",
         live="500ms",
     ).strip()
+    if query:
+        st.button(
+            "Suche und Theaterfilter zurücksetzen" if kind == "organization" else "Suche zurücksetzen",
+            key=f"discovery_reset_{kind}",
+            on_click=_reset_search,
+            kwargs={"clear_verified": kind == "organization"},
+            args=(f"discovery_search_{kind}",),
+        )
     only_verified = kind == "organization" and verified_only()
     page_key = f"discovery_page_{kind}_{only_verified}_{query}"
     page = st.session_state.get(page_key, 1)

@@ -35,6 +35,7 @@ production:
 credits:
   - selector: div.cast__item
     infer_type: false
+    default_type: actor
     name:
       selector: .cast__name
       strip: '\*'

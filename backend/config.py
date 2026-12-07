@@ -36,7 +36,7 @@ ROLE_CONFIG: dict[str, tuple[str, tuple[str, ...], str | None]] = {
     "choreographer": (
         "Choreografie",
         ("choreografie", "choreographie", "coreographer", "choreografie / direktion"),
-        r"Choreograph|Tanz",
+        r"Choreogra(?:ph|f)|Tanz",
     ),
     "dramaturg": ("Dramaturgie", ("dramaturgie",), r"Dramaturgi"),
     "light_designer": ("Licht", ("licht", "lichtdesign", "lichtgestaltung", "lighting_designer"), r"Licht"),
@@ -63,6 +63,14 @@ ROLE_CONFIG: dict[str, tuple[str, tuple[str, ...], str | None]] = {
             "darsteller",
             "darstellerin",
             "cast",
+            "von und mit",
+            "von & mit",
+            "sprecher",
+            "sprecherin",
+            "von und mit",
+            "von & mit",
+            "sprecher",
+            "sprecherin",
         ),
         None,
     ),
@@ -74,12 +82,68 @@ ROLE_CONFIG: dict[str, tuple[str, tuple[str, ...], str | None]] = {
             "gesang (weibliche solopartien)",
             "gesang (diverse solopartien)",
             "sopran",
+            "mezzosopran",
+            "alt",
+            "tenor",
+            "tenorsolo",
+            "bariton",
+            "baritone",
+            "bass",
+            "chor",
+            "rap",
         ),
-        None,
+        r"\b(?:Sopran|Mezzosopran|Tenor|Bariton|Gesang|Rap)\b",
+    ),
+    "musician": (
+        "Instrumentalmusik",
+        (
+            "klavier",
+            "piano",
+            "flügel",
+            "violine",
+            "viola",
+            "horn",
+            "saxophon",
+            "violoncello",
+            "cello",
+            "kontrabass",
+            "schlagzeug",
+            "drums",
+            "klarinette",
+            "karinette",
+            "fagott",
+            "trompete",
+            "flügelhorn",
+            "akustikgitarre",
+            "gitarre",
+            "oboe",
+            "flöte",
+            "querflöte",
+            "blockflöte",
+            "akkordeon",
+            "akkordion",
+            "laute",
+            "chitarrone",
+            "posaune",
+            "percussion",
+            "continuo",
+            "konzertmeister",
+            "band",
+        ),
+        (
+            r"\b(?:Klavier|Piano|Flügel|Violine|Viola|Horn|(?:Alt|Bariton)?saxophon|Violoncello|Cello|"
+            r"Kontrabass|E-Bass|Synthie-Bass|Schlagzeug|Drums|Klarinette|Karinette|Fagott|Trompete|"
+            r"Flügelhorn|(?:Akustik)?gitarre|Oboe|(?:Quer|Block)?flöte|Akkord(?:e|i)on|Laute|Chitarrone|"
+            r"Posaune|Percussion|Continuo|Konzertmeister|Keys|Musiker(?::?innen)?)\b"
+        ),
     ),
     "dancer": ("Tanz", ("tanz (weibliche rollen)", "tanz (männliche rollen)"), None),
     "puppeteer": ("Puppenspiel / Figurentheater", ("puppenspiel / figurentheater",), None),
-    "conductor": ("Dirigat / Musikalische Leitung", ("dirigat / musikalische leitung",), None),
+    "conductor": (
+        "Dirigat / Musikalische Leitung",
+        ("dirigat / musikalische leitung", "dirigent", "dirigentin", "dirigat", "musikalische leitung"),
+        r"\bDirigent(?:in)?\b|\bDirigat\b|Musikalische Leitung",
+    ),
     "choir_director": ("Chorleitung", ("chorleitung",), None),
     "sound_designer": ("Sounddesign", ("sounddesign",), None),
     "assistant_director": (
@@ -88,7 +152,15 @@ ROLE_CONFIG: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         None,
     ),
     "directing_leadership": ("Leitung Schauspielregie", ("leitung schauspielregie",), None),
-    "other": ("Weitere Mitwirkung", (), None),
+    "other": (
+        "Weitere Mitwirkung",
+        (),
+        (
+            r"Mitarbeit|Assistenz|Einstudierung|Konzept|Szenarium|Design|Korrepetition|uchtung|Techni|Manager|"
+            r"Moderat|Inspizienz|Souffl|Beratung|Coach|choach|Outside Eye|Director|Songwriting|Animation|"
+            r"Gesamtleitung|^Leitung$"
+        ),
+    ),
 }
 ROLE_LABELS = {role: label for role, (label, _, _) in ROLE_CONFIG.items()}
 PRESERVED_CREDIT_LABELS = {
@@ -99,12 +171,13 @@ PRESERVED_CREDIT_LABELS = {
     "assistenz musiktheaterregie": "Assistenz Musiktheaterregie",
     "leitung schauspielregie": "Leitung Schauspielregie",
 }
-PERFORMER_ROLES = frozenset({"actor", "singer", "dancer", "puppeteer"})
+PERFORMER_ROLES = frozenset({"actor", "singer", "musician", "dancer", "puppeteer"})
 UNMAPPED_CREDIT_TITLES = frozenset({"performance", "sonstige musiktheater"})
 RECLASSIFIED_ROLE_ALIASES = frozenset(
     alias
     for role in (
         "singer",
+        "musician",
         "dancer",
         "puppeteer",
         "conductor",
@@ -146,6 +219,10 @@ ROLE_ALIASES = {alias.casefold(): role for role, (_, aliases, _) in ROLE_CONFIG.
 ROLE_TYPE_PATTERNS = [
     (re.compile(pattern, re.IGNORECASE), role) for role, (_, _, pattern) in ROLE_CONFIG.items() if pattern
 ]
+# Specific music duties must precede broad text matches such as "Musik".
+ROLE_TYPE_PATTERNS.sort(
+    key=lambda entry: {"conductor": 0, "choir_director": 1, "singer": 2, "musician": 3}.get(entry[1], 4)
+)
 CREDIT_ROLES = frozenset(ROLE_CONFIG) - {"other"}
 # Credit-table labels that describe a production rather than a person.
 NON_CREDIT_LABELS = frozenset({"uraufführung", "deutschsprachige erstaufführung", "deutsche erstaufführung"})

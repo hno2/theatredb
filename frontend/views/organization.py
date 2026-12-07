@@ -27,7 +27,6 @@ from frontend.management.filters import (
     render_active_filters,
     render_form_filter_colors,
     render_sort,
-    reset_filters,
 )
 from frontend.public_data import public_cache, public_facet_options
 from frontend.views.helpers import (
@@ -554,7 +553,7 @@ def filter_and_sort_productions(
     productions: list[dict],
     scope_id: str,
     *,
-    empty_message: str = "Keine Produktionen für diese Suche und Filter gefunden.",
+    empty_message: str = "Keine Produktionen gefunden. Setze die Filter zurück oder ändere die Suche.",
     theatre_profile: bool = False,
 ) -> tuple[list[dict], str]:
     """Render the shared production filters and return ordered results and a pagination key."""
@@ -648,19 +647,6 @@ def filter_and_sort_productions(
             )
             if value
         }
-        st.button(
-            "Filter zurücksetzen",
-            key=f"production_filters_{scope_id}__reset",
-            disabled=not active and not search,
-            icon=":material/clear:",
-            on_click=reset_filters,
-            args=(
-                {
-                    **{key: "" if label == "Person" else [] for label, key in keys.items()},
-                    f"production_search_{scope_id}": "",
-                },
-            ),
-        )
     with toolbar:
         sort_by, descending = render_sort(
             THEATRE_PRODUCTION_SORTS, key=f"production_order_{scope_id}", label_visibility="collapsed"
@@ -673,8 +659,16 @@ def filter_and_sort_productions(
     ordered = [row for _, row in dated] + sorted(undated, key=lambda row: row["name"].casefold())
     if sort_by == "name":
         ordered.sort(key=lambda row: row["name"].casefold(), reverse=descending)
-    render_active_filters(active)
-    st.caption(f"{len(matching)} von {len(productions)} Produktionen")
+    resets = {label: {keys[label]: "" if label == "Person" else []} for label in active}
+    if search:
+        active["Suche"] = search
+        resets["Suche"] = {f"production_search_{scope_id}": ""}
+    render_active_filters(
+        active,
+        resets,
+        key=f"production_filters_{scope_id}",
+        count=f"{len(matching)} von {len(productions)} Produktionen",
+    )
     if not matching:
         st.info(empty_message)
     page_key = (

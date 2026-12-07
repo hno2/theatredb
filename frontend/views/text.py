@@ -17,7 +17,7 @@ from backend.texts import inherited_text_authors
 from backend.user_management import get_session
 from frontend.i18n import gettext_text as _
 from frontend.i18n import localized_field
-from frontend.management.filters import filter_panel, render_active_filters, render_sort, reset_filters
+from frontend.management.filters import filter_panel, render_active_filters, render_sort
 from frontend.public_data import public_cache
 from frontend.views.helpers import (
     entity_anchor,
@@ -244,23 +244,22 @@ def _render_staging_browser(rows: list[dict], text_id: str, text_title: str = ""
                 _("City"), sorted({row["city"] for row in rows if row["city"]}), key=keys[_("City")]
             )
         active = {
-            label: value for label, value in zip(keys, (statuses, selected_theatres, cities), strict=True) if value
+            label: (
+                [_(STATUS[value][1]) for value in selected]
+                if label == _("Premiere status")
+                else [theatres[value] for value in selected]
+                if label == _("Theatres")
+                else selected
+            )
+            for label, selected in zip(keys, (statuses, selected_theatres, cities), strict=True)
+            if selected
         }
-        st.button(
-            _("Reset filters"),
-            key=f"{prefix}_reset",
-            disabled=not active,
-            icon=":material/clear:",
-            on_click=reset_filters,
-            args=({key: [] for key in keys.values()},),
-        )
     with toolbar:
         sort_by, descending = render_sort(
             THEATRE_PRODUCTION_SORTS,
             key=f"{prefix}_sort",
             label_visibility="collapsed",
         )
-    render_active_filters(active)
     matching = [
         row
         for row in rows
@@ -279,7 +278,13 @@ def _render_staging_browser(rows: list[dict], text_id: str, text_title: str = ""
         st.session_state[limit_key] = STAGING_PAGE_SIZE
         st.session_state[f"{prefix}_hover_location"] = None
     limit = st.session_state[limit_key]
-    st.caption(_("Showing {shown} of {total} productions").format(shown=min(limit, len(ordered)), total=len(ordered)))
+    resets = {label: {keys[label]: []} for label in active}
+    render_active_filters(
+        active,
+        resets,
+        key=prefix,
+        count=_("Showing {shown} of {total} productions").format(shown=min(limit, len(ordered)), total=len(ordered)),
+    )
     highlighted = staging_hover(ordered[:limit], key=f"{prefix}_hover")
     grid = st.grid(2, min_column_width=300, gap="large")
     with grid.cell():

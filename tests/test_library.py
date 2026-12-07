@@ -548,7 +548,7 @@ def test_diary_keeps_repeat_visits_and_opinions_and_filters_map(app_db, monkeypa
     assert len(maps[-1]) == 2
     assert not any(heading.value == "Ohne Datum" for heading in app.subheader)
     assert not any(item.value == "Private review" for item in app.text)
-    app.button(key="diary_reset").click().run()
+    app.button(key="diary_filters__reset").click().run()
     app.text_input(key="diary_search").input("Opinion only").run()
     assert not app.exception
     assert maps[-1] == []

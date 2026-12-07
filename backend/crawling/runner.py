@@ -387,6 +387,42 @@ async def _heartbeat(run_id: uuid.UUID) -> None:
         checkpoint(run_id)
 
 
+def _include_schedule_withdrawals(records: list[dict], source_id: uuid.UUID, organization_id: uuid.UUID) -> list[dict]:
+    schedules = [record["schedule"] for record in records if record.get("schedule") is not None]
+    if not schedules:
+        return records
+    coverage = schedules[0]["covered_months"]
+    if any(schedule["covered_months"] != coverage for schedule in schedules):
+        raise ValueError("Inconsistent full-crawl schedule coverage")
+    known = {canonical_url(record["url"]) for record in records}
+    result = list(records)
+    with get_session() as session:
+        for previous in session.exec(
+            select(SourceRecord)
+            .join(Production, col(Production.id) == col(SourceRecord.entity_id))
+            .where(
+                SourceRecord.source_id == source_id,
+                SourceRecord.entity_type == EntityType.PRODUCTION,
+                Production.organization_id == organization_id,
+            )
+        ):
+            incoming = previous.payload.get("incoming") or {}
+            if (
+                previous.record_key not in known
+                and previous.payload.get("schedule")
+                and any(date[:7] in coverage for date in incoming.get("performance_dates", []))
+            ):
+                result.append(
+                    {
+                        "title": incoming["name"],
+                        "url": previous.record_key,
+                        "performance_dates": [],
+                        "schedule": {"covered_months": coverage, "events": []},
+                    }
+                )
+    return records if len(result) == len(records) else validate_records(result)
+
+
 async def _collect_submit(run: CrawlRun, heartbeat: asyncio.Task) -> None:
     definition = DEFINITION.validate_python(run.definition)
     config = definition.config if isinstance(definition, TheatreCrawl) else definition

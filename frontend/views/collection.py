@@ -10,7 +10,7 @@ from backend.models import Production, Text
 from backend.search import SearchError, parse_search
 from backend.user_management import get_session
 from frontend.auth import Principal, login_button, principal
-from frontend.management.filters import filter_panel, render_active_filters, reset_filters
+from frontend.management.filters import filter_panel, render_active_filters
 from frontend.public_data import catalog_page
 from frontend.views.helpers import entity_anchor, theatre_label
 from frontend.views.organization import production_card_heading, render_production_card_content
@@ -157,7 +157,6 @@ if wish_tab.open:
 
 if diary_tab.open:
     with diary_tab:
-        defaults = {"diary_search": "", "diary_kind": [], "diary_theatre": [], "diary_year": [], "diary_rated": False}
         with filter_panel("diary_filters", 5) as grid:
             with grid.cell():
                 search = st.text_input("Suche", type="search", live="500ms", key="diary_search").strip().casefold()
@@ -175,7 +174,6 @@ if diary_tab.open:
                 )
             with grid.cell():
                 rated = st.checkbox("Nur mit Bewertung / Rezension", key="diary_rated")
-            st.button("Filter zurücksetzen", key="diary_reset", on_click=reset_filters, args=(defaults,))
         active = {
             label: value
             for label, value in [
@@ -187,7 +185,13 @@ if diary_tab.open:
             ]
             if value
         }
-        render_active_filters(active)
+        resets = {
+            "Suche": {"diary_search": ""},
+            "Eintrag": {"diary_kind": []},
+            "Theater": {"diary_theatre": []},
+            "Jahr": {"diary_year": []},
+            "Bewertung": {"diary_rated": False},
+        }
 
         def matches(entry: dict, label: str) -> bool:
             """Match the shared diary filters without treating undated visits as dated."""
@@ -209,7 +213,12 @@ if diary_tab.open:
             and (not years or (visit.visited_on and visit.visited_on.year in years))
         ]
         unrouted = [entry for entry in opinions if not years and matches(entry, "Nur Bewertung")]
-        st.caption(f"{len(shown) + len(unrouted)} von {len(visits) + len(opinions)} Einträgen")
+        render_active_filters(
+            active,
+            resets,
+            key="diary_filters",
+            count=f"{len(shown) + len(unrouted)} von {len(visits) + len(opinions)} Einträgen",
+        )
         if not shown and not unrouted:
             st.caption(
                 "Keine Einträge für diese Filter. Filter zurücksetzen oder oben Lektüre / Theaterbesuch hinzufügen."

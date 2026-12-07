@@ -50,7 +50,12 @@ VOCABULARY: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "Spiel mit Puppen, Figuren oder Objekten.",
         ("Figuren-/Puppen-/Objekttheater", "Puppentheater", "Figurentheater", "Objekttheater"),
     ),
-    ("form.konzert", "Konzert & Oratorium", "Konzertante Musik ohne szenische Handlung.", ("Konzert/Oratorium",)),
+    (
+        "form.konzert",
+        "Konzert & Oratorium",
+        "Konzertante Musik ohne szenische Handlung.",
+        ("Konzert/Oratorium", "Konzert"),
+    ),
     ("form.lesung", "Lesung", "Vortrag eines Textes ohne vollständige Inszenierung.", ("Lesung",)),
     (
         "premiere.ua",
@@ -88,16 +93,28 @@ VOCABULARY: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("practice.immersiv", "Immersiv", "Publikum bewegt sich in einer begehbaren Spielwelt.", ()),
     ("practice.ortsspezifisch", "Ortsspezifisch", "Für einen bestimmten Ort außerhalb der Bühne entwickelt.", ()),
     (
+        "practice.digital",
+        "Digitaltheater",
+        "Theater mit digitalen und virtuellen Ausdrucksformen.",
+        ("Digitaltheater",),
+    ),
+    (
         "audience.jung",
         "Kinder & Jugendliche",
         "Richtet sich an ein junges Publikum.",
-        ("Kinder- und Jugendtheater", "Kindertheater", "Jugendtheater"),
+        ("Kinder- und Jugendtheater", "Kindertheater", "Jugendtheater", "Junges Staatstheater"),
     ),
     (
         "context.frei",
         "Freie Szene",
         "Produziert außerhalb fester Stadt- und Staatstheater.",
         ("Freie Darstellende Künste",),
+    ),
+    (
+        "context.gastspiel",
+        "Gastspiel",
+        "Gastproduktion im Programm des einladenden Theaters.",
+        ("Gastspiel", "Gastspiele"),
     ),
     ("theme.familie", "Familie & Generationen", "Eltern, Kinder, Erbe und Konflikte zwischen Generationen.", ()),
     ("theme.liebe", "Liebe & Beziehungen", "Liebe, Begehren, Ehe, Trennung und Freundschaft.", ()),

@@ -44,16 +44,24 @@ pages.
     translators.
   - `inLanguage` comes from the text languages, without `mul`.
   - `genre` comes from the text genre (play→`sprechtheater`, opera→`oper`,
-    musical→`musical`) and from tags that match the ORIF genre list.
+    musical→`musical`) and from tags that match the ORIF genre list
+    (`Schauspiel` maps to `sprechtheater`).
   - `productionType` comes from the premiere tags UA, DEA/DSE, ÖEA/SEA, and EA.
+  - `Junges Staatstheater` maps to `audience.audienceType: "Kinder und Jugendliche"`;
+    that audience type imports back to the same tag.
 - Credits:
-  - Performers (including singers and dancers) and credits with a character
+  - Performers (including singers, instrumental musicians and dancers) and credits with a character
     become event `performer` entries.
   - All other memberships become `creator` roles with the German role label.
 - Event:
   - Each timed performance becomes an event; a matching timed premiere is
     exported once with `eventType: ["Premiere"]`. Events include `duration`,
     `url`, and the theatre as `location`.
+  - A `Gastspiel` tag adds `GuestPerformance` to every event's `eventType`.
+  - Only active dates are stored, so all exported events are scheduled;
+    cancelled and rescheduled source events stay crawl evidence (staged
+    `schedule.events` uses ORIF names: `identifier`, `start_date`,
+    `event_status`, `previous_start_date`) and are not exported.
   - ORIF requires a date-time, so performances and premieres with only a date
     are stored but omitted rather than assigned a fictitious time.
   - Stored dates and times are local wall time; timed events are exported with
@@ -68,19 +76,23 @@ converted to staged records before validation:
   URL rejects the whole file.
 - Event identifiers and event-specific metadata are not retained; export uses
   identifiers derived from the production and local performance time.
-- The `Premiere` event provides `premiere` and `duration`.
-- Every event's `startDate` is added to `performance_dates`. Offsets are
+- An active `Premiere` event provides `premiere` and `duration`; cancelled or
+  postponed premieres do not set a premiere date.
+- Every event's `startDate` is added to `performance_dates`, except events with
+  `eventStatus` `EventCancelled` or `EventPostponed`. Offsets are
   converted to Europe/Berlin local time; repeat imports add dates without
   removing existing ones.
 - Performers from all events and creators become memberships. Organization
   agents are skipped.
 - The first `isBasedOn` or `workPerformed` work becomes `text`.
-- `genre` and `productionType` become tags.
+- `genre` and `productionType` become tags; a `GuestPerformance` event adds the
+  `Gastspiel` tag.
 
 ## Not mapped
 
 - ORIF fields with no TheatreDB equivalent are never filled:
-  - event `offers`, `eventStatus`, `subEvent`, and `superEvent`
+  - event `offers`, `subEvent`, `superEvent`, and `previousStartDate`;
+    `eventStatus` is read on import to exclude inactive dates
   - images, videos, `logo`
   - accessibility fields, `contentWarning`, `funder`, `sponsor`, `creditText`
   - `dateModified`

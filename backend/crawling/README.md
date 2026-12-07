@@ -65,6 +65,25 @@ validated before a run; relationship fields need a dedicated adapter. Respect
 source permissions and robots policies. Artifacts are stored under
 `data/crawls/` locally and in the `crawl-data` Docker volume.
 
+### Daily Karlsruhe refresh
+
+Save the current bundled `karlsruhe` YAML as an enabled theatre crawler for
+Badisches Staatstheater Karlsruhe. Existing saved definitions are frozen copies:
+reselect/re-save the bundled config once when upgrading from the old
+Schauspiel-only definition.
+
+Restart the crawl worker after deploying this change. Its Procrastinate periodic
+task queues enabled Karlsruhe adapters daily at **05:00 UTC**, with full programme
+and calendar coverage and without biography downloads. The worker must stay
+running. A source lock and the existing active-run constraint prevent overlapping
+crawls; a full run already queued that UTC day suppresses another daily run.
+Disabled sources and other adapters are not scheduled. Daily jobs use the same
+HTTP cache, atomic import, review cases and audited writes as manual runs.
+No separate cron service or external automation is needed.
+
+The [ingestion guide](../ingestion/README.md#karlsruhe-season-programme-and-performances)
+documents cancellation/change evidence, season entries and date replacement.
+
 ## Test
 
 ```bash

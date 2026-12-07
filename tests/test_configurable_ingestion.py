@@ -254,21 +254,22 @@ def test_venue_role_overrides_still_take_precedence() -> None:
         "<tr><td> \n </td><td><br></td></tr>",
     ],
 )
-def test_blank_credit_spacers_preserve_continuation_roles(spacer: str) -> None:
+def test_blank_credit_spacers_reset_continuation_roles(spacer: str) -> None:
     scraper = ConfigurableScraper(load_config("karlsruhe"))
     html = KARLSRUHE_HTML.replace(
         '<tr><th></th><td><a href="ensemble/id/2/">Second Actor</a></td></tr>',
         spacer + '<tr><th></th><td><a href="ensemble/id/2/">Second Actor</a></td></tr>',
     )
-    expected = scraper.parse_page(KARLSRUHE_HTML, KARLSRUHE_URL, "production")
-    assert scraper.parse_page(html, KARLSRUHE_URL, "production") == expected
+    member = scraper.parse_page(html, KARLSRUHE_URL, "production")["memberships"][1]
+    assert not member["role_name"]
+    assert member["type"] == "other"
     html = KARLSRUHE_HTML.replace(
         "<tr><th>Bühne</th><td>Example Designer</td></tr>",
         spacer + "<tr><th></th><td>Example Designer</td></tr>",
     )
     members = scraper.parse_page(html, KARLSRUHE_URL, "production")["memberships"]
-    assert members[3]["role_name"] == "Regie"
-    assert members[3]["type"] == "director"
+    assert not members[3]["role_name"]
+    assert members[3]["type"] == "other"
 
 
 def test_credit_row_without_person_uses_role_as_name() -> None:

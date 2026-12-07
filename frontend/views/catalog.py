@@ -23,7 +23,7 @@ from backend.models import Organization, Person, Production, Text
 from backend.search import SearchError, parse_search
 from backend.taxonomy import FACETS, LAYER_LABELS
 from frontend.i18n import gettext_text
-from frontend.management.filters import field_value_options, render_filter_section, render_sort
+from frontend.management.filters import field_value_options, render_active_filters, render_filter_section, render_sort
 from frontend.management.uifactory import _FieldUI
 from frontend.public_data import (
     catalog_page,
@@ -371,11 +371,28 @@ def _viewport_filter(viewport: dict | None) -> list:
     return [latitude, longitude.between(west, east) if west <= east else (longitude >= west) | (longitude <= east)]
 
 
-@st.fragment
+def _render_theatre_filters(query: str, values: dict, resets: dict, only_verified: bool, total: int) -> None:
+    active = dict(values)
+    active_resets = dict(resets)
+    if query:
+        active["Suche"] = query
+        active_resets["Suche"] = {"q": ""}
+    if only_verified:
+        active["Nur geprüfte Theater"] = True
+        active_resets["Nur geprüfte Theater"] = {"verified_only": False}
+    render_active_filters(
+        active,
+        active_resets,
+        key="filter_organization",
+        count=f"{total:,} Treffer".replace(",", "."),
+    )
+
+
 def _theatre_results(
     query: str,
     filters: Sequence[ColumnElement[bool]],
     values: dict,
+    resets: dict,
     only_verified: bool,
     sort_by: Literal["name", "premiere"],
     descending: bool,
@@ -395,7 +412,7 @@ def _theatre_results(
     ]
     page_key = f"catalog_organization_page_{hash((query, repr(values), only_verified, sort_by, descending, bbox))}"
     page = st.session_state.get(page_key, 1)
-    entries, total = catalog_page(
+    entries, visible_total = catalog_page(
         Organization,
         query,
         page_filters,
@@ -404,10 +421,20 @@ def _theatre_results(
         sort_by=sort_by,
         descending=descending,
     )
-    pages = max(1, ceil(total / PAGE_SIZE))
+    total = visible_total
+    if not viewport:
+        _, total = catalog_page(
+            Organization,
+            query,
+            filters,
+            limit=1,
+            sort_by=sort_by,
+            descending=descending,
+        )
+    pages = max(1, ceil(visible_total / PAGE_SIZE))
     if page > pages:
         page = pages
-        entries, _ = catalog_page(
+        entries, visible_total = catalog_page(
             Organization,
             query,
             page_filters,
@@ -416,7 +443,7 @@ def _theatre_results(
             sort_by=sort_by,
             descending=descending,
         )
-    st.caption(f"{total:,} Treffer".replace(",", "."))
+    _render_theatre_filters(query, values, resets, only_verified, total)
     if locations:
         grid = st.grid(3, min_column_width=280, gap=("small", "medium"))
         for index in range(2):
@@ -437,7 +464,7 @@ def _theatre_results(
     if not entries:
         st.info(
             ("Keine Theater im sichtbaren Kartenausschnitt." if viewport else "Keine Treffer.")
-            + " Passe die Suche oder die Filter an."
+            + " Setze die Filter zurück oder passe die Suche an."
             + (" In den Einstellungen kannst du auch ungeprüfte Theater einblenden." if only_verified else "")
         )
     if pages > 1:
@@ -484,7 +511,7 @@ def render_catalog(kind: str) -> None:
         st.error(str(error))
         return
     suggestion_slot = st.container()
-    filters, values = render_filter_section(model, fields, key=kind, shareable=True)
+    filters, values, resets = render_filter_section(model, fields, key=kind, shareable=True)
     upcoming_slot = st.container()
     results = st.container()
     with results:
@@ -500,7 +527,7 @@ def render_catalog(kind: str) -> None:
     if kind == "organization":
         with results:
             heading.header(f"Alle {title}" if unfiltered else "Treffer", anchor=False)
-            _theatre_results(query, filters, values, only_verified, sort_by, descending)
+            _theatre_results(query, filters, values, resets, only_verified, sort_by, descending)
         return
     page_filters = list(filters)
     upcoming, upcoming_count = (
@@ -542,16 +569,26 @@ def render_catalog(kind: str) -> None:
             _render_upcoming(upcoming, upcoming_count)
 
     with results:
+        active = dict(values)
+        active_resets = dict(resets)
+        if query:
+            active["Suche"] = query
+            active_resets["Suche"] = {"q": ""}
+        render_active_filters(
+            active,
+            active_resets,
+            key=f"filter_{kind}",
+            count=f"{total:,} Treffer".replace(",", "."),
+        )
         heading.header(f"Alle {title}" if unfiltered else "Treffer", anchor=False)
         with st.container():
             if not entries:
                 st.info(
                     "Keine Treffer."
-                    + " Passe die Suche oder die Filter an."
+                    + " Setze die Filter zurück oder passe die Suche an."
                     + (" In den Einstellungen kannst du auch ungeprüfte Theater einblenden." if only_verified else "")
                 )
                 return
-            st.caption(f"{total:,} Treffer".replace(",", "."))
             with st.container(gap="small"):
                 _render_entries(kind, entries)
             if pages > 1:

@@ -35,8 +35,8 @@ def parse_duration_minutes(text: str) -> int | None:
 
 
 def infer_person_type(role: str) -> str:
-    """Map a role label to a person type string; defaults to 'actor'."""
-    return known_person_type(role) or "actor"
+    """Map a role label to a person type string; unknown labels are 'other'."""
+    return known_person_type(role) or "other"
 
 
 def known_person_type(role: str) -> str | None:

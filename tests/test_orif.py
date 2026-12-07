@@ -106,6 +106,16 @@ def test_people_export_groups_by_theatre_and_skips_productions_without_one() -> 
     ]
 
 
+def test_instrumentalists_export_as_performers_not_creators() -> None:
+    production = {
+        **TOSCA,
+        "memberships": [{"role_name": "musician", "person": _person("pianist", "Pianist")}],
+    }
+    exported = orif_document(THEATRE, [production])["productions"][0]
+    assert "creator" not in exported
+    assert exported["events"][0]["performer"][0]["performer"][0]["identifier"] == "pianist"
+
+
 def test_orif_round_trip_is_accepted_by_staging() -> None:
     [record] = validate_records(orif_document(THEATRE, [TOSCA]))
     assert (record["title"], record["url"], record["premiere"], record["premiere_precision"]) == (
@@ -161,6 +171,38 @@ def test_performance_dates_export_and_round_trip_without_duplicate_premiere() ->
     [record] = validate_records(document)
     assert record["performance_dates"] == ["2026-03-01T19:30", "2026-07-01T15:00", "2026-07-01T20:00"]
     assert record["performance_venues"] == production["performance_venues"]
+
+
+def test_department_tags_map_to_genre_and_guest_event_type_round_trip() -> None:
+    production = {
+        **TOSCA,
+        "text": None,
+        "suggested_min_age": None,
+        "tags": ["Schauspiel", "Ballett", "Junges Staatstheater", "Gastspiel"],
+        "performance_dates": ["2026-07-01T20:00"],
+    }
+    document = orif_document(THEATRE, [production])
+    exported = document["productions"][0]
+    assert exported["genre"] == ["ballett", "sprechtheater"]
+    assert exported["audience"] == {"@type": "PeopleAudience", "audienceType": "Kinder und Jugendliche"}
+    assert [event["eventType"] for event in exported["events"]] == [
+        ["Premiere", "GuestPerformance"],
+        ["GuestPerformance"],
+    ]
+    exported["events"].append({**exported["events"][1], "startDate": "2026-07-02T20:00:00+02:00"})
+    exported["events"][-1]["eventStatus"] = "EventCancelled"
+    [record] = validate_records(document)
+    assert record["tags"] == ["ballett", "sprechtheater", "Gastspiel", "Junges Staatstheater"]
+    assert record["performance_dates"] == ["2026-03-01T19:30", "2026-07-01T20:00"]
+
+
+@pytest.mark.parametrize("status", ["EventCancelled", "EventPostponed"])
+def test_inactive_premiere_is_not_reexported_as_scheduled(status: str) -> None:
+    document = orif_document(THEATRE, [TOSCA])
+    document["productions"][0]["events"][0]["eventStatus"] = status
+    [record] = validate_records(document)
+    assert record["premiere"] is None
+    assert record["performance_dates"] == []
 
 
 def test_date_only_events_are_omitted_without_inventing_a_time() -> None:

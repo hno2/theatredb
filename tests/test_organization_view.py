@@ -245,11 +245,20 @@ def test_theatre_filters_use_shared_panel_and_reset(profile: ProfileFixture) -> 
     reset = app.button(key="production_filters_theater-1__reset")
     assert reset.disabled
     app.multiselect(key="production_tags_theater-1").set_value(["Drama"]).run()
-    assert "1 Filter aktiv: Schlagworte" in [element.value for element in app.caption]
+    chip = app.button(key="production_filters_theater-1__remove_Schlagworte")
+    assert chip.label == "Schlagworte: Drama"
+    assert not any(button.key == chip.key for expander in app.expander for button in expander.get("button"))
+    assert "1 von 4 Produktionen" in [element.value for element in app.caption]
+    app.text_input(key="production_search_theater-1").set_value("missing").run()
+    assert any("Setze die Filter zurück" in info.value for info in app.info)
+    app.button(key="production_filters_theater-1__remove_Suche").click().run()
+    assert not app.exception
+    assert app.multiselect(key="production_tags_theater-1").value == ["Drama"]
     app.button(key="production_filters_theater-1__reset").click().run()
     assert not app.exception
     assert app.multiselect(key="production_tags_theater-1").value == []
-    assert not any("Filter aktiv" in element.value for element in app.caption)
+    assert not app.text_input(key="production_search_theater-1").value
+    assert app.button(key="production_filters_theater-1__reset").disabled
 
 
 def test_sources_render_with_source_favicon(profile: ProfileFixture, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -449,7 +458,7 @@ def test_live_search_filters_list_without_hiding_sources(profile: ProfileFixture
     app.text_input[0].set_value("nicht vorhanden").run()
     assert not app.exception
     links.assert_not_called()
-    assert any("Keine Produktionen für diese Suche und Filter" in element.value for element in app.info)
+    assert any("Setze die Filter zurück" in element.value for element in app.info)
 
 
 def test_theatre_shows_venues_memberships_and_credit_summary(profile: ProfileFixture) -> None:
@@ -578,7 +587,7 @@ def test_person_filter_searches_hidden_team_roles_and_text_contributions(profile
     links.reset_mock()
     app.text_input[0].set_value("Früh").run()
     assert not links.called
-    assert any("Keine Produktionen für diese Suche und Filter" in element.value for element in app.info)
+    assert any("Setze die Filter zurück" in element.value for element in app.info)
 
 
 def test_list_uses_native_pagination_and_resets_after_filter_changes(profile: ProfileFixture) -> None:

@@ -208,6 +208,9 @@ def test_empty_directory_and_search_are_explicit(directory) -> None:
     assert "Keine geprüften Theater gefunden" in app.info[0].value
     app.text_input[0].set_value("Hamlet").run()
     assert "Ändere die Suche" in app.info[0].value
+    app.button(key="discovery_reset_organization").click().run()
+    assert not app.exception
+    assert_page_call(directory, Organization, "", 0)
     app.radio[0].set_value("person").run()
     assert_page_call(directory, Person, "", 0)
 

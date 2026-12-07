@@ -25,6 +25,7 @@ from backend import user_management
 from backend.crawling import http, queue, runner, service
 from backend.crawling.config import DEFINITION
 from backend.crawling.schema import ensure_queue_schema
+from backend.ingestion.configurable import load_config
 from backend.models import (
     CrawlPage,
     CrawlRecord,
@@ -163,6 +164,73 @@ def record_config(base: str) -> dict:
         },
         "request_delay": 0,
     }
+
+
+def test_daily_karlsruhe_respects_enabled_sources_active_runs_and_utc_day(db) -> None:
+    source, theatre = setup_source(db)
+    config = {
+        "kind": "theatre",
+        "organization_id": str(theatre.id),
+        "config": load_config("karlsruhe").model_dump(mode="json"),
+    }
+    service.save_config(source.id, config, enabled=False)
+    today = dt.datetime(2026, 12, 1, 5, tzinfo=dt.UTC)
+    assert service.schedule_daily_karlsruhe(now=today) == []
+    service.save_config(source.id, config)
+    queued = service.schedule_daily_karlsruhe(now=today)
+    assert len(queued) == 1
+    assert service.schedule_daily_karlsruhe(now=today) == []
+    assert service.schedule_daily_karlsruhe(now=today + dt.timedelta(days=1)) == []
+    with Session(db) as session:
+        run = session.get(CrawlRun, queued[0])
+        assert run is not None
+        assert run.limit is None and not run.enrich_people
+        assert run.actor_id == "crawler:daily"
+        run.status = "succeeded"
+        session.add(run)
+        session.commit()
+    assert service.schedule_daily_karlsruhe(now=today) == []
+    assert len(service.schedule_daily_karlsruhe(now=today + dt.timedelta(days=1))) == 1
+
+
+def test_full_schedule_adds_withdrawal_evidence_for_disappeared_productions(db) -> None:
+    source, theatre = setup_source(db)
+    old = {
+        "title": "Old play",
+        "url": "https://example.org/old",
+        "performance_dates": ["2026-10-03T19:30"],
+        "schedule": {
+            "covered_months": ["2026-10"],
+            "events": [{"identifier": "id1", "start_date": "2026-10-03T19:30"}],
+        },
+    }
+    ingest_records([old], organization_id=theatre.id, source_id=source.id, source_name=source.name, actor_id="test")
+    with Session(db) as session:
+        other = Organization(name="Another theatre")
+        session.add(other)
+        session.commit()
+        session.refresh(other)
+    ingest_records(
+        [{**old, "title": "Elsewhere", "url": "https://example.org/elsewhere"}],
+        organization_id=other.id,
+        source_id=source.id,
+        source_name=source.name,
+        actor_id="test",
+    )
+    new = {
+        "title": "New play",
+        "url": "https://example.org/new",
+        "schedule": {"covered_months": ["2026-10"], "events": []},
+    }
+    records = runner._include_schedule_withdrawals([new], source.id, theatre.id)
+    assert len(records) == 2
+    assert records[1]["url"] == old["url"]
+    assert records[1]["schedule"]["events"] == []
+    ingest_records(records, organization_id=theatre.id, source_id=source.id, source_name=source.name, actor_id="test")
+    assert next(row for row in rows(db, Production) if row.name == "Old play").performance_dates == []
+    assert next(row for row in rows(db, Production) if row.name == "Elsewhere").performance_dates == [
+        "2026-10-03T19:30"
+    ]
 
 
 @asynccontextmanager

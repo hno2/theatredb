@@ -795,39 +795,69 @@ def update_entity[ModelT: SQLModel](
     actor_id: str | None,
 ) -> ModelT:
     """Update an existing entity by id, recording the operation in SCD2 history."""
+    with get_session() as session:
+        entity = _update_entity(session, model_cls, entity_id, payload, actor_id)
+        session.commit()
+        session.refresh(entity)
+        return entity
+
+
+def _update_entity[ModelT: SQLModel](
+    session: Session, model_cls: type[ModelT], entity_id: str, payload: dict[str, Any], actor_id: str | None
+) -> ModelT:
     if model_cls is Organization and QUALITY_FIELDS.intersection(payload):
         raise ValueError("Organization assessments must use apply_quality_action")
     if model_cls is OrganizationSeasonCheck:
         raise ValueError("Season checks must use apply_quality_action")
+    entity = session.get(model_cls, UUID(entity_id))
+    if entity is None:
+        raise ValueError(f"{model_cls.__name__} not found")
+
+    data = entity.model_dump(mode="python")
+    for field in getattr(model_cls, "date_fields", ()):
+        if field in payload and f"{field}_precision" not in payload:
+            data.pop(f"{field}_precision", None)
+    validated = model_cls.model_validate({**data, **payload})
+    changed_fields = set(payload)
+    changed_fields.update(f"{field}_precision" for field in getattr(model_cls, "date_fields", ()) if field in payload)
+    for key in changed_fields:
+        setattr(entity, key, getattr(validated, key))
+    session.add(entity)
+
+    add_scd2_event(
+        session,
+        entity_name=model_cls.__name__.lower(),
+        entity_id=_entity_id(entity),
+        operation="update",
+        snapshot=_snapshot(entity),
+        actor_id=actor_id,
+    )
+    return entity
+
+
+def update_entities(
+    model_cls: type[SQLModel],
+    *,
+    entity_ids: list[str],
+    payload: dict[str, Any],
+    actor_id: str | None,
+    append_fields: set[str],
+) -> None:
+    """Apply one explicit patch atomically, optionally appending to list fields without duplicates."""
     with get_session() as session:
-        entity = session.get(model_cls, UUID(entity_id))
-        if entity is None:
-            raise ValueError(f"{model_cls.__name__} not found")
-
-        data = entity.model_dump(mode="python")
-        for field in getattr(model_cls, "date_fields", ()):
-            if field in payload and f"{field}_precision" not in payload:
-                data.pop(f"{field}_precision", None)
-        validated = model_cls.model_validate({**data, **payload})
-        changed_fields = set(payload)
-        changed_fields.update(
-            f"{field}_precision" for field in getattr(model_cls, "date_fields", ()) if field in payload
-        )
-        for key in changed_fields:
-            setattr(entity, key, getattr(validated, key))
-        session.add(entity)
-
-        add_scd2_event(
-            session,
-            entity_name=model_cls.__name__.lower(),
-            entity_id=_entity_id(entity),
-            operation="update",
-            snapshot=_snapshot(entity),
-            actor_id=actor_id,
-        )
+        for entity_id in entity_ids:
+            entity = session.get(model_cls, UUID(entity_id))
+            if entity is None:
+                raise ValueError(f"{model_cls.__name__} not found")
+            patch = dict(payload)
+            for field in append_fields:
+                current = getattr(entity, field)
+                added = patch[field]
+                if not isinstance(current, list) or not isinstance(added, list):
+                    raise TypeError(f"{field} is not a list")
+                patch[field] = list(dict.fromkeys([*current, *added]))
+            _update_entity(session, model_cls, entity_id, patch, actor_id)
         session.commit()
-        session.refresh(entity)
-        return entity
 
 
 def delete_entity[ModelT: SQLModel](

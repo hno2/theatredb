@@ -27,6 +27,11 @@ ORIF_GENRES = frozenset(
         "zeitgenoessischer-tanz",
     }
 )  # fmt: skip
+# Source department tags whose ORIF genre has a different name.
+TAG_TO_ORIF_GENRE = {"schauspiel": "sprechtheater"}
+GUEST_TAG = "Gastspiel"
+YOUTH_TAG = "Junges Staatstheater"
+YOUTH_AUDIENCE_TYPE = "Kinder und Jugendliche"
 INACTIVE_EVENT_STATUSES = frozenset({"EventCancelled", "EventPostponed"})
 TEXT_GENRE_TO_ORIF = {"play": "sprechtheater", "musical": "musical", "opera": "oper"}
 MUSIC_GENRES = frozenset({"musical", "opera"})
@@ -135,6 +140,7 @@ def _premiere_event(
     performers: list[dict],
     *,
     venue_name: str | None = None,
+    event_types: list[str] | None = None,
 ) -> dict | None:
     """ORIF requires a time, so premieres with less than minute precision cannot be exported."""
     if not production.get("premiere") or production.get("premiere_precision") != "minute":
@@ -160,7 +166,7 @@ def _premiere_event(
             "url": production.get("url"),
             "location": [place] if venue_name or address else None,
             "performer": performers,
-            "eventType": ["Premiere"],
+            "eventType": ["Premiere", *(event_types or [])],
         }
     )
 
@@ -170,6 +176,9 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
     organization = organization or production.get("organization") or {}
     text = production.get("text") or {}
     creators, performers = _credits(production)
+    tag_list = production.get("tags") or []
+    tags = {tag.casefold() for tag in tag_list}
+    event_types = ["GuestPerformance"] if GUEST_TAG.casefold() in tags else []
     performance_venues = production.get("performance_venues") or {}
     premiere_key = (
         dt.datetime.fromisoformat(production["premiere"]).isoformat(timespec="minutes")
@@ -179,7 +188,7 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
     premiere_venue = performance_venues.get(premiere_key) or (
         performance_venues.get(premiere_key[:10]) if premiere_key else None
     )
-    event = _premiere_event(production, organization, performers, venue_name=premiere_venue)
+    event = _premiere_event(production, organization, performers, venue_name=premiere_venue, event_types=event_types)
     events = [event] if event else []
     premiere_start = event["startDate"] if event else None
     for date in sorted(set(production.get("performance_dates") or [])):
@@ -190,13 +199,17 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
             organization,
             performers,
             venue_name=performance_venues.get(date) or performance_venues.get(date[:10]),
+            event_types=event_types,
         )
         if performance is None:
             raise ValueError(f"Invalid performance date: {date!r}")
         if performance["startDate"] == premiere_start:
             continue
         performance["identifier"] = f"{production['id']}:performance:{date}"
-        del performance["eventType"]
+        if event_types:
+            performance["eventType"] = event_types
+        else:
+            del performance["eventType"]
         events.append(performance)
     if not events:
         # Without an event, cast can only be listed as production creators (character names are lost).
@@ -204,12 +217,18 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
             {"@type": "Role", "creator": row["performer"], "roleName": row.get("roleName") or role_label("actor")}
             for row in performers
         ]
-    tag_list = production.get("tags") or []
-    tags = {tag.casefold() for tag in tag_list}
     genres = sorted(
-        tags & ORIF_GENRES | ({TEXT_GENRE_TO_ORIF[text["genre"]]} if text.get("genre") in TEXT_GENRE_TO_ORIF else set())
+        tags & ORIF_GENRES
+        | {TAG_TO_ORIF_GENRE[tag] for tag in tags & TAG_TO_ORIF_GENRE.keys()}
+        | ({TEXT_GENRE_TO_ORIF[text["genre"]]} if text.get("genre") in TEXT_GENRE_TO_ORIF else set())
     )
     age = production.get("suggested_min_age")
+    youth_audience = YOUTH_AUDIENCE_TYPE if YOUTH_TAG.casefold() in tags else None
+    audience = (
+        _compact({"@type": "PeopleAudience", "audienceType": youth_audience, "suggestedMinAge": age})
+        if age is not None or youth_audience
+        else None
+    )
     return _compact(
         {
             "@type": "Play" if text.get("genre") == "play" else "CreativeWork",
@@ -223,7 +242,7 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
                 None,
             ),
             "inLanguage": [language for language in text.get("languages") or [] if language != "mul"],
-            "audience": {"@type": "PeopleAudience", "suggestedMinAge": age} if age is not None else None,
+            "audience": audience,
             "creator": creators,
         }
     ) | {"events": events}
@@ -317,6 +336,7 @@ def _staged_production(production: dict, organization_name: str | None = None) -
         if agent.get("@type") == "Person" and agent.get("name")
     ]
     audience = production.get("audience") or {}
+    audience_type = audience.get("audienceType")
     first = premiere or (events[0] if events else {})
     performance_venues = {}
     for event in active:
@@ -346,6 +366,12 @@ def _staged_production(production: dict, organization_name: str | None = None) -
             "tags": [
                 *(production.get("genre") or []),
                 *filter(None, [TAG_FOR_PRODUCTION_TYPE.get(production.get("productionType") or "")]),
+                *([GUEST_TAG] if any("GuestPerformance" in (event.get("eventType") or []) for event in events) else []),
+                *(
+                    [YOUTH_TAG]
+                    if isinstance(audience_type, str) and audience_type.casefold() == YOUTH_AUDIENCE_TYPE.casefold()
+                    else []
+                ),
             ],
             "text": _staged_text(
                 production.get("isBasedOn") or production.get("workPerformed") or [], production.get("inLanguage") or []
