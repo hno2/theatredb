@@ -5,11 +5,11 @@ from uuid import UUID
 
 import pytest
 import streamlit as st
-from sqlalchemy import event
+from sqlalchemy import JSON, event, literal
 from sqlmodel import Session, SQLModel, col, create_engine
 
 from backend import entity_management, user_management
-from backend.models import Person
+from backend.models import Organization, Person, Text
 from frontend import public_data
 from frontend.views import text as text_view
 
@@ -88,6 +88,30 @@ def test_catalog_cache_keys_and_independent_snapshots(cache_db) -> None:
         read()
         assert queries
 
+
+def test_postgresql_json_filters_have_distinct_cache_keys(cache_db, monkeypatch) -> None:
+    engine = create_engine("postgresql+psycopg://")
+    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+    page = Mock(return_value=([], 0))
+    suggestions = Mock(return_value=[])
+    locations = Mock(return_value=[])
+    monkeypatch.setattr(entity_management, "catalog_page", page)
+    monkeypatch.setattr(entity_management, "catalog_suggestions", suggestions)
+    monkeypatch.setattr(entity_management, "catalog_theatre_locations", locations)
+
+    def filters(value: str):
+        return [entity_management.json_field_filter(Text, "languages", [value])]
+
+    for value in ("de", "de", "en"):
+        public_data.catalog_page(Text, "", filters(value), limit=10)
+        public_data.catalog_suggestions(Text, "", filters(value))
+        public_data.catalog_theatre_locations("", filters(value))
+    assert page.call_count == suggestions.call_count == locations.call_count == 2
+
+    first = [col(Organization.tags) == literal(["one"], type_=JSON)]
+    second = [col(Organization.tags) == literal(["two"], type_=JSON)]
+    assert public_data._filter_key(first) != public_data._filter_key(second)
+    engine.dispose()
 
 
 def test_commit_invalidates_graph_and_rollback_preserves_cache(cache_db) -> None:

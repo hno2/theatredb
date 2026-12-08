@@ -1,6 +1,6 @@
 """Short-lived caches of detached, public data, never personal library or auth state."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
@@ -72,9 +72,13 @@ def public_facet_options() -> dict[str, list[tuple[str, str]]]:
         return facet_options(session)
 
 
-def _filter_key(filters: Sequence[ColumnElement[bool]]) -> tuple[str, ...]:
+type FilterKey = tuple[tuple[str, MutableMapping[str, Any]], ...]
+
+
+def _filter_key(filters: Sequence[ColumnElement[bool]]) -> FilterKey:
     dialect = user_management._get_engine().dialect
-    return tuple(str(clause.compile(dialect=dialect, compile_kwargs={"literal_binds": True})) for clause in filters)
+    compiled = (clause.compile(dialect=dialect) for clause in filters)
+    return tuple((str(clause), clause.params) for clause in compiled)
 
 
 def catalog_theatre_locations(search: str, filters: Sequence[ColumnElement[bool]]) -> list[dict[str, Any]]:
@@ -84,7 +88,7 @@ def catalog_theatre_locations(search: str, filters: Sequence[ColumnElement[bool]
 
 @public_cache
 def _catalog_theatre_locations(
-    search: str, *, filter_key: tuple[str, ...], _filters: Sequence[ColumnElement[bool]]
+    search: str, *, filter_key: FilterKey, _filters: Sequence[ColumnElement[bool]]
 ) -> list[dict[str, Any]]:
     return entity_management.catalog_theatre_locations(search, _filters, focused=focused())
 
@@ -101,7 +105,7 @@ def catalog_page(
     descending: bool = True,
     relevance: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Key SQL filters by compiled values, while executing the original clauses."""
+    """Key SQL filters by compiled SQL and parameters, while executing the original clauses."""
     return _catalog_page(
         model,
         search,
@@ -121,7 +125,7 @@ def _catalog_page(
     model: CatalogModel,
     search: str,
     *,
-    filter_key: tuple[str, ...],
+    filter_key: FilterKey,
     _filters: Sequence[ColumnElement[bool]],
     limit: int,
     offset: int,
@@ -153,7 +157,7 @@ def catalog_suggestions(
 
 @public_cache
 def _catalog_suggestions(
-    model: CatalogModel, search: str, *, filter_key: tuple[str, ...], _filters: Sequence[ColumnElement[bool]]
+    model: CatalogModel, search: str, *, filter_key: FilterKey, _filters: Sequence[ColumnElement[bool]]
 ) -> list[tuple[str, str]]:
     return entity_management.catalog_suggestions(model, search, _filters, focused=focused())
 
