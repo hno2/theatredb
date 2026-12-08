@@ -118,7 +118,8 @@ Theaters.“ · „Jede Inszenierung. Jede Besetzung. Belegt.“
    „Gesehen“ button. Everything else is navigation into or out of it.
 2. **Trust is visible.** Small source badges per fact, „zuletzt bestätigt“,
    coverage indicators („Spielzeit 2024/25: 83 % erfasst“). Never imply
-   completeness we do not have (consistent with `user-library.md` §1).
+   completeness we do not have (consistent with the
+   [personal-library specification](user-library.md)).
 3. **Two modes, one catalogue.** *Entdecken/Tagebuch* (fan) and *Recherche*
    (pro: tables, filters, charts, export). Same URLs, toggle density — not two
    products.

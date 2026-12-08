@@ -2,7 +2,7 @@
 
 Status: analysis only. The importer does **not** derive a publisher from these
 prefixes. Every DTVer observation belongs to the `Deutscher Theaterverlag`
-source (see [ingestion README](../backend/ingestion/README.md#deutscher-theaterverlag-dtver-downloader)).
+source (see [ingestion README](../backend/ingestion/README.md#publisher-catalogues)).
 
 DTVer states that, besides its own titles, it represents “mehrere namhafte
 Theaterverlage” in amateur theatre ([about us](https://www.dtver.de/de/pagecontent/aboutus)).
