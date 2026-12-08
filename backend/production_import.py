@@ -69,6 +69,7 @@ from backend.reconciliation import (
     validate_payload,
 )
 from backend.seasons import create_season, save_production
+from backend.taxonomy import VOCABULARY
 from backend.texts import CreditPeople, family_roots, resolve_staged_text
 from backend.user_management import get_session
 from backend.writes import EntityWriter, SourceObservation, record_source
@@ -160,6 +161,25 @@ def prepare_record(record: dict) -> dict:
     if author and not any(normalize(normalize_person_name(member["name"])) == normalize(author) for member in members):
         members.append({"name": author, "type": "author", "role_name": "author"})
     credits = [_credit(member) for member in members]
+    tags = {" ".join(tag.casefold().split()) for tag in record.get("tags", [])}
+    categories = {
+        code
+        for code, label, _, aliases in VOCABULARY
+        if tags.intersection(" ".join(value.casefold().split()) for value in (code, label, *aliases))
+    }
+    theatrical_chorus = (
+        (bool(categories & {"form.schauspiel", "form.performance", "audience.jung"}) or "jugend" in tags)
+        and not categories & {"form.oper", "form.musical", "form.konzert"}
+        and (record.get("text") or {}).get("genre") not in {"opera", "musical"}
+    )
+    if theatrical_chorus:
+        for member, credit in zip(members, credits, strict=True):
+            if (member.get("role_name") or "").strip().casefold() == "chor":
+                credit["role"] = "actor"
+                credit["types"] = list(
+                    dict.fromkeys(["actor", *(kind for kind in credit["types"] if kind not in {"singer", "musician"})])
+                )
+                credit["character"] = normalize_character_name(member.get("character_name") or "Chor")
     premiere = _clean(record.get("premiere"))
     incoming = validate_payload(
         EntityType.PRODUCTION,

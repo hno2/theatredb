@@ -280,6 +280,66 @@ def upload(theatre, *records: dict, source="theatre.example", captured_at=CAPTUR
     )
 
 
+@pytest.mark.parametrize(
+    ("tags", "genre", "expected"),
+    [
+        (["Schauspiel"], None, "actor"),
+        (["Performance"], None, "actor"),
+        (["Junges Staatstheater"], None, "actor"),
+        (["Jugend"], None, "actor"),
+        (["Oper"], None, "singer"),
+        (["Konzert"], None, "singer"),
+        (["Musical"], None, "singer"),
+        (["Schauspiel", "Oper"], None, "singer"),
+        (["Junges Staatstheater"], "musical", "singer"),
+        ([], None, "singer"),
+    ],
+)
+def test_chorus_type_depends_on_production_category(db, theatre, tags, genre, expected) -> None:
+    record = {
+        "title": "Play",
+        "url": "https://theatre.example/chorus",
+        "tags": tags,
+        "memberships": [{"name": "Performer", "type": "singer", "role_name": "Chor"}],
+    }
+    if genre:
+        record["text"] = {"title": "Work", "genre": genre}
+    upload(theatre, record)
+    person = rows(db, Person)[0]
+    membership = rows(db, ProductionMembership)[0]
+    assert person.type == [expected]
+    assert membership.role_name == expected
+    assert membership.character_name == ("Chor" if expected == "actor" else None)
+
+
+def test_chorus_reclassification_preserves_other_and_existing_person_types(db, theatre) -> None:
+    save(db, Person(name="Performer", type=["director", "singer"]))
+    upload(
+        theatre,
+        {
+            "title": "Play",
+            "url": "https://theatre.example/chorus",
+            "tags": ["Schauspiel"],
+            "memberships": [{"name": "Performer", "type": ["musician", "director"], "role_name": "Chor"}],
+        },
+    )
+    assert set(rows(db, Person)[0].type) == {"actor", "director", "singer"}
+    assert rows(db, ProductionMembership)[0].role_name == "actor"
+
+
+def test_chorus_director_is_not_reclassified(db, theatre) -> None:
+    upload(
+        theatre,
+        {
+            "title": "Play",
+            "url": "https://theatre.example/choir-director",
+            "tags": ["Schauspiel"],
+            "memberships": [{"name": "Director", "role_name": "Chorleitung"}],
+        },
+    )
+    assert rows(db, Person)[0].type == ["choir_director"]
+
+
 HAMLET = {
     "title": "Hamlet",
     "url": "https://theatre.example/p/hamlet",
