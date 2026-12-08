@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import os
 import re
+from uuid import UUID
 
 import streamlit as st
+from sqlmodel import col, select
 from streamlit.components.v2 import component
 
 from backend import mentions
+from backend.focus import entity_filter
+from backend.models import Organization, Person, Text
+from backend.user_management import get_session
+from frontend.focus import focused
 from frontend.views.helpers import entity_url
 from frontend.views.settings import verified_only
 
@@ -148,8 +154,19 @@ def render_description(description: str, kind: str, entity_id: object, *, key: s
         st.markdown(description)
         return
     html, previews = mentions.render_description(kind, str(entity_id), description, labels)
+    allowed: set[tuple[str, str]] = set()
+    if focused():
+        with get_session() as session:
+            for name, model in (("person", Person), ("text", Text), ("organization", Organization)):
+                ids = [UUID(item["id"]) for item in previews if item["kind"] == name]
+                allowed.update(
+                    (name, str(identity))
+                    for identity in session.exec(select(model.id).where(col(model.id).in_(ids), entity_filter(model)))
+                )
     for item in previews:
-        visible = item["kind"] != "organization" or not verified_only() or item["verified"] == "True"
+        visible = (not focused() or (item["kind"], item["id"]) in allowed) and (
+            item["kind"] != "organization" or not verified_only() or item["verified"] == "True"
+        )
         item["url"] = entity_url(item["kind"], item["id"], path="detail") if visible else ""
     if not any(item["url"] for item in previews):
         st.markdown(description)

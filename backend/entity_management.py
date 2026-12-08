@@ -9,7 +9,7 @@ from uuid import UUID
 from sqlalchemy import JSON, case, extract, literal, true
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select as sa_select
-from sqlalchemy.orm import InstrumentedAttribute, Load, Mapper, raiseload, selectinload
+from sqlalchemy.orm import InstrumentedAttribute, Load, Mapped, Mapper, raiseload, selectinload, with_loader_criteria
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import TableValuedAlias
 from sqlmodel import Session, SQLModel, col, func, select
@@ -18,6 +18,7 @@ from sqlmodel.sql.expression import Select, SelectOfScalar
 from backend.config import RECLASSIFIED_ROLE_ALIASES, canonical_role
 from backend.data_quality import QUALITY_FIELDS
 from backend.date_precision import DatePrecision
+from backend.focus import entity_filter, production_filter
 from backend.reconciliation import resolve_id
 from backend.scd2 import add_scd2_event
 from backend.search import SearchModel, configure_search, public_search_filters, public_search_rank
@@ -179,12 +180,15 @@ def _matching_entities[ModelT: SQLModel](
     filters: Sequence[ColumnElement[bool]] = (),
     *,
     production_context: bool = False,
+    focused: bool = False,
 ) -> SelectOfScalar[ModelT]:
     identifier = _resolve_order_by(model_cls, "id")
     label = _resolve_order_by(model_cls)
     if identifier is None or label is None:
         raise ValueError(f"{model_cls.__name__} cannot be listed")
     stmt = select(model_cls).where(*filters)
+    if focused and model_cls in (Organization, Person, Production, Text):
+        stmt = stmt.where(entity_filter(model_cls))
     if production_context and search.strip():
         return stmt.where(*public_search_filters(cast(SearchModel, model_cls), search)).order_by(label, identifier)
     if search := search.strip():
@@ -261,12 +265,16 @@ def linked_sources(session: Session, kind: EntityType, entity_id: UUID) -> list[
     return [(link, name) for link, name in session.exec(stmt)]
 
 
-def organization_coverage(*, verified_only: bool = False) -> tuple[int, int, int, list[tuple[str, str, int]]]:
+def organization_coverage(
+    *, verified_only: bool = False, focused: bool = False
+) -> tuple[int, int, int, list[tuple[str, str, int]]]:
     """Aggregate directory and map coverage without loading organization records."""
     city = func.trim(func.coalesce(Organization.address_locality, ""))
     country = func.trim(func.coalesce(Organization.address_country, ""))
     mapped = col(Organization.latitude).between(-90, 90) & col(Organization.longitude).between(-180, 180)
     filters = (verified_organization_filter(),) if verified_only else ()
+    if focused:
+        filters += (entity_filter(Organization),)
     locations = (
         select(city.label("city"), country.label("country"), func.count().label("entries"))
         .select_from(Organization)
@@ -330,7 +338,7 @@ def json_field_filter(model: type[SQLModel], field_name: str, selected: list[str
 
 
 def get_entity_graph[ModelT: SQLModel](
-    model_cls: type[ModelT], entity_id: str, *, max_depth: int = 3
+    model_cls: type[ModelT], entity_id: str, *, max_depth: int = 3, focused: bool = False
 ) -> dict[str, Any]:
     """Fetch one entity by id with nested relationship data."""
     with get_session() as session:
@@ -340,9 +348,29 @@ def get_entity_graph[ModelT: SQLModel](
         identifier = _resolve_order_by(model_cls, "id")
         if identifier is None:
             raise ValueError(f"{model_cls.__name__} has no identifier")
-        entity = session.exec(
-            select(model_cls).where(identifier == resolved_id).options(*_graph_loads(model_cls, max_depth))
-        ).one_or_none()
+        stmt = select(model_cls).where(identifier == resolved_id).options(*_graph_loads(model_cls, max_depth))
+        if focused:
+            if model_cls in (Organization, Person, Production, Text):
+                stmt = stmt.where(entity_filter(model_cls))
+            for model in (Organization, Person, Production, Text):
+                stmt = stmt.options(with_loader_criteria(model, entity_filter(model)))
+            production_ids = select(Production.id).where(production_filter())
+            stmt = stmt.options(
+                with_loader_criteria(ProductionMembership, col(ProductionMembership.production_id).in_(production_ids)),
+                with_loader_criteria(SeasonProduction, col(SeasonProduction.production_id).in_(production_ids)),
+                with_loader_criteria(
+                    OrganizationMembership,
+                    col(OrganizationMembership.person_id).in_(select(Person.id).where(entity_filter(Person)))
+                    & col(OrganizationMembership.organization_id).in_(
+                        select(Organization.id).where(entity_filter(Organization))
+                    ),
+                ),
+                with_loader_criteria(
+                    SeasonPerson,
+                    col(SeasonPerson.person_id).in_(select(Person.id).where(entity_filter(Person))),
+                ),
+            )
+        entity = session.exec(stmt).one_or_none()
         if entity is None:
             raise EntityNotFoundError(f"{model_cls.__name__} not found")
         sources: dict[tuple[EntityType, UUID], list[dict[str, Any]]] = {}
@@ -380,14 +408,20 @@ def _text_snapshot(text: Text) -> dict[str, Any]:
     return {**_snapshot(text), "contributions": contributions}
 
 
-def get_people_productions(person_ids: list[str]) -> list[dict[str, Any]]:
+def get_people_productions(person_ids: list[str], *, focused: bool = False) -> list[dict[str, Any]]:
     """Fetch distinct productions and credits for people, without recursive graphs."""
     if not person_ids:
         return []
     ids = [UUID(person_id) for person_id in person_ids]
     with get_session() as session:
         matching = select(ProductionMembership.production_id).where(col(ProductionMembership.person_id).in_(ids))
-        productions = session.exec(
+        if focused:
+            matching = matching.union(
+                select(Production.id)
+                .join(TextContribution, col(TextContribution.text_id) == col(Production.text_id))
+                .where(col(TextContribution.person_id).in_(ids))
+            )
+        stmt = (
             select(Production)
             .where(col(Production.id).in_(matching))
             .options(
@@ -400,7 +434,10 @@ def get_people_productions(person_ids: list[str]) -> list[dict[str, Any]]:
                 .selectinload(cast(InstrumentedAttribute, TextContribution.person)),
             )
             .order_by(col(Production.name), col(Production.id))
-        ).all()
+        )
+        if focused:
+            stmt = stmt.where(production_filter())
+        productions = session.exec(stmt).all()
         card_tags = production_card_tags(session, productions)
         return [
             {
@@ -417,7 +454,7 @@ def get_people_productions(person_ids: list[str]) -> list[dict[str, Any]]:
         ]
 
 
-def get_person_works(person_id: str) -> list[dict[str, Any]]:
+def get_person_works(person_id: str, *, focused: bool = False) -> list[dict[str, Any]]:
     """Fetch distinct texts credited to a person as author or composer."""
     person_uuid = UUID(person_id)
     with get_session() as session:
@@ -430,16 +467,23 @@ def get_person_works(person_id: str) -> list[dict[str, Any]]:
         }
         if not text_ids:
             return []
-        texts = session.exec(select(Text).where(col(Text.id).in_(text_ids)).order_by(col(Text.title), col(Text.id)))
+        stmt = select(Text).where(col(Text.id).in_(text_ids)).order_by(col(Text.title), col(Text.id))
+        if focused:
+            stmt = stmt.where(entity_filter(Text))
+        texts = session.exec(stmt)
         return [_snapshot(text) for text in texts]
 
 
-def get_organization_profile(entity_id: str, *, verified_only: bool = False) -> dict[str, Any]:
+def get_organization_profile(entity_id: str, *, verified_only: bool = False, focused: bool = False) -> dict[str, Any]:
     """Load theatre display/filter data in batches, without following reverse relationships."""
     with get_session() as session:
         resolved_id = resolve_id(session, EntityType.ORGANIZATION, UUID(entity_id))
-        productions = selectinload(cast(InstrumentedAttribute, Organization.productions))
+        production_relation = cast(InstrumentedAttribute, Organization.productions)
         filters = (verified_organization_filter(),) if verified_only else ()
+        if focused:
+            filters += (entity_filter(Organization),)
+            production_relation = production_relation.and_(production_filter())
+        productions = selectinload(production_relation)
         organization = session.exec(
             select(Organization)
             .where(Organization.id == resolved_id, *filters)
@@ -464,6 +508,22 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False) -> 
             .order_by(col(OrganizationSeasonCheck.season_start_year))
         ).all()
         season_people, season_productions = season_entries(session, resolved_id)
+        people_ids: set[UUID] = set()
+        if focused:
+            person_candidates = {membership.person_id for membership in organization.memberships} | {
+                UUID(row["person_id"]) for row in season_people
+            }
+            production_candidates = {UUID(row["production_id"]) for row in season_productions}
+            people_ids = set(
+                session.exec(select(Person.id).where(col(Person.id).in_(person_candidates), entity_filter(Person)))
+            )
+            production_ids = set(
+                session.exec(
+                    select(Production.id).where(col(Production.id).in_(production_candidates), production_filter())
+                )
+            )
+            season_people = [row for row in season_people if UUID(row["person_id"]) in people_ids]
+            season_productions = [row for row in season_productions if UUID(row["production_id"]) in production_ids]
         card_tags = production_card_tags(session, organization.productions)
         form_matches = session.exec(
             select(ProductionTag.production_id, ProductionTag.tag_code)
@@ -507,6 +567,7 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False) -> 
             "memberships": [
                 {**_snapshot(membership), "person": _snapshot(membership.person)}
                 for membership in organization.memberships
+                if not focused or membership.person.id in people_ids
             ],
             "sources": [_snapshot(source) for source in organization.sources],
         }
@@ -515,9 +576,37 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False) -> 
 type CatalogModel = type[Organization | Production | Person | Text]
 
 
-def catalog_theatre_locations(search: str, filters: Sequence[ColumnElement[bool]]) -> list[dict[str, Any]]:
+def _catalog_count_columns(
+    model: CatalogModel, focused: bool
+) -> tuple[ColumnElement[Any] | Mapped[Any], ColumnElement[Any], ColumnElement[bool]]:
+    if model is Person and focused:
+        eligible = select(Production.id).where(production_filter())
+        credits = (
+            select(ProductionMembership.person_id, ProductionMembership.production_id)
+            .where(col(ProductionMembership.production_id).in_(eligible))
+            .union(
+                select(TextContribution.person_id, Production.id)
+                .join(Production, col(Production.text_id) == col(TextContribution.text_id))
+                .where(col(Production.id).in_(eligible))
+            )
+            .subquery()
+        )
+        return credits.c.person_id, func.count(credits.c.production_id), true()
+    if model is Person:
+        return (
+            col(ProductionMembership.person_id),
+            func.count(col(ProductionMembership.production_id).distinct()),
+            true(),
+        )
+    owner = col(Production.organization_id) if model is Organization else col(Production.text_id)
+    return owner, func.count(col(Production.id)), production_filter() if focused else true()
+
+
+def catalog_theatre_locations(
+    search: str, filters: Sequence[ColumnElement[bool]], *, focused: bool = False
+) -> list[dict[str, Any]]:
     """Return mapped theatres matching the same search and filters as the catalog."""
-    matches = _matching_entities(Organization, search, filters, production_context=True)
+    matches = _matching_entities(Organization, search, filters, production_context=True, focused=focused)
     with get_session() as session:
         configure_search(session, search)
         rows = session.exec(matches).all()
@@ -548,13 +637,14 @@ def catalog_page(
     sort_by: Literal["name", "premiere"] = "premiere",
     descending: bool = True,
     relevance: bool = False,
+    focused: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """Fetch one public result page, ranking by distinct productions or premiere date."""
     if not 1 <= limit <= 100 or offset < 0:
         raise ValueError("Invalid catalog page bounds")
     if sort_by not in {"name", "premiere"}:
         raise ValueError("Invalid catalog sort field")
-    stmt = _matching_entities(model, search, filters, production_context=True)
+    stmt = _matching_entities(model, search, filters, production_context=True, focused=focused)
     search_label = col(getattr(model, "title" if model is Text else "name"))
     priority = (public_search_rank(search_label, search),) if relevance and search.strip() else ()
     if model is Production:
@@ -592,12 +682,7 @@ def catalog_page(
             ], total
 
     entity_id = col(model.id)
-    if model is Person:
-        owner = col(ProductionMembership.person_id)
-        count = func.count(col(ProductionMembership.production_id).distinct())
-    else:
-        owner = col(Production.organization_id) if model is Organization else col(Production.text_id)
-        count = func.count(col(Production.id))
+    owner, count, scope = _catalog_count_columns(model, focused)
     matches = stmt.order_by(None).subquery()
     all_matches = matches
     label = matches.c.title if model is Text else matches.c.name
@@ -612,7 +697,7 @@ def catalog_page(
         )
         label = matches.c.title if model is Text else matches.c.name
         priority = (public_search_rank(label, search),) if relevance and search.strip() else ()
-    count_stmt = select(owner.label("owner"), count.label("count")).where(owner.is_not(None))
+    count_stmt = select(owner.label("owner"), count.label("count")).where(owner.is_not(None), scope)
     if sort_by == "name" or search.strip() or filters:
         count_stmt = count_stmt.where(owner.in_(select(matches.c.id)))
     counts = count_stmt.group_by(owner).subquery()
@@ -646,9 +731,13 @@ def catalog_page(
         ], total
 
 
-def catalog_summary(model: CatalogModel, search: str, filters: Sequence[ColumnElement[bool]]) -> list[tuple[str, int]]:
+def catalog_summary(
+    model: CatalogModel, search: str, filters: Sequence[ColumnElement[bool]], *, focused: bool = False
+) -> list[tuple[str, int]]:
     """Aggregate the whole filtered result set, independent of pagination."""
-    matches = _matching_entities(model, search, filters, production_context=True).order_by(None).subquery()
+    matches = (
+        _matching_entities(model, search, filters, production_context=True, focused=focused).order_by(None).subquery()
+    )
     if model is Production:
         bucket = extract("year", matches.c.premiere)
         stmt = select(bucket, func.count()).where(matches.c.premiere.is_not(None)).group_by(bucket).order_by(bucket)
@@ -664,12 +753,12 @@ def catalog_summary(model: CatalogModel, search: str, filters: Sequence[ColumnEl
 
 
 def catalog_suggestions(
-    model: CatalogModel, search: str, filters: Sequence[ColumnElement[bool]]
+    model: CatalogModel, search: str, filters: Sequence[ColumnElement[bool]], *, focused: bool = False
 ) -> list[tuple[str, str]]:
     """Return up to five matching (label, entity ID) pairs, preferring prefix matches."""
     if len(search) < 2:
         return []
-    stmt = _matching_entities(model, search, filters, production_context=True).order_by(None)
+    stmt = _matching_entities(model, search, filters, production_context=True, focused=focused).order_by(None)
     matches = stmt.subquery()
     label = matches.c.title if model is Text else matches.c.name
     labels = select(label.label("label"), matches.c.id).where(func.lower(label) != search.lower()).distinct()
@@ -933,11 +1022,23 @@ def count_entities[ModelT: SQLModel](model_cls: type[ModelT]) -> int:
         return session.exec(select(func.count()).select_from(model_cls)).one()
 
 
-def count_entities_many(*model_classes: type[SQLModel]) -> dict[type[SQLModel], int]:
+def count_entities_many(*model_classes: type[SQLModel], focused: bool = False) -> dict[type[SQLModel], int]:
     """Count multiple entity types in one database round trip."""
     if not model_classes:
         return {}
-    stmt = Select(*(select(func.count()).select_from(model_cls).scalar_subquery() for model_cls in model_classes))
+    stmt = Select(
+        *(
+            select(func.count())
+            .select_from(model_cls)
+            .where(
+                entity_filter(model_cls)
+                if focused and model_cls in (Organization, Person, Production, Text)
+                else true()
+            )
+            .scalar_subquery()
+            for model_cls in model_classes
+        )
+    )
     with get_session() as session:
         values = session.exec(stmt).one()
     return dict(zip(model_classes, values, strict=True))

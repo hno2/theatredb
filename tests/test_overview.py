@@ -93,7 +93,7 @@ def homepage(monkeypatch: pytest.MonkeyPatch, tmp_path) -> Iterator[HomepageFixt
     monkeypatch.setattr(
         overview,
         "count_entities_many",
-        lambda *models: {model: {Production: 1234, Person: 27}.get(model, 0) for model in models},
+        lambda *models, **kwargs: {model: {Production: 1234, Person: 27}.get(model, 0) for model in models},
     )
     app = AppTest.from_string(OVERVIEW_SCRIPT)
     app.query_params["verified_only"] = "0"
@@ -160,7 +160,7 @@ def test_selected_marker_has_internal_detail_link(homepage: HomepageFixture, mon
 def test_empty_homepage(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(overview, "list_matching_entities", lambda *args, **kwargs: [])
     monkeypatch.setattr(overview, "organization_coverage", lambda **kwargs: (0, 0, 0, []))
-    monkeypatch.setattr(overview, "count_entities_many", lambda *models: dict.fromkeys(models, 0))
+    monkeypatch.setattr(overview, "count_entities_many", lambda *models, **kwargs: dict.fromkeys(models, 0))
     app = AppTest.from_string(OVERVIEW_SCRIPT).run()
     assert not app.exception
     assert all(metric.value == "0" for metric in app.metric)
@@ -234,7 +234,7 @@ def test_quality_filter_keeps_map_directory_and_missing_positions_consistent(
     app = AppTest.from_file(APP).run()
     assert not app.exception
     assert app.toggle(key="_map_verified_only").value
-    assert app.toggle(key="_sidebar_verified_only").value
+    assert not app.sidebar.toggle
     assert app.metric[0].value == "2"
     assert set(app.dataframe[0].value["name"]) == {"Bühne [Mitte]", "Ohne Position"}
     assert list(app.dataframe[0].value.columns) == ["name", "city", "country", "detail"]
@@ -250,23 +250,26 @@ def test_toggles_sync_and_carry_filter_to_public_directory(homepage: HomepageFix
     app = AppTest.from_file(APP).run()
     assert not app.exception
     assert app.toggle(key="_map_verified_only").value
-    assert app.toggle(key="_sidebar_verified_only").value
+    assert not app.sidebar.toggle
     assert not app.dataframe
     app.toggle(key="_map_verified_only").set_value(False).run()
     assert not app.exception
-    assert not app.toggle(key="_sidebar_verified_only").value
     assert len(app.dataframe[0].value) == 3
     assert all("verified_only=0" in link for link in app.dataframe[0].value["detail"])
     app.switch_page("views/detail.py").run()
     assert not app.exception
-    assert not app.toggle(key="_sidebar_verified_only").value
     assert any("Burgtheater" in element.value for element in app.markdown)
-    app.toggle(key="_sidebar_verified_only").set_value(True).run()
+    app.switch_page("views/profile.py").run()
+    assert not app.toggle(key="_profile_verified_only").value
+    app.toggle(key="_profile_verified_only").set_value(True).run()
+    app.switch_page("views/detail.py").run()
     assert any("Keine geprüften Theater" in message.value for message in app.info)
     app.switch_page("views/overview.py").run()
     assert not app.exception
     assert app.toggle(key="_map_verified_only").value
-    assert app.toggle(key="_sidebar_verified_only").value
     assert not app.dataframe
-    app.toggle(key="_sidebar_verified_only").set_value(False).run()
+    app.switch_page("views/profile.py").run()
+    assert app.toggle(key="_profile_verified_only").value
+    app.toggle(key="_profile_verified_only").set_value(False).run()
+    app.switch_page("views/overview.py").run()
     assert not app.toggle(key="_map_verified_only").value

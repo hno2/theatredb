@@ -1,5 +1,6 @@
 import streamlit as st
 
+from frontend.focus import focused
 from frontend.i18n import gettext_text as _
 from frontend.public_data import public_facet_options
 
@@ -15,6 +16,8 @@ def verified_only() -> bool:
 def theatre_filter_link_params() -> dict[str, str | list[str]]:
     """Carry shared filters on links that reload the app."""
     params: dict[str, str | list[str]] = {} if verified_only() else {VERIFIED_ONLY: "0"}
+    if focused():
+        params["focus"] = "true"
     forms = st.query_params.get_all("tag_form")
     if "tag_form" in st.query_params:
         codes = {label: code for code, label in public_facet_options().get("form", [])}

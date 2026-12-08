@@ -22,6 +22,7 @@ from backend.date_precision import parse_date as parse_domain_date
 from backend.entity_management import entities_by_ids, get_organization_profile
 from backend.models import Source
 from backend.orif import orif_document
+from frontend.focus import focused
 from frontend.management.filters import (
     filter_panel,
     render_active_filters,
@@ -107,7 +108,7 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 @public_cache
 def load_organization_profile(entity_id: str, *, verified_only: bool = False) -> dict:
     """Reuse detached public profile data across reruns, for at most 30 seconds."""
-    return get_organization_profile(entity_id, verified_only=verified_only)
+    return get_organization_profile(entity_id, verified_only=verified_only, focused=focused())
 
 
 def parse_date(value: str | None) -> date | None:

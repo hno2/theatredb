@@ -169,6 +169,48 @@ msgstr "Quellen"
 msgid "Settings"
 msgstr "Einstellungen"
 
+msgid "Profile"
+msgstr "Profil"
+
+msgid "Account"
+msgstr "Konto"
+
+msgid "Sign in to manage your account and private collection."
+msgstr "Melden Sie sich an, um Ihr Konto und Ihre persönliche Sammlung zu verwalten."
+
+msgid "Your collection, ratings and reviews are private."
+msgstr "Ihre Sammlung, Bewertungen und Rezensionen sind privat."
+
+msgid "Hide other categories and productions tagged Oper & Operette."
+msgstr "Andere Sparten und Produktionen mit Oper & Operette ausblenden."
+
+msgid "Delete account"
+msgstr "Konto löschen"
+
+msgid "This permanently deletes your Abendzettel account, watchlist, visits, readings, ratings, reviews and lists. This cannot be undone. Catalogue records and your external sign-in provider account are not deleted."
+msgstr "Ihr Abendzettel-Konto, Ihre Merkliste, Besuche, Lektüren, Bewertungen, Rezensionen und Listen werden dauerhaft gelöscht. Dies kann nicht rückgängig gemacht werden. Katalogeinträge und Ihr Konto beim externen Anmeldeanbieter werden nicht gelöscht."
+
+msgid "I want to permanently delete my account and private collection."
+msgstr "Ich möchte mein Konto und meine persönliche Sammlung dauerhaft löschen."
+
+msgid "Delete account permanently"
+msgstr "Konto dauerhaft löschen"
+
+msgid "This deletes live account data, not backups or catalogue change records."
+msgstr "Gelöscht werden die aktiven Kontodaten, nicht Sicherungskopien oder Katalog-Änderungsnachweise."
+
+msgid "Please confirm account deletion."
+msgstr "Bitte bestätigen Sie die Kontolöschung."
+
+msgid "Account not found."
+msgstr "Konto nicht gefunden."
+
+msgid "Account deletion failed. Please reload and try again."
+msgstr "Kontolöschung fehlgeschlagen. Bitte laden Sie die Seite neu und versuchen Sie es erneut."
+
+msgid "Your account and private collection have been deleted."
+msgstr "Ihr Konto und Ihre persönliche Sammlung wurden gelöscht."
+
 msgid "Incomplete sign-in: the provider did not return an identifier."
 msgstr "Anmeldung unvollständig: Der Anbieter hat keine Kennung geliefert."
 

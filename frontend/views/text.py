@@ -6,15 +6,18 @@ import datetime as dt
 import uuid
 from html import escape
 from typing import Literal
-from urllib.parse import urlencode
 
 import pandas as pd
 import streamlit as st
+from sqlmodel import col, select
 
 from backend import library
 from backend.config import LINEAGE_LABELS, TEXT_GENRES, canonical_role, role_label
+from backend.focus import entity_filter
+from backend.models import Person
 from backend.texts import inherited_text_authors
 from backend.user_management import get_session
+from frontend.focus import focused
 from frontend.i18n import gettext_text as _
 from frontend.i18n import localized_field
 from frontend.management.filters import filter_panel, render_active_filters, render_sort
@@ -22,6 +25,7 @@ from frontend.public_data import public_cache
 from frontend.views.helpers import (
     entity_anchor,
     entity_link,
+    entity_url,
     has_coordinates,
     render_entity_title,
     render_tags,
@@ -78,7 +82,17 @@ def author_links(data: dict) -> list[str]:
 def source_author_links(text_id: str) -> list[tuple[str, str]]:
     """Load authors credited on predecessor texts, without duplicating credits."""
     with get_session() as session:
-        return [(str(person_id), name) for person_id, name in inherited_text_authors(session, uuid.UUID(text_id))]
+        authors = inherited_text_authors(session, uuid.UUID(text_id))
+        if focused():
+            allowed = set(
+                session.exec(
+                    select(Person.id).where(
+                        col(Person.id).in_([person_id for person_id, _ in authors]), entity_filter(Person)
+                    )
+                )
+            )
+            authors = [(person_id, name) for person_id, name in authors if person_id in allowed]
+        return [(str(person_id), name) for person_id, name in authors]
 
 
 def cast_range(data: dict, field: str = "total_cast") -> str:
@@ -111,7 +125,7 @@ def stagings(text_id: str | uuid.UUID) -> list[dict]:
 @public_cache
 def _stagings(text_id: uuid.UUID, today: dt.date) -> list[dict]:
     with get_session() as session:
-        return library.stagings(session, text_id, today=today)
+        return library.stagings(session, text_id, today=today, focused=focused())
 
 
 def _render_staging(row: dict, text_title: str = "") -> None:
@@ -160,7 +174,7 @@ def _render_staging_map(rows: list[dict], text_id: str, highlighted: str | None 
             "color": [255, 170, 0, 255] if entity_id == highlighted else STATUS_COLORS[row["status"]][1],
             "radius": 11 if entity_id == highlighted else 7,
             "draw_order": draw_order,
-            "detail": "detail?" + urlencode({"kind": "organization", "id": entity_id}),
+            "detail": entity_url("organization", entity_id, path="detail"),
         }
         for draw_order, (entity_id, row) in enumerate(
             sorted(

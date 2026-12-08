@@ -4,7 +4,8 @@ Run commands from the repository root.
 
 ## UI translations
 
-The sidebar language setting is session-local and defaults to German. Gettext
+The language setting under **sidebar username → Einstellungen** (or **Einstellungen**
+when signed out) is session-local and defaults to German. Gettext
 messages use English source strings and the German catalog at
 `frontend/locale/de/LC_MESSAGES/messages.po`. After editing the catalog, rebuild
 and commit its runtime binary:

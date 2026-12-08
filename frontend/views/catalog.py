@@ -22,6 +22,7 @@ from backend.entity_management import (
 from backend.models import Organization, Person, Production, Text
 from backend.search import SearchError, parse_search
 from backend.taxonomy import FACETS, LAYER_LABELS
+from frontend.focus import focused
 from frontend.i18n import gettext_text
 from frontend.management.filters import field_value_options, render_active_filters, render_filter_section, render_sort
 from frontend.management.uifactory import _FieldUI
@@ -116,7 +117,7 @@ CATALOGS: dict[str, tuple[CatalogModel, str, str, str, list[_FieldUI]]] = {
 
 @public_cache
 def _summary(kind: str) -> list[tuple[str, int]]:
-    return catalog_summary(CATALOGS[kind][0], "", [])
+    return catalog_summary(CATALOGS[kind][0], "", [], focused=focused())
 
 
 @public_cache

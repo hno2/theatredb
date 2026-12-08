@@ -16,6 +16,7 @@ from sqlmodel import SQLModel
 from backend import entity_management, user_management
 from backend.entity_management import CatalogModel
 from backend.taxonomy import facet_options
+from frontend.focus import focused
 
 
 @dataclass
@@ -50,13 +51,13 @@ def public_cache[**P, R](loader: Callable[P, R]) -> CachedRead[P, R]:
     """Share a 64-entry, 30-second public cache; local commits invalidate all loaders."""
 
     @st.cache_data(ttl=30, max_entries=64, show_spinner=False)
-    def cached(loader_key: tuple[str, str], scope: tuple[int, int], *args: P.args, **kwargs: P.kwargs) -> R:
+    def cached(loader_key: tuple[str, str], scope: tuple[int, int, bool], *args: P.args, **kwargs: P.kwargs) -> R:
         return loader(*args, **kwargs)
 
     @wraps(loader)
     def read(*args: P.args, **kwargs: P.kwargs) -> R:
         with _revision.lock:
-            scope = (id(user_management._get_engine()), _revision.value)
+            scope = (id(user_management._get_engine()), _revision.value, focused())
         return cached((loader.__module__, loader.__qualname__), scope, *args, **kwargs)
 
     result = cast(CachedRead[P, R], read)
@@ -85,7 +86,7 @@ def catalog_theatre_locations(search: str, filters: Sequence[ColumnElement[bool]
 def _catalog_theatre_locations(
     search: str, *, filter_key: tuple[str, ...], _filters: Sequence[ColumnElement[bool]]
 ) -> list[dict[str, Any]]:
-    return entity_management.catalog_theatre_locations(search, _filters)
+    return entity_management.catalog_theatre_locations(search, _filters, focused=focused())
 
 
 def catalog_page(
@@ -100,7 +101,7 @@ def catalog_page(
     descending: bool = True,
     relevance: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Key SQL filters by compiled values, while executing the original bound clauses."""
+    """Key SQL filters by compiled values, while executing the original clauses."""
     return _catalog_page(
         model,
         search,
@@ -139,6 +140,7 @@ def _catalog_page(
         sort_by=sort_by,
         descending=descending,
         relevance=relevance,
+        focused=focused(),
     )
 
 
@@ -153,7 +155,7 @@ def catalog_suggestions(
 def _catalog_suggestions(
     model: CatalogModel, search: str, *, filter_key: tuple[str, ...], _filters: Sequence[ColumnElement[bool]]
 ) -> list[tuple[str, str]]:
-    return entity_management.catalog_suggestions(model, search, _filters)
+    return entity_management.catalog_suggestions(model, search, _filters, focused=focused())
 
 
 @public_cache
@@ -161,7 +163,7 @@ def get_entity_graph[ModelT: SQLModel](
     model_cls: type[ModelT], entity_id: str, *, max_depth: int = 3
 ) -> dict[str, Any]:
     """Reuse detached detail data without changing API or management reads."""
-    return entity_management.get_entity_graph(model_cls, entity_id, max_depth=max_depth)
+    return entity_management.get_entity_graph(model_cls, entity_id, max_depth=max_depth, focused=focused())
 
 
 def get_people_productions(person_ids: list[str]) -> list[dict[str, Any]]:
@@ -172,12 +174,12 @@ def get_people_productions(person_ids: list[str]) -> list[dict[str, Any]]:
 @public_cache
 def get_person_works(person_id: str) -> list[dict[str, Any]]:
     """Cache a person's credited author and composer works."""
-    return entity_management.get_person_works(person_id)
+    return entity_management.get_person_works(person_id, focused=focused())
 
 
 @public_cache
 def _people_productions(person_ids: tuple[str, ...]) -> list[dict[str, Any]]:
-    return entity_management.get_people_productions(list(person_ids))
+    return entity_management.get_people_productions(list(person_ids), focused=focused())
 
 
 @public_cache

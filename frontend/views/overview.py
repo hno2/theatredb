@@ -13,8 +13,10 @@ from backend.entity_management import (
     organization_coverage,
     verified_organization_filter,
 )
+from backend.focus import entity_filter
 from backend.models import Award, Organization, Person, Production, Source, Text
 from backend.reconciliation import stable_digest
+from frontend.focus import focused
 from frontend.i18n import gettext_text as _
 from frontend.views.helpers import has_coordinates, theatre_city
 from frontend.views.settings import render_verified_toggle, theatre_filter_link_params, verified_only
@@ -104,6 +106,8 @@ def _render_theatre_search(only_verified: bool, total: int) -> None:
     ).strip()
     render_verified_toggle("_map_verified_only")
     filters = (verified_organization_filter(),) if only_verified else ()
+    if focused():
+        filters += (entity_filter(Organization),)
     data = organization_data(list_matching_entities(Organization, search, filters=filters))
     positions = data[["lat", "lon"]].itertuples(index=False, name=None)
     visible = data.take([index for index, valid in enumerate(starmap(has_coordinates, positions)) if valid])
@@ -163,15 +167,19 @@ def render_overview() -> None:
     )
 
     only_verified = verified_only()
-    total, positioned, places, top = organization_coverage(verified_only=only_verified)
-    counts = count_entities_many(Production, Person, Text, Award, Source)
+    total, positioned, places, top = organization_coverage(verified_only=only_verified, focused=focused())
+    counts = count_entities_many(Production, Person, Text, Award, Source, focused=focused())
 
     st.space("small")
     metrics = [
         (_("Theatres & organizations"), total, _("Theatres and organizations matching the selected setting.")),
         (_("Cities"), places, _("Cities of displayed theatres and organizations; missing cities are excluded.")),
-        (_("Productions"), counts[Production], _("All productions recorded in the database.")),
-        (_("People"), counts[Person], _("All people recorded in the database.")),
+        (
+            _("Productions"),
+            counts[Production],
+            _("All productions recorded in the database.") if not focused() else None,
+        ),
+        (_("People"), counts[Person], _("All people recorded in the database.") if not focused() else None),
     ]
     for column, (label, value, help_text) in zip(st.columns(4), metrics, strict=True):
         column.metric(label, f"{value:,}".replace(",", "."), help=help_text)

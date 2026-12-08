@@ -4,12 +4,15 @@ import uuid
 from html import escape
 
 import streamlit as st
+from sqlmodel import col, select
 
 from backend import library
+from backend.focus import entity_filter
 from backend.models import Production, Text
 from backend.search import SearchError, parse_search
 from backend.user_management import get_session
 from frontend.auth import Principal, login_button, principal
+from frontend.focus import focused
 from frontend.management.filters import filter_panel, render_active_filters
 from frontend.public_data import catalog_page
 from frontend.views.helpers import entity_anchor, theatre_label
@@ -28,6 +31,23 @@ if user is None:
 with get_session() as session:
     entries = library.collection(session, user.id)
     lists = library.playlists(session, user.id)
+    if focused():
+        ids = {
+            model: set(
+                session.exec(
+                    select(model.id).where(
+                        col(model.id).in_([entry["target_id"] for entry in entries if entry["kind"] == kind]),
+                        entity_filter(model),
+                    )
+                )
+            )
+            for kind, model in (("production", Production), ("text", Text))
+        }
+        entries = [
+            entry
+            for entry in entries
+            if uuid.UUID(str(entry["target_id"])) in ids[Production if entry["kind"] == "production" else Text]
+        ]
 
 
 def card(entry: dict, key: str, owner: Principal) -> None:

@@ -89,6 +89,7 @@ def test_catalog_cache_keys_and_independent_snapshots(cache_db) -> None:
         assert queries
 
 
+
 def test_commit_invalidates_graph_and_rollback_preserves_cache(cache_db) -> None:
     engine, ids, queries = cache_db
     assert public_data.get_entity_graph(Person, ids[0], max_depth=0)["name"] == "Alpha"
@@ -166,11 +167,11 @@ def test_person_sets_and_staging_dates_are_cache_keys(cache_db, monkeypatch) -> 
     monkeypatch.setattr(entity_management, "get_people_productions", people)
     assert public_data.get_people_productions(ids + ids) == [{"id": "public"}]
     assert public_data.get_people_productions(list(reversed(ids))) == [{"id": "public"}]
-    people.assert_called_once_with(sorted(ids))
+    people.assert_called_once_with(sorted(ids), focused=False)
     staging = Mock(return_value=[])
     monkeypatch.setattr(text_view.library, "stagings", staging)
     text_view._stagings(UUID(ids[0]), date(2026, 1, 1))
     text_view._stagings(UUID(ids[0]), date(2026, 1, 1))
     text_view._stagings(UUID(ids[0]), date(2026, 1, 2))
     assert staging.call_count == 2
-    assert staging.call_args.kwargs == {"today": date(2026, 1, 2)}
+    assert staging.call_args.kwargs == {"today": date(2026, 1, 2), "focused": False}

@@ -46,6 +46,22 @@ def find_or_create_user(session: Session, key: str, display_name: str | None, *,
     return user
 
 
+def delete_account(session: Session, user_id: uuid.UUID) -> None:
+    """Delete an authenticated user's account and private collection; caller commits."""
+    user = session.exec(select(User).where(User.id == user_id).with_for_update()).first()
+    if user is None:
+        raise ValueError("Account not found.")
+    entries = select(LibraryEntry.id).where(LibraryEntry.user_id == user_id)
+    lists = select(Playlist.id).where(Playlist.user_id == user_id)
+    session.exec(
+        delete(PlaylistItem).where(col(PlaylistItem.entry_id).in_(entries) | col(PlaylistItem.playlist_id).in_(lists))
+    )
+    session.exec(delete(LibraryVisit).where(col(LibraryVisit.entry_id).in_(entries)))
+    session.exec(delete(LibraryEntry).where(col(LibraryEntry.user_id) == user_id))
+    session.exec(delete(Playlist).where(col(Playlist.user_id) == user_id))
+    session.delete(user)
+
+
 def _column(kind: str):  # ruff: ignore[missing-return-type-private-function]
     if kind not in TARGETS:
         raise ValueError(f"Unknown target kind: {kind}")
@@ -277,18 +293,25 @@ def collection(session: Session, user_id: uuid.UUID) -> list[dict[str, Any]]:
     ]
 
 
-def stagings(session: Session, text_id: uuid.UUID, *, today: dt.date | None = None) -> list[dict[str, Any]]:
+def stagings(
+    session: Session, text_id: uuid.UUID, *, today: dt.date | None = None, focused: bool = False
+) -> list[dict[str, Any]]:
     """Productions of this text and its translations/adaptations, upcoming premieres first, then recent ones.
 
     shortcut: premieres only, not performance dates; add a Performance table when a programme source exists.
     """
     today = today or dt.datetime.now(dt.UTC).date()
     family = [text.id for text in work_family(session, text_id)]
-    rows = session.exec(
+    stmt = (
         select(Production, Organization)
         .outerjoin(Organization, col(Organization.id) == Production.organization_id)
         .where(col(Production.text_id).in_(family))
-    ).all()
+    )
+    if focused:
+        from backend.focus import production_filter  # ruff: ignore[import-outside-top-level]
+
+        stmt = stmt.where(production_filter())
+    rows = session.exec(stmt).all()
     card_tags = production_card_tags(session, [production for production, _ in rows])
     result = []
     for production, organization in rows:

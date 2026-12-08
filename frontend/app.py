@@ -5,29 +5,13 @@ import streamlit as st
 from frontend.analytics import render_tracker
 from frontend.auth import current_user, login_button
 from frontend.i18n import gettext_text as _
-from frontend.version import render_github_link
-from frontend.views.settings import render_verified_toggle
 
 _STATIC = Path(__file__).parent / "static"
 st.set_page_config(page_title="Abendzettel", page_icon=str(_STATIC / "abendzettel-favicon.svg"), layout="wide")
 st.logo(str(_STATIC / "abendzettel-wordmark.svg"), size="large")
 
-with st.sidebar:
-    st.toggle("English", key="_language_english")
-
 user = current_user()
 st.session_state["_principal"] = user
-with st.sidebar:
-    if user is None:
-        st.caption(_("Keep your watchlist, stars and lists?"))
-        login_button("sidebar_login")
-    else:
-        st.caption(f":material/person: {user.name}")
-        if user.dev:
-            st.caption(_(":orange-badge[:material/developer_mode: Development access]"))
-        if st.user.get("is_logged_in"):
-            st.button(_("Sign out"), icon=":material/logout:", on_click=st.logout)
-
 if "_flash" in st.session_state:
     st.toast(st.session_state.pop("_flash"), icon=":material/check:")
 pages = {
@@ -50,6 +34,7 @@ pages = {
             url_path="statistiken",
         ),
         st.Page("views/collection.py", title=_("My collection"), icon=":material/bookmarks:", url_path="sammlung"),
+        st.Page("views/profile.py", title=_("Profile"), icon=":material/person:", url_path="profil", visibility="hidden"),
         st.Page("views/detail.py", title=_("Details"), url_path="detail", visibility="hidden"),
         st.Page("views/legal.py", title="Impressum & Datenschutz", url_path="rechtliches", visibility="hidden"),
     ],
@@ -75,11 +60,16 @@ if not (user and user.is_admin):
     del pages[_("Management")]
 nav = st.navigation(pages)
 render_tracker()
-if nav.url_path in {"", "detail", "theater"}:
-    with st.sidebar:
-        st.subheader(_("Settings"))
-        render_verified_toggle("_sidebar_verified_only")
 with st.sidebar:
-    render_github_link()
+    if user is None:
+        st.caption(_("Keep your watchlist, stars and lists?"))
+        login_button("sidebar_login")
+        st.page_link("views/profile.py", label=_("Settings"), icon=":material/settings:")
+    else:
+        st.page_link("views/profile.py", label=user.name, icon=":material/person:")
+        if user.dev:
+            st.caption(_(":orange-badge[:material/developer_mode: Development access]"))
+        if st.user.get("is_logged_in"):
+            st.button(_("Sign out"), icon=":material/logout:", on_click=st.logout)
     st.page_link("views/legal.py", label="Impressum · Datenschutz · Nutzungsbedingungen")
 nav.run()

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import streamlit as st
 
 from backend.library import find_or_create_user
+from backend.models import User
 from backend.user_management import get_session  # also loads .env
 from frontend.i18n import gettext_text as _
 
@@ -49,6 +50,8 @@ def login_provider() -> str | bool | None:
 
 def current_user() -> Principal | None:
     """Real OIDC identity wins; the dev user only exists when explicitly enabled."""
+    if st.session_state.get("_account_deleted"):
+        return None
     if st.user.get("is_logged_in"):
         issuer, subject = st.user.get("iss"), st.user.get("sub")
         if not issuer or not subject:
@@ -60,7 +63,15 @@ def current_user() -> Principal | None:
     else:
         return None
     with get_session() as session:
-        user = find_or_create_user(session, key, str(name or "") or None, is_admin=admin)
+        previous = principal()
+        if previous is None:
+            user = find_or_create_user(session, key, str(name or "") or None, is_admin=admin)
+        else:
+            user = session.get(User, previous.id)
+            if user is None or user.username != key:
+                st.session_state.clear()
+                st.session_state["_account_deleted"] = True
+                return None
         if not user.is_active:
             return None
         return Principal(user.id, user.display_name or _("Me"), user.is_admin, dev)
