@@ -1,4 +1,4 @@
-"""Commit information shown in the sidebar."""
+"""Commit information shown in the imprint."""
 
 import logging
 import os
@@ -31,7 +31,7 @@ def current_commit() -> str | None:
                 stderr=subprocess.DEVNULL,
             ).strip()
         except OSError, subprocess.CalledProcessError:
-            logger.warning("Cannot determine Git commit for sidebar link")
+            logger.warning("Cannot determine Git commit for imprint link")
             return None
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         logger.warning("Invalid or missing THEATERDB_COMMIT for sidebar link")
