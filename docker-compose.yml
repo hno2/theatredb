@@ -99,6 +99,40 @@ services:
     volumes:
       - crawl-data:/app/data/crawls
 
+  umami:
+    image: ghcr.io/umami-software/umami:3.5.1
+    profiles: ["analytics"]
+    restart: always
+    init: true
+    ports:
+      - "127.0.0.1:3001:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - path: ./data/umami/umami.env
+        required: false
+    environment:
+      DISABLE_TELEMETRY: "1"
+      PRIVATE_MODE: "1"
+      SALT_ROTATION: day
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/api/heartbeat >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    networks:
+      - default
+      - web
+    labels:
+      - "traefik.enable=${UMAMI_TRAEFIK_ENABLED:-false}"
+      - "traefik.docker.network=web"
+      - "traefik.http.routers.theater-analytics.rule=Host(`analytics.theater.simonklug.de`)"
+      - "traefik.http.routers.theater-analytics.entrypoints=websecure"
+      - "traefik.http.routers.theater-analytics.tls.certresolver=letsencrypt"
+      - "traefik.http.services.theater-analytics.loadbalancer.server.port=3000"
+
 volumes:
   crawl-data:
 

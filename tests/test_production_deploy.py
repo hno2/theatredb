@@ -37,6 +37,17 @@ def test_api_compose_routes_and_uses_release_image() -> None:
     assert "healthcheck" in production["services"]["api"]
 
 
+def test_umami_is_private_until_explicitly_enabled() -> None:
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
+    umami = compose["services"]["umami"]
+    assert umami["profiles"] == ["analytics"]
+    assert umami["ports"] == ["127.0.0.1:3001:3000"]
+    assert "traefik.enable=${UMAMI_TRAEFIK_ENABLED:-false}" in umami["labels"]
+    assert any("Host(`analytics.theater.simonklug.de`)" in label for label in umami["labels"])
+    assert umami["env_file"][0]["path"] == "./data/umami/umami.env"
+    assert umami["environment"]["SALT_ROTATION"] == "day"
+
+
 def test_production_workflow_deploys_pushes_to_main() -> None:
     workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
     assert workflow["on"]["push"]["branches"] == ["main"]

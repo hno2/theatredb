@@ -172,6 +172,89 @@ to GHCR, and deploys its digest to the existing Compose project. The GitHub
 The image embeds the tested commit SHA for the sidebar GitHub link, including
 when rolling back to an older image.
 
+### Umami analytics
+
+Umami uses the existing PostgreSQL server, but its own database and login. Its
+Compose service is opt-in (`analytics` profile); application releases do not
+recreate it. Its credentials live in ignored `data/umami/umami.env`, not the
+app's `.env`. The tracker is enabled only with `UMAMI_WEBSITE_ID`, and only on
+`theater.simonklug.de`. It ignores URL queries, fragments and referrers, honors
+Do Not Track, and offers a browser-local opt-out on the legal page.
+
+On the vserver, point DNS for `analytics.theater.simonklug.de` to the server
+and ensure Traefik can issue its HTTPS certificate. From the existing production
+checkout, after this change is on `main` and its app image is deployed:
+
+```bash
+git pull --ff-only origin main
+PROJECT=$(docker ps \
+  --filter "label=com.docker.compose.project.working_dir=$PWD" \
+  --filter label=com.docker.compose.service=db \
+  --format '{{.Label "com.docker.compose.project"}}')
+[[ $PROJECT =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "Expected one running database" >&2; exit 1; }
+```
+
+Create credentials and the separate database **once**. This refuses to overwrite
+an existing credentials file. If database creation fails, retain that file and
+inspect the existing role and database before retrying; do not delete them.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  mkdir -p data/umami
+  chmod 700 data/umami
+  [[ ! -e data/umami/umami.env ]] || { echo "Umami credentials already exist" >&2; exit 1; }
+  password=$(openssl rand -hex 32)
+  printf 'DATABASE_URL=postgresql://umami:%s@db:5432/umami\nAPP_SECRET=%s\nTWO_FACTOR_ENCRYPTION_KEY=%s\n' \
+    "$password" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > data/umami/umami.env
+  printf "CREATE ROLE umami LOGIN PASSWORD '%s';\nCREATE DATABASE umami OWNER umami;\n" "$password" |
+    docker compose -p "$PROJECT" exec -T db sh -ec \
+      'export PGPASSWORD="${POSTGRES_PASSWORD:-}"; exec psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -d postgres'
+)
+docker compose -p "$PROJECT" --profile analytics up -d --no-deps --wait --wait-timeout 180 umami
+docker compose -p "$PROJECT" logs --tail=50 umami
+curl -fsS http://127.0.0.1:3001/api/heartbeat
+```
+
+Traefik routing is disabled initially so the default login is not public.
+From your workstation, open an SSH tunnel to the vserver:
+
+```bash
+ssh -L 3001:127.0.0.1:3001 USER@VSERVER
+```
+
+Open `http://127.0.0.1:3001` on your workstation, sign in as `admin` / `umami`,
+change the default password, enable two-factor authentication, and add
+`theater.simonklug.de` as a website. Back on the vserver, add
+`UMAMI_TRAEFIK_ENABLED=true` to the existing `.env`, then enable HTTPS routing:
+
+```bash
+docker compose -p "$PROJECT" --profile analytics up -d --no-deps --force-recreate --wait --wait-timeout 180 umami
+curl -fsS https://analytics.theater.simonklug.de/api/heartbeat
+```
+
+Add the website ID to the app's
+existing `.env` as `UMAMI_WEBSITE_ID=...` (replace any earlier entry; do not
+overwrite the rest of the file). Recreate the app using its currently deployed
+image:
+
+```bash
+THEATREDB_IMAGE=$(docker inspect --format '{{.Config.Image}}' "$(docker compose -p "$PROJECT" ps -q app)")
+export THEATREDB_IMAGE
+docker compose -p "$PROJECT" -f docker-compose.yml -f /usr/local/lib/theatredb/compose.production.yml \
+  up -d --no-deps --no-build --wait app
+curl -fsS https://theater.simonklug.de/_stcore/health
+```
+
+Verify a pageview in Umami, then test the legal page's opt-out in the same
+browser. Disable tracking by removing `UMAMI_WEBSITE_ID` and recreating the app.
+Umami keeps data indefinitely until manually deleted. The existing deploy backup
+contains only the TheatreDB database, **not** Umami: separately back up and
+test restoring the `umami` database and its credentials if analytics data must
+be preserved. Review the privacy notice and the legitimate-interest basis with
+qualified counsel before enabling tracking.
+
 ### Procrastinate schema upgrades
 
 Alembic does not apply Procrastinate's SQL schema migrations. When upgrading to

@@ -2,6 +2,7 @@ from pathlib import Path
 
 import streamlit as st
 
+from frontend.analytics import render_tracker
 from frontend.auth import current_user, login_button
 from frontend.i18n import gettext_text as _
 from frontend.version import render_github_link
@@ -50,6 +51,7 @@ pages = {
         ),
         st.Page("views/collection.py", title=_("My collection"), icon=":material/bookmarks:", url_path="sammlung"),
         st.Page("views/detail.py", title=_("Details"), url_path="detail", visibility="hidden"),
+        st.Page("views/legal.py", title="Impressum & Datenschutz", url_path="rechtliches", visibility="hidden"),
     ],
     # Pages left out of st.navigation cannot be opened, so this is the access check for management.
     _("Management"): [
@@ -72,10 +74,12 @@ pages = {
 if not (user and user.is_admin):
     del pages[_("Management")]
 nav = st.navigation(pages)
+render_tracker()
 if nav.url_path in {"", "detail", "theater"}:
     with st.sidebar:
         st.subheader(_("Settings"))
         render_verified_toggle("_sidebar_verified_only")
 with st.sidebar:
     render_github_link()
+    st.page_link("views/legal.py", label="Impressum · Datenschutz · Nutzungsbedingungen")
 nav.run()
