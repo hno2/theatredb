@@ -461,9 +461,10 @@ def test_live_search_filters_list_without_hiding_sources(profile: ProfileFixture
     assert any("Setze die Filter zurück" in element.value for element in app.info)
 
 
-def test_theatre_shows_venues_memberships_and_credit_summary(profile: ProfileFixture) -> None:
+@pytest.mark.parametrize("venues", [[{"Großes Haus": "500"}, {"Studio": ""}], {"Großes Haus": 500, "Studio": None}])
+def test_theatre_shows_venues_memberships_and_credit_summary(profile: ProfileFixture, venues: object) -> None:
     app, data, links = profile
-    data["venues"] = [{"Großes Haus": "500"}, {"Studio": ""}]
+    data["venues"] = venues
     data["memberships"] = [
         {
             "person": {"id": "director", "name": "Alex"},

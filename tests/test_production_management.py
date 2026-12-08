@@ -4,7 +4,7 @@ from datetime import datetime as dt
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine, event, update
 from sqlmodel import Session, SQLModel, create_engine, select
 from streamlit.testing.v1 import AppTest
 
@@ -700,12 +700,123 @@ def test_organization_table_starts_with_name_and_clickable_websites(db) -> None:
 
     assert not app.exception
     table = app.dataframe[0]
-    assert list(table.proto.column_order[:3]) == ["name", "url", "url_plays"]
+    assert list(table.proto.column_order[:4]) == ["Auswahl", "name", "url", "url_plays"]
     config = json.loads(table.proto.columns)
     assert config["url"]["type_config"]["type"] == "link"
     assert config["url_plays"]["type_config"]["type"] == "link"
     assert config["url"]["label"] == "Website"
     assert config["url_plays"]["label"] == "Spielplan"
+
+
+def test_organization_editor_preserves_venues_and_offers_existing_tags_and_types(db) -> None:
+    theater = Organization(
+        name="Theater", type="Stadttheater", tags=["Oper"], venues={"Großes Haus": 500, "Studio": None}
+    )
+    with Session(db) as session:
+        session.add_all([theater, Organization(name="Other", type="Festival", tags=["Tanz"])])
+        session.commit()
+        identifier = theater.id
+    app = AppTest.from_file(str(PRODUCTION_APP.with_name("organizations.py"))).run()
+    table_key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
+    index = app.dataframe[0].value["name"].tolist().index("Theater")
+    app.session_state[table_key] = {
+        "edited_rows": {index: {"Auswahl": True}},
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    app.run()
+    assert not app.exception
+    tags = app.multiselect(key=f"edit_organization_{identifier}_field_tags")
+    assert tags.value == ["Oper"]
+    assert "Tanz" in tags.options
+    kind = app.selectbox(key=f"edit_organization_{identifier}_field_type")
+    assert kind.value == "Stadttheater" and "Festival" in kind.options
+    venue_editor = app.dataframe[1]
+    assert venue_editor.value.to_dict("records") == [
+        {"Name": "Großes Haus", "Plätze": "500"},
+        {"Name": "Studio", "Plätze": ""},
+    ]
+    tags.set_value(["Oper", "Tanz"])
+    kind.select("Festival")
+    next(button for button in app.button if button.label == "Save").click().run()
+    assert not app.exception and not app.error
+    with Session(db) as session:
+        saved = session.get(Organization, identifier)
+        assert saved is not None
+        assert saved.tags == ["Oper", "Tanz"] and saved.type == "Festival"
+        assert saved.venues == {"Großes Haus": 500, "Studio": None}
+
+
+def test_organization_editor_rejects_duplicate_venues(db) -> None:
+    with Session(db) as session:
+        theater = Organization(name="Theater", venues={"Studio": 100})
+        session.add(theater)
+        session.commit()
+        identifier = theater.id
+    app = AppTest.from_file(str(PRODUCTION_APP.with_name("organizations.py"))).run()
+    key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
+    app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.run()
+    venue_key = f"edit_organization_{identifier}_field_venues"
+    app.session_state[venue_key] = {
+        "edited_rows": {},
+        "added_rows": [{"Name": "Studio", "Plätze": "200"}],
+        "deleted_rows": [],
+    }
+    next(button for button in app.button if button.label == "Save").click().run()
+    assert not app.exception
+    assert any("eindeutige" in error.value for error in app.error), [error.value for error in app.error]
+    with Session(db) as session:
+        assert session.get(Organization, identifier).venues == {"Studio": 100}
+
+
+def test_organization_table_edits_and_deletes_selected_record(db) -> None:
+    theater = Organization(name="Theater", address_locality="Berlin")
+    with Session(db) as session:
+        session.add(theater)
+        session.commit()
+        identifier = theater.id
+    app = AppTest.from_file(str(PRODUCTION_APP.with_name("organizations.py"))).run()
+    key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
+    app.session_state[key] = {"edited_rows": {0: {"address_locality": "Bonn"}}, "added_rows": [], "deleted_rows": []}
+    app.run()
+    assert not app.exception and not app.error
+    with Session(db) as session:
+        assert session.get(Organization, identifier).address_locality == "Bonn"
+    key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
+    app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.run()
+    next(button for button in app.button if button.label == "Delete").click().run()
+    assert not app.exception
+    with Session(db) as session:
+        assert session.get(Organization, identifier) is None
+
+
+def test_organization_editor_handles_legacy_venue_list(db) -> None:
+    with Session(db) as session:
+        theater = Organization(name="Theater")
+        session.add(theater)
+        session.flush()
+        identifier = theater.id
+        session.exec(
+            update(Organization)
+            .where(Organization.id == identifier)
+            .values(venues=[{"Großes Haus": "500"}, {"Studio": ""}])
+        )
+        session.commit()
+    app = AppTest.from_file(str(PRODUCTION_APP.with_name("organizations.py"))).run()
+    key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
+    app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.run()
+    assert not app.exception
+    assert app.dataframe[1].value.to_dict("records") == [
+        {"Name": "Großes Haus", "Plätze": "500"},
+        {"Name": "Studio", "Plätze": ""},
+    ]
+    next(button for button in app.button if button.label == "Save").click().run()
+    assert not app.exception and not app.error
+    with Session(db) as session:
+        assert session.get(Organization, identifier).venues == {"Großes Haus": 500, "Studio": None}
 
 
 def test_person_table_starts_with_name_type_and_life_dates(db) -> None:

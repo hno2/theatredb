@@ -397,8 +397,67 @@ def _render_json(field: _FieldUI, d: dict | None, key: str) -> FormValue:
         return d
 
 
+def _render_venues(field: _FieldUI, value: object, key: str) -> dict:
+    venues = [value] if isinstance(value, dict) else value if isinstance(value, list) else []
+    rows = [
+        {"Name": name, "Plätze": "" if seats is None else str(seats)}
+        for venue in venues
+        for name, seats in venue.items()
+    ]
+    frame = pd.DataFrame(rows, columns=["Name", "Plätze"], dtype="string")
+    st.caption(field.label)
+    edited = (
+        st.data_editor(
+            frame,
+            key=key,
+            num_rows="dynamic",
+            hide_index=True,
+            column_config={
+                "Name": st.column_config.TextColumn("Name"),
+                "Plätze": st.column_config.TextColumn("Plätze"),
+            },
+            alt="Spielstätten und Platzzahlen bearbeiten",
+        )
+        .fillna("")
+        .to_dict(orient="records")
+    )
+    return {"rows": edited}
+
+
+def _resolve_form_values(fields: list[_FieldUI], values: dict[str, Any]) -> dict[str, Any]:
+    for field in fields:
+        if field.kind != "venues":
+            continue
+        venues: dict[str, int | None] = {}
+        for row in values[field.name]["rows"]:
+            name, seats = row["Name"].strip(), row["Plätze"].strip()
+            if not name or name in venues:
+                raise ValueError("Spielstätten benötigen eindeutige, nicht leere Namen.")
+            if seats and (not seats.isdecimal() or int(seats) < 0):
+                raise ValueError("Platzzahlen müssen nichtnegative ganze Zahlen sein.")
+            venues[name] = int(seats) if seats else None
+        values[field.name] = venues or None
+    return values
+
+
 def _render_text(field: _FieldUI, d: str | None, key: str) -> FormValue:
     return st.text_input(field.label, value="" if d is None else d, key=key).strip() or None
+
+
+def _render_choice(field: _FieldUI, d: str | None, key: str) -> FormValue:
+    if field.kind == "free_choice":
+        options = list(dict.fromkeys([*(field.options or []), *([d] if d else [])]))
+        return st.selectbox(
+            field.label, options, index=options.index(d) if d in options else None, key=key, accept_new_options=True
+        )
+    options = [None, *(field.options or [])]
+    return st.selectbox(
+        field.label,
+        options,
+        index=options.index(d) if d in options else 0,
+        format_func=lambda v: "—" if v is None else (field.option_labels or {}).get(v, v),
+        key=key,
+    )
 
 
 def _render_field(
@@ -430,19 +489,12 @@ def _render_field(
             val = _render_multiselect(field, d, key)
         case "list_text":
             val = _render_list_text(field, d, key)
-        case "json":
-            val = _render_json(field, d, key)
+        case "json" | "venues":
+            val = _render_venues(field, d, key) if field.kind == "venues" else _render_json(field, d, key)
+        case "free_choice" | "choice":
+            val = _render_choice(field, d, key)
         case "fk_select":
             val = _render_fk_select(field, d, form_key=form_key, accept_new=accept_new_fk)
-        case "choice":
-            options = [None, *(field.options or [])]
-            val = st.selectbox(
-                field.label,
-                options,
-                index=options.index(d) if d in options else 0,
-                format_func=lambda v: "—" if v is None else (field.option_labels or {}).get(v, v),
-                key=key,
-            )
         case _:
             val = _render_text(field, d, key)
 
@@ -1054,7 +1106,11 @@ def _page_linked_texts(df: pd.DataFrame) -> list[list[str]]:
     ]
 
 
-INLINE_FIELDS = {"person": ("born", "died", "nationality"), "text": ("published", "languages")}
+INLINE_FIELDS = {
+    "person": ("born", "died", "nationality"),
+    "text": ("published", "languages"),
+    "organization": ("address_locality", "region"),
+}
 
 
 def _autosave_table(model_cls: type[SQLModel], original: pd.DataFrame, key: str, kind: str, actor: str | None) -> bool:
@@ -1099,7 +1155,7 @@ def _render_inline_table(
         st.session_state[selection_key] = epoch
     selected = st.session_state.get(f"table_selected_{kind}", [])
     view.insert(0, "Auswahl", view.index.isin(selected))
-    label = "name" if kind == "person" else "title"
+    label = "title" if kind == "text" else "name"
     order = [
         "Auswahl",
         label,
@@ -1114,13 +1170,16 @@ def _render_inline_table(
     ]
     config = {
         "Auswahl": st.column_config.CheckboxColumn("Auswahl", width="small"),
-        label: st.column_config.TextColumn("Name" if kind == "person" else "Titel", width="medium"),
+        label: st.column_config.TextColumn("Titel" if kind == "text" else "Name", width="medium"),
     }
     if kind == "person":
         config["type"] = st.column_config.ListColumn("Typ")
     if kind == "text":
         config["Autoren"] = st.column_config.ListColumn("Autor")
         config["linked_texts"] = st.column_config.ListColumn("Verknüpfte Texte")
+    if kind == "organization":
+        config.update(_management_column_config(view, model_cls))
+        order = ["Auswahl", *(_management_column_order(view, model_cls) or [])]
     dates = getattr(model_cls, "date_fields", ())
     for field in INLINE_FIELDS[kind]:
         config[field] = st.column_config.TextColumn(
@@ -1289,7 +1348,7 @@ def _render_edit_form(
             st.error(edit_errors.global_error)
         if save.form_submit_button("Save", icon=":material/save:", width="stretch", type="primary"):
             try:
-                resolved = _resolve_new_entities(vals, actor)
+                resolved = _resolve_new_entities(_resolve_form_values(fields, vals), actor)
                 update_entity(model_cls, entity_id=str(sel_row["id"]), payload=resolved, actor_id=actor)
             except Exception as exc:  # ruff: ignore[blind-except]
                 _FormErrors(*_extract_validation_errors(exc)).save(edit_form_key)
@@ -1316,7 +1375,7 @@ def _render_add_form(model_cls: type[SQLModel], fields: list[_FieldUI], actor: s
             st.error(add_errors.global_error)
         if st.form_submit_button("Add", icon=":material/add_circle:", width="stretch", type="primary"):
             try:
-                resolved = _resolve_new_entities(vals, actor)
+                resolved = _resolve_new_entities(_resolve_form_values(fields, vals), actor)
                 create_entity(model_cls, payload=resolved, actor_id=actor)
             except Exception as exc:  # ruff: ignore[blind-except]
                 _FormErrors(*_extract_validation_errors(exc)).save(add_form_key)
@@ -1369,7 +1428,7 @@ def _render_bulk_edit_form(
 ) -> None:
     st.subheader(f"{len(rows)} Einträge gemeinsam bearbeiten")
     st.caption("Nur gewählte Felder werden geändert. „Mehrere“ bedeutet unterschiedliche Werte.")
-    fields = [field for field in fields if field.name not in QUALITY_FIELDS and field.kind != "json"]
+    fields = [field for field in fields if field.name not in QUALITY_FIELDS and field.kind not in {"json", "venues"}]
     defaults, mixed, summary = _bulk_field_summary(fields, rows)
     st.dataframe(summary, hide_index=True, alt="Gemeinsame und unterschiedliche Feldwerte der Auswahl")
     key = f"bulk_{model_cls.__name__.lower()}_{stable_digest(sorted(str(row['id']) for row in rows))}"
@@ -1582,7 +1641,7 @@ def render_sqlmodel_crud(
     Args:
         model_cls: The SQLModel class to render the CRUD UI for.
         title: Optional title for the page. Defaults to the model class name.
-        merge_kind: Enable native people/text table merges for this entity type.
+        merge_kind: Enable native table merges for this entity type.
         selected_callback: Render additional detail for the selected entity.
         bulk_callback: Render additional editing for multiple selected entities.
         tabbed_relations: Put editing and each relation in lazy tabs with relation counts.

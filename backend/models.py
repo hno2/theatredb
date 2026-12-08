@@ -445,7 +445,7 @@ class Organization(SourceMixin, DomainModel, table=True):
     founded_precision: DatePrecision | None = None
     closed: dt.datetime | None = Field(default=None, sa_type=DateTime)
     closed_precision: DatePrecision | None = None
-    venues: dict[str, int] | None = Field(default=None, sa_column=Column(JSON))  # format {"Name": "Seats"}
+    venues: dict[str, int | None] | None = Field(default=None, sa_column=Column(JSON))
     general_verified_at: dt.datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
     general_verified_by: str | None = None
     general_verification_evidence: str | None = Field(default=None, sa_type=SQLText)

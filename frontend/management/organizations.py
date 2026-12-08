@@ -1,6 +1,8 @@
 from backend.data_quality import QUALITY_FIELDS
+from backend.entity_management import get_unique_field_values
 from backend.models import EntityType, Organization, OrganizationMembership, Person
 from frontend.management.authority import render_authority_panel
+from frontend.management.filters import field_value_options
 from frontend.management.quality import render_quality_editor
 from frontend.management.seasons import current_season_count, render_season_editor
 from frontend.management.uifactory import render_sqlmodel_crud
@@ -12,13 +14,26 @@ def _selected(row: dict) -> None:
 
 def main() -> None:
     """Render organization management page."""
+    types = field_value_options(Organization, "type")
+    tags = field_value_options(Organization, "tags")
     render_sqlmodel_crud(
         model_cls=Organization,
+        merge_kind="organization",
         field_overrides={
             **{field: {"exclude": True} for field in QUALITY_FIELDS},
             "latitude": {"exclude": True},  # TODO: Should be added by geocoding, but currently is not
             "longitude": {"exclude": True},
-            "tags": {"label": "Schlagworte"},
+            "type": {
+                "kind": "free_choice",
+                "label": "Typ",
+                "options": types if types is not None else get_unique_field_values(Organization, "type"),
+            },
+            "tags": {
+                "kind": "multiselect",
+                "label": "Schlagworte",
+                "options": tags if tags is not None else get_unique_field_values(Organization, "tags"),
+            },
+            "venues": {"kind": "venues", "label": "Spielstätten"},
         },
         selected_callback=_selected,
         tabbed_relations=True,

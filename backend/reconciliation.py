@@ -1983,12 +1983,16 @@ def _text_title_quality(title: str) -> tuple[bool, bool, bool, str, str]:
 
 
 def merge_entity_fields(kind: EntityType, states: list[dict]) -> tuple[dict, list[dict]]:
-    """Combine person/text fields with shared list, date precision, and conflict rules."""
-    model = Person if kind == EntityType.PERSON else Text
+    """Combine fields with shared list, date precision, and conflict rules."""
+    model = Person if kind == EntityType.PERSON else Organization if kind == EntityType.ORGANIZATION else Text
     result = dict(states[0]["record"])
     fields = []
     for field in model.model_fields:
-        if field == "id" or field in {f"{name}_precision" for name in model.date_fields}:
+        if (
+            field == "id"
+            or field in {f"{name}_precision" for name in model.date_fields}
+            or (kind == EntityType.ORGANIZATION and field in QUALITY_FIELDS)
+        ):
             continue
         values = _merge_options(kind, states, field, is_date=field in model.date_fields)
         if not values:
@@ -2029,9 +2033,9 @@ def merge_entity_fields(kind: EntityType, states: list[dict]) -> tuple[dict, lis
 def _entity_merge_preview(
     session: Session, kind: EntityType, entity_ids: Collection[uuid.UUID | str], target_id: uuid.UUID | str | None
 ) -> dict:
-    if kind not in {EntityType.PERSON, EntityType.TEXT}:
-        raise ValueError("Table merging supports only people and texts")
-    model = Person if kind == EntityType.PERSON else Text
+    if kind not in {EntityType.PERSON, EntityType.TEXT, EntityType.ORGANIZATION}:
+        raise ValueError("Table merging supports only people, texts and organizations")
+    model = ENTITY_MODELS[kind]
     ids = [uuid.UUID(str(value)) for value in entity_ids]
     target_id = uuid.UUID(str(target_id)) if target_id is not None else min(ids, default=None)
     if len(ids) < 2 or len(set(ids)) != len(ids) or target_id not in ids:
@@ -2040,6 +2044,15 @@ def _entity_merge_preview(
     if len(records) != len(ids):
         raise ValueError("Selected records no longer exist. Refresh and review again.")
     ordered = sorted(records, key=lambda record: (record.id != target_id, record.id))
+    if kind == EntityType.ORGANIZATION:
+        for index, left in enumerate(ordered):
+            for right in ordered[index + 1 :]:
+                if (
+                    isinstance(left, Organization)
+                    and isinstance(right, Organization)
+                    and _organization_quality_conflicts(session, left, right)
+                ):
+                    raise ValueError("Unterschiedliche Datenqualitätsprüfungen bitte im Datenabgleich zusammenführen.")
     states = [_state(session, kind, record) for record in ordered]
     result, fields = merge_entity_fields(kind, states)
     return {
@@ -2058,7 +2071,7 @@ def preview_entity_merge(
     *,
     target_id: uuid.UUID | str | None = None,
 ) -> dict:
-    """Preview a people/text selection, choosing a deterministic survivor when omitted."""
+    """Preview a selection, choosing a deterministic survivor when omitted."""
     with get_session() as session:
         return _entity_merge_preview(session, _kind(kind), entity_ids, target_id)
 
@@ -2070,7 +2083,8 @@ def preview_people_merge(person_ids: Collection[uuid.UUID | str], *, target_id: 
 
 
 def _merge_choices(preview: dict, choices: dict[str, str] | None, *, require_choices: bool) -> dict:
-    model = Person if _kind(preview["kind"]) == EntityType.PERSON else Text
+    kind = _kind(preview["kind"])
+    model = Person if kind == EntityType.PERSON else Organization if kind == EntityType.ORGANIZATION else Text
     result = dict(preview["result"])
     conflicts = {field["field"]: field for field in preview["fields"] if field["conflict"]}
     if require_choices and conflicts.keys() - (choices or {}).keys():
@@ -2131,7 +2145,8 @@ def _apply_entity_merge(
             col(ReconciliationCase.duplicate_id).in_(review_ids),
         )
     ).all()
-    writes.update(target, {field: result[field] for field in result.keys() - {"id"}})
+    excluded = {"id"} | (QUALITY_FIELDS if kind == EntityType.ORGANIZATION else set())
+    writes.update(target, {field: result[field] for field in result.keys() - excluded})
     for duplicate in preview["records"][1:]:
         duplicate_id = duplicate["record"]["id"]
         key = stable_digest(["duplicate", kind, sorted([str(target.id), duplicate_id])])

@@ -866,6 +866,8 @@ def render_quality_summary(data: dict) -> None:
 def render_house(data: dict) -> None:
     """Show recorded venues and memberships without claiming current employment."""
     venues = data.get("venues") or []
+    if isinstance(venues, dict):
+        venues = [venues]
     st.subheader(f"Spielstätten :grey-badge[{sum(len(venue) for venue in venues)}]")
     if not venues:
         st.info("Noch keine Spielstätten hinterlegt.")

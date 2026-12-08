@@ -2174,6 +2174,38 @@ def test_entity_table_merges_without_dialog_when_no_overwrites(db, kind, model, 
     assert not any(button.label == "Zusammenführung speichern" for button in app.button)
 
 
+def test_organization_table_merge_preserves_tags_and_production(db) -> None:
+    _, second = save(db, Organization(name="Theater", tags=["Oper"]), Organization(name="Theater", tags=["Tanz"]))
+    production = save(db, Production(name="Play", organization_id=second.id))[0]
+    app = AppTest.from_file(str(REVIEW_APP.parent / "organizations.py"), default_timeout=10).run()
+    _select_rows(app, [0, 1])
+    app.button(key="merge_organization").click().run()
+    assert not app.exception and not app.error
+    with Session(db) as session:
+        survivor = session.exec(select(Organization)).one()
+        assert set(survivor.tags) == {"Oper", "Tanz"}
+        assert session.get(Production, production.id).organization_id == survivor.id
+
+
+def test_organization_table_merge_rejects_conflicting_quality_assessments(db) -> None:
+    now = dt.datetime.now(dt.UTC)
+    save(
+        db,
+        Organization(
+            name="Theater", general_verified_at=now, general_verified_by="A", general_verification_evidence="A"
+        ),
+        Organization(
+            name="Theater", general_verified_at=now, general_verified_by="B", general_verification_evidence="B"
+        ),
+    )
+    app = AppTest.from_file(str(REVIEW_APP.parent / "organizations.py"), default_timeout=10).run()
+    _select_rows(app, [0, 1])
+    app.button(key="merge_organization").click().run()
+    assert not app.exception
+    assert any("Datenqualitätsprüfungen" in error.value for error in app.error)
+    assert count(db, Organization) == 2
+
+
 @pytest.mark.parametrize("kind,model,label", [("person", Person, "name"), ("text", Text, "title")])
 def test_entity_table_conflict_dialog_choices_survivor_and_cancel(db, kind, model, label) -> None:
     records = save(db, model(**{label: "One"}), model(**{label: "Two"}))
