@@ -86,8 +86,24 @@ PERSON_FILL_FIELDS = ("description", "born", "born_precision", "died", "died_pre
 
 def title_similarity(left: str, right: str) -> float:
     """Score title similarity from 0 to 1; a title fully contained in the other counts as similar."""
+    left_number = re.match(r"^\s*(\d+)\.\s*(?=\D)", left)
+    right_number = re.match(r"^\s*(\d+)\.\s*(?=\D)", right)
+    if left_number and right_number and left_number[1].lstrip("0") != right_number[1].lstrip("0"):
+        return 0.0
     left, right = normalize(left), normalize(right)
     if not left or not right:
+        return 0.0
+    if left_number and right_number:
+        left = re.sub(r"^\d+", left_number[1].lstrip("0") or "0", left)
+        right = re.sub(r"^\d+", right_number[1].lstrip("0") or "0", right)
+    left_suffix = re.fullmatch(r"(.+)\s+(\d+)", left)
+    right_suffix = re.fullmatch(r"(.+)\s+(\d+)", right)
+    if (
+        left_suffix
+        and right_suffix
+        and left_suffix[1] == right_suffix[1]
+        and left_suffix[2].lstrip("0") != right_suffix[2].lstrip("0")
+    ):
         return 0.0
     if left == right:
         return 1.0
@@ -112,6 +128,66 @@ def author_name(value: str | None) -> str | None:
     return normalize_person_name(value) if value else value
 
 
+def _import_person_name(value: str) -> str:
+    return normalize_person_name(value.strip().rstrip("*").strip())
+
+
+def _authors(values: list[str]) -> list[str]:
+    return list(dict.fromkeys(_import_person_name(part) for value in values for part in value.split(",")))
+
+
+def _author_text(data: dict | None) -> dict | None:
+    if data is None:
+        return None
+    result = dict(data)
+    for field in ("authors", "translators", "composers", "lyricists", "adapters", "editors"):
+        if field in result:
+            result[field] = (
+                _authors(result[field])
+                if field == "authors"
+                else list(dict.fromkeys(_import_person_name(name) for name in result[field]))
+            )
+    if isinstance(result.get("based_on"), dict):
+        result["based_on"] = _author_text(result["based_on"])
+    return result
+
+
+def _text_people(data: dict | None) -> list[str]:
+    if not data:
+        return []
+    names = [
+        name
+        for field in ("authors", "translators", "composers", "lyricists", "adapters", "editors")
+        for name in data.get(field, [])
+    ]
+    return names + (_text_people(data["based_on"]) if isinstance(data.get("based_on"), dict) else [])
+
+
+def _flag_person_name(session: Session, person: Person, name: str) -> None:
+    if not name.startswith("*"):
+        return
+    key = stable_digest(["person_name_review", str(person.id), name])
+    if session.exec(select(ReconciliationCase).where(ReconciliationCase.key == key)).first() is None:
+        session.add(
+            ReconciliationCase(
+                key=key,
+                entity_type=EntityType.PERSON,
+                operation="person_name_review",
+                target_id=person.id,
+                reason=f"Personenname beginnt mit *: {name} · bitte prüfen.",
+            )
+        )
+        session.flush()
+
+
+def _flag_text_people(session: Session, data: dict | None) -> None:
+    for name in _text_people(data):
+        if name.startswith("*"):
+            people = find_people_by_name(session, name)
+            if len(people) == 1:
+                _flag_person_name(session, people[0], name)
+
+
 def _credit(member: dict) -> dict:
     raw_role = _clean(member.get("role_name"))
     raw_types = member.get("type") or raw_role or "actor"
@@ -134,7 +210,7 @@ def _credit(member: dict) -> dict:
     ):
         types = [canonical_role(role)]
     return {
-        "name": normalize_person_name(member["name"]),
+        "name": _import_person_name(member["name"]),
         "role": role,
         "character": normalize_character_name(
             _clean(member.get("character_name"))
@@ -157,10 +233,6 @@ def _credit(member: dict) -> dict:
 def prepare_record(record: dict) -> dict:
     """Turn one validated staging record into production fields, credits and authors."""
     members = list(record.get("memberships", []))
-    author = author_name(_clean(record.get("author")))
-    if author and not any(normalize(normalize_person_name(member["name"])) == normalize(author) for member in members):
-        members.append({"name": author, "type": "author", "role_name": "author"})
-    credits = [_credit(member) for member in members]
     tags = {" ".join(tag.casefold().split()) for tag in record.get("tags", [])}
     categories = {
         code
@@ -172,14 +244,26 @@ def prepare_record(record: dict) -> dict:
         and not categories & {"form.oper", "form.musical", "form.konzert"}
         and (record.get("text") or {}).get("genre") not in {"opera", "musical"}
     )
-    if theatrical_chorus:
-        for member, credit in zip(members, credits, strict=True):
-            if (member.get("role_name") or "").strip().casefold() == "chor":
-                credit["role"] = "actor"
-                credit["types"] = list(
-                    dict.fromkeys(["actor", *(kind for kind in credit["types"] if kind not in {"singer", "musician"})])
-                )
-                credit["character"] = normalize_character_name(member.get("character_name") or "Chor")
+    credits = []
+    split_author_evidence = []
+    for member in members:
+        credit = _credit(member)
+        if theatrical_chorus and (member.get("role_name") or "").strip().casefold() == "chor":
+            credit["role"] = "actor"
+            credit["types"] = list(
+                dict.fromkeys(["actor", *(kind for kind in credit["types"] if kind not in {"singer", "musician"})])
+            )
+            credit["character"] = normalize_character_name(member.get("character_name") or "Chor")
+        if credit["role"] == "author" and "," in member["name"]:
+            split_author_evidence.append(member)
+            credits.extend(
+                _credit({"name": name, "type": "author", "role_name": "author"}) for name in _authors([member["name"]])
+            )
+        else:
+            credits.append(credit)
+    for author in _authors([record["author"]]) if _clean(record.get("author")) else []:
+        if not any(normalize(credit["name"]) == normalize(author) for credit in credits):
+            credits.append(_credit({"name": author, "type": "author", "role_name": "author"}))
     premiere = _clean(record.get("premiere"))
     incoming = validate_payload(
         EntityType.PRODUCTION,
@@ -201,8 +285,9 @@ def prepare_record(record: dict) -> dict:
     return {
         "incoming": incoming,
         "credits": credits,
+        **({"split_author_evidence": split_author_evidence} if split_author_evidence else {}),
         "authors": list(dict.fromkeys(c["name"] for c in credits if c["role"] == "author")),
-        "text": record.get("text"),
+        "text": _author_text(record.get("text")),
         "translators": list(dict.fromkeys(c["name"] for c in credits if c["role"] == "translator")),
         "schedule": record.get("schedule"),
         "season_entries": record.get("season_entries", []),
@@ -830,11 +915,13 @@ def apply_production(
             source_id=source_id,
             captured_at=captured_at,
         )
+        _flag_person_name(session, person, credit["name"])
         changed |= person_changed
         changed |= apply_credit(writes, production, person.id, credit["role"], credit["character"])
         session.flush()
     if not text_conflict or choices.get("text") == "incoming":
         changed |= _apply_text(session, production, item, replace=text_conflict)
+        _flag_text_people(session, item.get("text"))
     changed |= _apply_programme(writes, production, item, source_id, captured_at, actor_id)
     changed |= record_source(
         session,
@@ -847,6 +934,11 @@ def apply_production(
             payload={
                 "incoming": item["incoming"],
                 "credits": item["credits"],
+                **(
+                    {"split_author_evidence": item["split_author_evidence"]}
+                    if item.get("split_author_evidence")
+                    else {}
+                ),
                 "text": item.get("text"),
                 "schedule": item.get("schedule"),
                 "season_entries": item.get("season_entries", []),
@@ -917,6 +1009,7 @@ def _queue(
         context={
             "organization_id": str(organization.id),
             "credits": item["credits"],
+            **({"split_author_evidence": item["split_author_evidence"]} if item.get("split_author_evidence") else {}),
             "authors": item["authors"],
             "text": item.get("text"),
             "translators": item.get("translators", []),
@@ -1210,6 +1303,11 @@ def _item(case: ReconciliationCase) -> dict:
     return {
         "incoming": case.incoming,
         "credits": [{**credit, "name": normalize_person_name(credit["name"])} for credit in case.context["credits"]],
+        **(
+            {"split_author_evidence": case.context["split_author_evidence"]}
+            if case.context.get("split_author_evidence")
+            else {}
+        ),
         "authors": list(dict.fromkeys(normalize_person_name(name) for name in case.context["authors"])),
         "text": case.context.get("text"),
         "translators": list(dict.fromkeys(normalize_person_name(name) for name in case.context.get("translators", []))),

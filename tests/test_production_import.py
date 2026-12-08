@@ -43,7 +43,7 @@ from backend.production_import import (
     scrape_scope,
     title_similarity,
 )
-from backend.reconciliation import ensure_credit
+from backend.reconciliation import approve_case, ensure_credit, preview_case
 from backend.scd2 import SCD2History
 from backend.texts import CreditPeople, add_title, resolve_staged_text
 from frontend.management import reconciliation as review_ui
@@ -374,6 +374,53 @@ def test_title_similarity_threshold() -> None:
     assert title_similarity("Hamlet", "Hamlet: Prinz von Dänemark") >= TITLE_THRESHOLD
     assert title_similarity("Hamlet", "Macbeth") < TITLE_THRESHOLD
     assert title_similarity("Die", "Die Räuber") < TITLE_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "distinct"),
+    [
+        ("1. Sinfoniekonzert", "2. Sinfoniekonzert", True),
+        ("01. Sinfoniekonzert", "2.Sinfoniekonzert", True),
+        ("1. Sinfoniekonzert", "01. Sinfoniekonzert: Beethoven", False),
+        ("1. Sinfoniekonzert", "Sinfoniekonzert", False),
+        ("Jazz & Literatur 1", "Jazz & Literatur 2", True),
+        ("Jazz & Literatur 01", "Jazz & Literatur 1", False),
+        ("Jazz & Literatur", "Jazz & Literatur 1", False),
+        ("Jazz & Literatur 1", "Jazz & Literatur 1: Beethoven", False),
+    ],
+)
+def test_numbered_titles_distinguish_ordinals(left, right, distinct) -> None:
+    assert (title_similarity(left, right) < TITLE_THRESHOLD) is distinct
+
+
+@pytest.mark.parametrize(
+    ("first_title", "second_title"),
+    [("1. Sinfoniekonzert", "2. Sinfoniekonzert"), ("Jazz & Literatur 1", "Jazz & Literatur 2")],
+)
+def test_numbered_concerts_import_separately_and_reuse_same_source(db, theatre, first_title, second_title) -> None:
+    first = {"title": first_title, "url": "https://theatre.example/concert-1"}
+    second = {"title": second_title, "url": "https://theatre.example/concert-2"}
+    assert upload(theatre, first, second)["created"] == [first["title"], second["title"]]
+    assert upload(theatre, first, second)["unchanged"] == [first["title"], second["title"]]
+    assert {row.name for row in rows(db, Production)} == {first["title"], second["title"]}
+    assert not list_production_cases()
+
+
+def test_same_numbered_concert_with_title_variant_still_needs_review(db, theatre) -> None:
+    save(db, Production(name="1. Sinfoniekonzert", organization_id=theatre.id))
+    result = upload(theatre, {"title": "1. Sinfoniekonzert: Beethoven", "url": "https://theatre.example/concert"})
+    assert result["review"] == ["1. Sinfoniekonzert: Beethoven"]
+
+
+def test_existing_numbered_concert_case_stays_for_manual_review(db, theatre, monkeypatch) -> None:
+    save(db, Production(name="1. Sinfoniekonzert", organization_id=theatre.id))
+    record = {"title": "2. Sinfoniekonzert", "url": "https://theatre.example/concert"}
+    with monkeypatch.context() as patch:
+        patch.setattr("backend.production_import.title_similarity", lambda *_: 0.9)
+        assert upload(theatre, record)["review"] == [record["title"]]
+    case = list_production_cases()[0]
+    assert upload(theatre, record)["created"] == [record["title"]]
+    assert list_production_cases()[0]["id"] == case["id"]
 
 
 def test_same_title_without_conflict_is_merged_with_people_text_and_second_source(db, theatre) -> None:
@@ -1020,6 +1067,117 @@ def test_person_name_gate_normalizes_validated_and_direct_writes(db) -> None:
             with pytest.raises(ValueError, match="Person name must not be empty"):
                 session.flush()
     assert len(rows(db, Person)) == 1
+
+
+@pytest.mark.parametrize("cli", [False, True])
+def test_theatre_import_name_gate_and_author_split(db, theatre, tmp_path, cli) -> None:
+    record = {
+        "title": "Play",
+        "url": "https://theatre.example/name-gate",
+        "author": "von Heiner Müller, nach Shakespeare",
+        "memberships": [
+            {
+                "name": "von Heiner Müller, nach Shakespeare",
+                "role_name": "author",
+                "url": "https://theatre.example/combined-credit",
+            },
+            {"name": "Actor*", "role_name": "actor"},
+            {"name": "*Unknown", "role_name": "director"},
+        ],
+        "text": {
+            "title": "Play",
+            "authors": ["von Heiner Müller, nach Shakespeare"],
+            "translators": ["Translator*"],
+        },
+    }
+
+    def run_import():
+        if cli:
+            path = tmp_path / "20260607_productions.json"
+            path.write_text(json.dumps([record]), encoding="utf-8")
+            return import_staged_productions(json_path=path, actor_id="test", organization_name=theatre.name)
+        return upload(theatre, record)
+
+    assert run_import()["created"] == ["Play"]
+    assert run_import()["unchanged"] == ["Play"]
+    people = {person.name: person.id for person in rows(db, Person)}
+    assert set(people) == {"Heiner Müller", "Shakespeare", "Actor", "*Unknown", "Translator"}
+    memberships = {(row.person_id, row.role_name) for row in rows(db, ProductionMembership)}
+    assert (people["Heiner Müller"], "author") in memberships
+    assert (people["Shakespeare"], "author") in memberships
+    assert {row.person_id for row in rows(db, TextContribution) if row.role == "author"} == {
+        people["Heiner Müller"],
+        people["Shakespeare"],
+    }
+    source_record = rows(db, SourceRecord, SourceRecord.entity_type == EntityType.PRODUCTION)[0]
+    assert source_record.payload["split_author_evidence"][0]["url"] == "https://theatre.example/combined-credit"
+    assert all(not person.urls for person in rows(db, Person))
+    cases = rows(db, ReconciliationCase, ReconciliationCase.operation == "person_name_review")
+    assert len(cases) == 1
+    assert cases[0].target_id == people["*Unknown"]
+    preview = preview_case(cases[0].id)
+    approve_case(cases[0].id, revision=preview["revision"], actor_id="test")
+    assert rows(db, ReconciliationCase, ReconciliationCase.id == cases[0].id)[0].status == "approved"
+    assert run_import()["unchanged"] == ["Play"]
+    assert len(rows(db, ReconciliationCase, ReconciliationCase.operation == "person_name_review")) == 1
+
+
+def test_theatre_import_flags_names_only_in_text_metadata(db, theatre) -> None:
+    upload(
+        theatre,
+        {
+            "title": "Text only",
+            "url": "https://theatre.example/text-only",
+            "text": {"title": "Text only", "authors": ["*Author"], "translators": ["*Translator"]},
+        },
+    )
+    people = {person.name: person.id for person in rows(db, Person)}
+    cases = rows(db, ReconciliationCase, ReconciliationCase.operation == "person_name_review")
+    assert {case.target_id for case in cases} == {people["*Author"], people["*Translator"]}
+
+
+def test_leading_star_case_is_visible_in_review_queue(db, theatre) -> None:
+    upload(
+        theatre,
+        {
+            "title": "Play",
+            "url": "https://theatre.example/star-review",
+            "memberships": [{"name": "*Unknown", "role_name": "actor"}],
+        },
+    )
+    app = AppTest.from_file(str(REVIEW_APP))
+    app.session_state["reconciliation_tab"] = "Personen (1)"
+    app.run()
+    assert not app.exception
+    assert not app.error
+    assert any("Personenname beginnt mit *" in element.value for element in app.markdown)
+
+
+def test_review_does_not_restore_corrected_starred_name(db, theatre) -> None:
+    upload(
+        theatre,
+        {
+            "title": "Play",
+            "url": "https://theatre.example/correct-name",
+            "memberships": [{"name": "*Unknown", "role_name": "actor"}],
+        },
+    )
+    case = rows(db, ReconciliationCase, ReconciliationCase.operation == "person_name_review")[0]
+    with Session(db) as session:
+        person = session.get(Person, case.target_id)
+        assert person is not None
+        person.name = "Known"
+        session.commit()
+    preview = preview_case(case.id)
+    approve_case(case.id, revision=preview["revision"], actor_id="test")
+    assert rows(db, Person, Person.id == case.target_id)[0].name == "Known"
+
+
+def test_theatre_import_rejects_empty_split_name_without_writes(db, theatre) -> None:
+    with pytest.raises(ValueError, match="Person name must not be empty"):
+        upload(theatre, {"title": "Play", "url": "https://theatre.example/invalid", "author": "Person, "})
+    assert not rows(db, Person)
+    assert not rows(db, Source)
 
 
 def test_author_phrase_and_aliases_share_the_persistence_gate(db) -> None:
