@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Collection, Sequence
 from contextlib import nullcontext
 from difflib import SequenceMatcher
+from itertools import batched
 from operator import itemgetter
 from urllib.parse import urlsplit, urlunsplit
 
@@ -269,7 +270,9 @@ def _candidate_evidence(
         evidence.extend(extra)
     elif isinstance(row, Text):
         authors = {normalize(name) for name in context.get("authors", [])}
-        existing_authors = _authors(session, row.id)
+        existing_authors = (
+            _authors(session, row.id) if related_names is None else related_names.get(row.id, {}).get("author", set())
+        )
         if authors and existing_authors:
             if authors == existing_authors:
                 evidence.append("Gleiche Autoren")
@@ -435,6 +438,8 @@ def _candidates(  # ruff: ignore[complex-structure]
         rows.extend(_get(session, kind, identity) for identity in linked - known_ids)
     else:
         rows = candidate_rows
+    if kind == EntityType.TEXT and related_names is None:
+        related_names = _discovery_related_names(session, kind, {row.id for row in rows})
     results = []
     for row in rows:
         name = getattr(row, "title" if kind == EntityType.TEXT else "name")
@@ -725,16 +730,22 @@ def _discovery_inputs(kind: EntityType, records: list[dict]) -> CTE:
 def _discovery_related_names(
     session: Session, kind: EntityType, entity_ids: set[uuid.UUID]
 ) -> dict[uuid.UUID, dict[str | None, set[str]]] | None:
-    if not entity_ids or kind != EntityType.PRODUCTION:
+    if kind not in {EntityType.PRODUCTION, EntityType.TEXT}:
         return None
+    entity_id, person_id, role = (
+        (ProductionMembership.production_id, ProductionMembership.person_id, ProductionMembership.role_name)
+        if kind == EntityType.PRODUCTION
+        else (TextContribution.text_id, TextContribution.person_id, TextContribution.role)
+    )
     names: dict[uuid.UUID, dict[str | None, set[str]]] = {}
-    rows = session.exec(
-        select(ProductionMembership.production_id, Person.name, ProductionMembership.role_name)
-        .join(Person, col(Person.id) == col(ProductionMembership.person_id))
-        .where(col(ProductionMembership.production_id).in_(entity_ids))
-    ).all()
-    for production_id, name, role in rows:
-        names.setdefault(production_id, {}).setdefault(canonical_role(role), set()).add(normalize(name))
+    for batch in batched(entity_ids, 500, strict=False):
+        rows = session.exec(
+            select(entity_id, Person.name, role)
+            .join(Person, col(Person.id) == col(person_id))
+            .where(col(entity_id).in_(batch))
+        ).all()
+        for record_id, name, raw_role in rows:
+            names.setdefault(record_id, {}).setdefault(canonical_role(raw_role), set()).add(normalize(name))
     return names
 
 
@@ -836,7 +847,13 @@ def _duplicate_context(
     if kind == EntityType.PRODUCTION:
         return {"directors": sorted((related_names or {}).get(record_id, {}).get("director", set()))}
     if kind == EntityType.TEXT:
-        return {"authors": sorted(_authors(session, record_id))}
+        return {
+            "authors": sorted(
+                _authors(session, record_id)
+                if related_names is None
+                else related_names.get(record_id, {}).get("author", set())
+            )
+        }
     if kind == EntityType.PERSON:
         return {"production_ids": person_production_ids(session, record_id)}
     return {}

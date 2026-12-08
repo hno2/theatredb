@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
+from sqlite3 import Connection as SQLiteConnection
 
 from pydantic import Field
 from sqlalchemy import or_
+from sqlalchemy.orm import SessionTransaction
 from sqlmodel import Session, col, select
 from tqdm import tqdm
 
@@ -27,7 +30,6 @@ from backend.text_identity import text_author_ids
 from backend.texts import (
     TRANSLATION_SOURCE_REVIEW,
     CreditPeople,
-    _author_family_texts,
     _names,
     family_roots,
     fill_text_metadata,
@@ -319,7 +321,12 @@ def _recheck_translation(session: Session, case: ReconciliationCase) -> Text | R
 
 
 def _requested_review(
-    session: Session, source: Source, record: PublisherText, metadata: dict, stored: SourceRecord | None
+    session: Session,
+    source: Source,
+    record: PublisherText,
+    metadata: dict,
+    stored: SourceRecord | None,
+    people: CreditPeople,
 ) -> Text | ReconciliationCase:
     if record.review_reason is None:
         raise ValueError("Publisher review requires a reason")
@@ -331,7 +338,6 @@ def _requested_review(
         if stored is not None:
             candidate_ids = [resolve_id(session, EntityType.TEXT, stored.entity_id)]
         else:
-            people = CreditPeople(session)
             candidate_ids = [
                 text.id
                 for title in dict.fromkeys(filter(None, (record.title, record.original_title)))
@@ -339,7 +345,7 @@ def _requested_review(
             ]
             if source.name == "theatertexte.de" and record.authors:
                 ids = {identifier for name in record.authors for identifier in people.candidate_ids(name)}
-                for text in _author_family_texts(session, ids):
+                for text in people.author_texts(ids):
                     title_key = normalize(text.title)
                     if len(title_key) >= 4 and any(
                         title_key in normalize(title) for title in (record.title, record.original_title or "")
@@ -388,17 +394,80 @@ def _theatertexte_review_reason(session: Session, record: PublisherText, people:
         return None
     if not record.original_title:
         return "Originaltitel fehlt; bitte Vorlage dieser Fassung auswählen."
-    for candidate in _author_family_texts(session, expected):
+    for candidate in people.author_texts(expected):
         key = normalize(candidate.title)
         if len(key) >= 4 and (key in normalize(title) or key in normalize(record.title)):
             return "Mögliche Vorlage mit abweichendem Titel; bitte Originalwerk prüfen."
     return None
 
 
+def _ingest_text_record(
+    session: Session, source: Source, record: PublisherText, people: CreditPeople
+) -> Text | ReconciliationCase:
+    people.review_cases.clear()
+    observation = record.model_dump(mode="json", exclude_none=True)
+    metadata = record.model_dump(
+        mode="json",
+        exclude={"url", "external_id", "world_premiere", "source_metadata", "review_reason"},
+        exclude_none=True,
+    )
+    stored = _source_record(session, source.id, record)
+    reason = (
+        _theatertexte_review_reason(session, record, people)
+        if source.name == "theatertexte.de" and stored is None and not record.review_reason
+        else None
+    )
+    if record.review_reason or reason:
+        reviewed_record = record if record.review_reason else record.model_copy(update={"review_reason": reason})
+        result = _requested_review(session, source, reviewed_record, metadata, stored, people)
+    else:
+        result = (
+            _replay(session, source, stored, metadata, people)
+            if stored is not None
+            else resolve_staged_text(session, metadata, people=people)
+        )
+    if isinstance(result, ReconciliationCase):
+        result.source_id = result.source_id or source.id
+        observations = result.context.get("publisher_observations", [])
+        observation = {"source_id": str(source.id), **observation}
+        result.context = {
+            **result.context,
+            "publisher_observations": observations if observation in observations else [*observations, observation],
+        }
+        session.add(result)
+    else:
+        _save_publisher_observation(session, result, source.id, record, stored)
+    for credit_case in people.review_cases:
+        credit_observation = {"source_id": str(source.id), **observation}
+        observations = credit_case.context.get("publisher_observations", [])
+        credit_case.context = {
+            **credit_case.context,
+            "publisher_observations": (
+                observations if credit_observation in observations else [*observations, credit_observation]
+            ),
+        }
+        session.add(credit_case)
+    return result
+
+
+def _record_savepoint(session: Session) -> SessionTransaction:
+    connection = session.connection()
+    driver = connection.connection.driver_connection
+    # SQLite's legacy transaction mode does not begin a transaction for SAVEPOINT.
+    if isinstance(driver, SQLiteConnection) and not driver.in_transaction:
+        connection.exec_driver_sql("BEGIN")
+    return session.begin_nested()
+
+
 def ingest_text_metadata(
-    session: Session, source_name: str, records: Sequence[Mapping[str, object]], *, progress: tqdm | None = None
+    session: Session,
+    source_name: str,
+    records: Sequence[Mapping[str, object]],
+    *,
+    progress: tqdm | None = None,
+    on_error: Callable[[int, ValueError], None] | None = None,
 ) -> list[Text | ReconciliationCase]:
-    """Validate all records, then import texts and source links; caller owns the transaction."""
+    """Validate all records, then import; on_error reports rolled-back records by input index."""
     publisher = _publisher(source_name)
     validated = [normalize_metadata(record) for record in records]
     if not validated:
@@ -411,55 +480,22 @@ def ingest_text_metadata(
     results = []
     recheck = []
     people = CreditPeople(session, review_nonexact=True)
-    for record in validated:
-        people.review_cases.clear()
-        observation = record.model_dump(mode="json", exclude_none=True)
-        metadata = record.model_dump(
-            mode="json",
-            exclude={"url", "external_id", "world_premiere", "source_metadata", "review_reason"},
-            exclude_none=True,
-        )
-        stored = _source_record(session, source.id, record)
-        reason = (
-            _theatertexte_review_reason(session, record, people)
-            if publisher == "theatertexte.de" and stored is None and not record.review_reason
-            else None
-        )
-        if record.review_reason or reason:
-            reviewed_record = record if record.review_reason else record.model_copy(update={"review_reason": reason})
-            result = _requested_review(session, source, reviewed_record, metadata, stored)
+    for index, record in enumerate(validated):
+        try:
+            with people.cached_author_texts(), _record_savepoint(session) if on_error is not None else nullcontext():
+                result = _ingest_text_record(session, source, record, people)
+        except ValueError as error:
+            if on_error is None:
+                raise
+            people.reset()
+            on_error(index, error)
         else:
-            result = (
-                _replay(session, source, stored, metadata, people)
-                if stored is not None
-                else resolve_staged_text(session, metadata, people=people)
-            )
-        if isinstance(result, ReconciliationCase):
-            result.source_id = result.source_id or source.id
-            observations = result.context.get("publisher_observations", [])
-            observation = {"source_id": str(source.id), **observation}
-            result.context = {
-                **result.context,
-                "publisher_observations": observations if observation in observations else [*observations, observation],
-            }
-            session.add(result)
-            if not people.review_cases:
+            if isinstance(result, ReconciliationCase) and not people.review_cases:
                 recheck.append((len(results), result))
-        else:
-            _save_publisher_observation(session, result, source.id, record, stored)
-        results.append(result)
-        for credit_case in people.review_cases:
-            credit_observation = {"source_id": str(source.id), **observation}
-            observations = credit_case.context.get("publisher_observations", [])
-            credit_case.context = {
-                **credit_case.context,
-                "publisher_observations": (
-                    observations if credit_observation in observations else [*observations, credit_observation]
-                ),
-            }
-            session.add(credit_case)
-        if progress is not None:
-            progress.update()
+            results.append(result)
+        finally:
+            if progress is not None:
+                progress.update()
     for index, case in recheck:
         results[index] = _recheck_translation(session, case)
     session.add(

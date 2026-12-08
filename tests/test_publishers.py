@@ -1,4 +1,5 @@
 import uuid
+from unittest.mock import Mock
 
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
@@ -61,6 +62,51 @@ def test_staging_accepts_recursive_text_metadata_and_rejects_bad_nested_values()
     with pytest.raises(ValidationError):
         validate_records([record])
     assert list(validator.iter_errors([record]))
+
+
+def test_publisher_error_handler_rolls_back_record_and_resets_people_cache(session) -> None:
+    records = [
+        {"title": "First", "url": "https://example.org/first"},
+        {
+            "title": "---",
+            "original_title": "Rolled back original",
+            "authors": ["Shared Author"],
+            "url": "https://example.org/bad",
+        },
+        {"title": "Last", "authors": ["Shared Author"], "url": "https://example.org/last"},
+    ]
+    errors = Mock()
+    progress = Mock()
+    results = ingest_text_metadata(session, "theatertexte.de", records, progress=progress, on_error=errors)
+    session.commit()
+    titles = []
+    for result in results:
+        assert isinstance(result, Text)
+        titles.append(result.title)
+    assert titles == ["First", "Last"]
+    assert {text.title for text in session.exec(select(Text))} == {"First", "Last"}
+    assert session.exec(select(Person)).one().name == "Shared Author"
+    assert session.exec(select(TextContribution)).one().text_id == results[1].id
+    assert len(session.exec(select(SourceRecord)).all()) == 2
+    assert session.exec(select(IngestionRun)).one().stats["observations"] == 2
+    assert errors.call_count == 1
+    index, error = errors.call_args.args
+    assert index == 1 and str(error) == "Text title must not be empty"
+    assert progress.update.call_count == 3
+
+
+def test_publisher_error_handler_preserves_caller_rollback(session) -> None:
+    session.add(Source(name="theatertexte.de", base_url="https://www.theatertexte.de/"))
+    session.commit()
+    ingest_text_metadata(
+        session,
+        "theatertexte.de",
+        [{"title": "Play", "url": "https://example.org/play"}],
+        on_error=Mock(),
+    )
+    session.rollback()
+    assert not session.exec(select(Text)).all()
+    assert not session.exec(select(SourceRecord)).all()
 
 
 @pytest.mark.parametrize("publisher", PUBLISHERS)

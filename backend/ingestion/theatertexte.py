@@ -431,14 +431,28 @@ def import_works(session: Session, works: list[Work]) -> tuple[int, int]:
     if not works:
         raise ValueError("No theatertexte work snapshots found")
     observations = [work.text.model_dump(mode="json", exclude_none=True) for work in works]
-    results = ingest_text_metadata(session, "theatertexte.de", observations)
+    failed: set[int] = set()
+
+    def on_error(index: int, error: ValueError) -> None:
+        failed.add(index)
+        work = works[index]
+        LOG.error("Skipping Theatertexte work %r (%s): %s", work.text.title, work.text.url, error)
+
+    with tqdm(total=len(works), desc="Theatertexte import", unit="work") as progress:
+        results = ingest_text_metadata(session, "theatertexte.de", observations, progress=progress, on_error=on_error)
+    imported_works = [work for index, work in enumerate(works) if index not in failed]
     source = session.exec(select(Source).where(Source.name == "theatertexte.de")).one()
     organizations: dict[str, list[Organization]] = {}
     for organization in session.exec(select(Organization)):
         organizations.setdefault(normalize(organization.name), []).append(organization)
     publishers: dict[str, Source] = {}
     performance_count = 0
-    for work, result in zip(works, results, strict=True):
+    for work, result in tqdm(
+        zip(imported_works, results, strict=True),
+        total=len(results),
+        desc="Theatertexte performances",
+        unit="work",
+    ):
         if work.publisher_url:
             publisher = publishers.get(work.publisher)
             if publisher is None:
@@ -482,17 +496,23 @@ def main(argv: list[str] | None = None) -> None:
     else:
         from backend.user_management import _get_engine, init_db  # ruff: ignore[import-outside-top-level]
 
-        works = [
-            Work.model_validate_json(path.read_text(encoding="utf-8"))
-            for path in sorted((args.directory / "works").glob("*.json"))
-        ]
+        paths = sorted((args.directory / "works").glob("*.json"))
+        works = []
+        for path in tqdm(paths, desc="Theatertexte snapshots", unit="work"):
+            try:
+                works.append(Work.model_validate_json(path.read_text(encoding="utf-8")))
+            except ValueError as error:
+                LOG.error("Skipping invalid Theatertexte snapshot %s: %s", path, error)
         if not works:
             raise ValueError("No theatertexte work snapshots found")
         init_db()
         with Session(_get_engine()) as session:
             texts, performances = import_works(session, works)
+            print("Committing Theatertexte import...", flush=True)
             session.commit()
-        print(f"Imported {texts} texts; queued {performances} performance proposals")
+        print(
+            f"Imported {texts} texts; queued {performances} performance proposals; skipped {len(paths) - texts} works"
+        )
 
 
 if __name__ == "__main__":

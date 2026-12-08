@@ -5,12 +5,14 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from collections import Counter, deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import batched
 from operator import itemgetter
 from typing import Any
 
-from sqlalchemy import or_
+from sqlalchemy import event, or_
 from sqlmodel import Session, col, select
 
 from backend.config import ROLE_LABELS, canonical_role
@@ -29,6 +31,7 @@ from backend.models import (
 )
 from backend.people import person_name_key
 from backend.reconciliation import (
+    _candidate_name_similarity,
     audit_event,
     ensure_credit,
     find_candidates_in_session,
@@ -112,14 +115,18 @@ def _walk_lineage(
     seen, frontier = set(seeds), seeds
     edges: dict[tuple[uuid.UUID, uuid.UUID, LineageRelation], None] = {}
     while frontier:
-        outgoing = col(TextLineage.source_text_id).in_(frontier)
-        incoming = col(TextLineage.derived_text_id).in_(frontier)
-        endpoints = outgoing if reverse is False else incoming if reverse is True else or_(outgoing, incoming)
-        rows = session.exec(
-            select(TextLineage.source_text_id, TextLineage.derived_text_id, TextLineage.relation).where(
-                endpoints, col(TextLineage.relation).in_(relations)
+        rows = []
+        for batch in batched(frontier, 400, strict=False):
+            outgoing = col(TextLineage.source_text_id).in_(batch)
+            incoming = col(TextLineage.derived_text_id).in_(batch)
+            endpoints = outgoing if reverse is False else incoming if reverse is True else or_(outgoing, incoming)
+            rows.extend(
+                session.exec(
+                    select(TextLineage.source_text_id, TextLineage.derived_text_id, TextLineage.relation).where(
+                        endpoints, col(TextLineage.relation).in_(relations)
+                    )
+                ).all()
             )
-        ).all()
         for source, derived, relation in rows:
             edges[source, derived, LineageRelation(relation)] = None
         frontier = {item for source, derived, _ in rows for item in (source, derived)} - seen
@@ -329,12 +336,8 @@ def _family_components(
 ) -> tuple[dict[uuid.UUID, frozenset[uuid.UUID]], set[uuid.UUID]]:
     neighbors: dict[uuid.UUID, set[uuid.UUID]] = {}
     incoming = set()
-    edges = session.exec(
-        select(TextLineage.source_text_id, TextLineage.derived_text_id).where(
-            col(TextLineage.relation).in_(FAMILY_RELATIONS)
-        )
-    ).all()
-    for source_id, derived_id in edges:
+    _, edges = _walk_lineage(session, text_ids, FAMILY_RELATIONS, reverse=None)
+    for source_id, derived_id, _ in edges:
         neighbors.setdefault(source_id, set()).add(derived_id)
         neighbors.setdefault(derived_id, set()).add(source_id)
         incoming.add(derived_id)
@@ -360,7 +363,7 @@ def family_roots(session: Session, text_id: uuid.UUID) -> list[Text]:
 
 
 def family_roots_many(session: Session, text_ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, list[Text]]:
-    """Load roots for many texts in two queries, traversing each component once."""
+    """Load roots for many texts, fetching only their connected lineage components."""
     requested = set(text_ids)
     if not requested:
         return {}
@@ -397,6 +400,66 @@ class CreditPeople:
         self._ids_by_name: dict[str, list[uuid.UUID]] | None = None
         self.review_nonexact = review_nonexact
         self.review_cases: list[ReconciliationCase] = []
+        self._author_texts: dict[frozenset[uuid.UUID], list[Text]] | None = None
+        self._title_keys: dict[uuid.UUID, set[str]] | None = None
+
+    @contextmanager
+    def cached_author_texts(self) -> Generator[None]:
+        """Reuse author families during an import, invalidating on writes and rollback."""
+
+        def invalidate(session: Session, _context: object) -> None:
+            if self._author_texts is not None and any(
+                isinstance(row, (Text, TextTitle, TextContribution, TextLineage))
+                for row in [*session.new, *session.dirty, *session.deleted]
+            ):
+                self._author_texts.clear()
+                if self._title_keys is not None:
+                    self._title_keys.clear()
+
+        def rollback(_session: Session, _transaction: object) -> None:
+            self.reset()
+
+        self._author_texts = {}
+        self._title_keys = {}
+        event.listen(self._session, "after_flush", invalidate)
+        event.listen(self._session, "after_soft_rollback", rollback)
+        try:
+            yield
+        finally:
+            event.remove(self._session, "after_flush", invalidate)
+            event.remove(self._session, "after_soft_rollback", rollback)
+            self._author_texts = None
+            self._title_keys = None
+
+    def reset(self) -> None:
+        """Discard identities and family lookups after a rolled-back observation."""
+        self._ids_by_name = None
+        self.review_cases.clear()
+        if self._author_texts is not None:
+            self._author_texts.clear()
+        if self._title_keys is not None:
+            self._title_keys.clear()
+
+    def author_texts(self, person_ids: set[uuid.UUID]) -> list[Text]:
+        """Find live author families; caching is enabled only within its import scope."""
+        if self._author_texts is None:
+            return _author_family_texts(self._session, person_ids)
+        if self._session.autoflush:
+            self._session.flush()
+        key = frozenset(person_ids)
+        if key not in self._author_texts:
+            self._author_texts[key] = _author_family_texts(self._session, person_ids)
+        return self._author_texts[key]
+
+    def title_keys(self, texts: list[Text]) -> dict[uuid.UUID, set[str]]:
+        """Reuse family title keys within the same write-invalidated import scope."""
+        if self._title_keys is None:
+            return text_title_keys(self._session, texts)
+        if self._session.autoflush:
+            self._session.flush()
+        missing = [text for text in texts if text.id not in self._title_keys]
+        self._title_keys.update(text_title_keys(self._session, missing))
+        return {text.id: self._title_keys[text.id] for text in texts}
 
     def candidate_ids(self, name: str) -> list[uuid.UUID]:
         """Find normalized identities without creating a person."""
@@ -575,15 +638,18 @@ def matching_texts(session: Session, title: str, authors: Iterable[str], people:
     if not author_matches or any(len(ids) != 1 for ids in author_matches):
         return matches
     author_ids = {ids[0] for ids in author_matches}
-    candidates = _author_family_texts(session, author_ids)
+    candidates = people.author_texts(author_ids)
+    keys = people.title_keys(candidates)
+    key = text_title_key(title)
+    candidates = [text for text in candidates if key and key in keys[text.id]]
+    if not candidates:
+        return matches
     roots = family_roots_many(session, [text.id for text in candidates])
     known_authors = text_author_ids(session, {root.id for family in roots.values() for root in family})
-    keys = text_title_keys(session, candidates)
-    key = text_title_key(title)
     found = {text.id: text for text in matches}
     for text in candidates:
         known = set().union(*(known_authors.get(root.id, set()) for root in roots[text.id]))
-        if key and key in keys[text.id] and known == author_ids:
+        if known == author_ids:
             found[text.id] = text
     return list(found.values())
 
@@ -628,7 +694,8 @@ def _similar_title_case(
     person_ids = {person_id for name in payload["authors"] for person_id in people.candidate_ids(name)}
     if not person_ids:
         return None
-    rows = _author_family_texts(session, person_ids)
+    rows = people.author_texts(person_ids)
+    rows = [row for row in rows if round(_candidate_name_similarity(session, row, payload["title"], {})[0], 4) >= 0.8]
     candidates = find_candidates_in_session(
         session, EntityType.TEXT, payload, context={"authors": payload["authors"]}, candidate_rows=rows
     )

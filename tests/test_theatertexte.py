@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
+from backend import user_management
 from backend.ingestion import theatertexte
 from backend.ingestion.theatertexte import import_works, parse_detail, parse_listing, parse_performance
 from backend.models import (
@@ -266,6 +267,50 @@ def test_performance_import_queues_separate_reviewable_productions_and_credits()
             approve_case_in_session(session, case.id, revision=preview["revision"], actor_id="test", allow_create=True)
         assert len(session.exec(select(Production)).all()) == 2
         assert len(session.exec(select(ProductionMembership)).all()) == 2
+    engine.dispose()
+
+
+def test_import_skips_invalid_title_without_misaligning_performances(caplog, capsys) -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    good = parse_detail(HTML, URL)
+    bad = parse_detail(
+        HTML.replace("Ein Stück", "---").replace("The Play", "Orphan original"),
+        URL.replace("wid=42", "wid=43"),
+    )
+    with Session(engine) as session:
+        assert import_works(session, [bad, good]) == (1, 2)
+        session.commit()
+        assert "Orphan original" not in {text.title for text in session.exec(select(Text))}
+        productions = session.exec(
+            select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.PRODUCTION)
+        ).all()
+        assert len(productions) == 2
+        assert all(case.context["evidence_url"] == URL for case in productions)
+    assert bad.text.url in caplog.text
+    assert "Text title must not be empty" in caplog.text
+    stderr = capsys.readouterr().err
+    assert "Theatertexte import" in stderr and "Theatertexte performances" in stderr
+    engine.dispose()
+
+
+def test_import_cli_skips_invalid_snapshot_and_reports_counts(tmp_path, monkeypatch, caplog, capsys) -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(user_management, "init_db", lambda: None)
+    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+    works = tmp_path / "works"
+    works.mkdir()
+    work = parse_detail(HTML, URL)
+    (works / "good.json").write_text(work.model_dump_json(), encoding="utf-8")
+    (works / "bad.json").write_text('{"text": {"title": ""}}', encoding="utf-8")
+    theatertexte.main(["import", "--directory", str(tmp_path)])
+    output = capsys.readouterr()
+    assert "Theatertexte snapshots" in output.err
+    assert "Imported 1 texts; queued 2 performance proposals; skipped 1 works" in output.out
+    assert str(works / "bad.json") in caplog.text
+    with Session(engine) as session:
+        assert len(session.exec(select(Text)).all()) == 2
     engine.dispose()
 
 

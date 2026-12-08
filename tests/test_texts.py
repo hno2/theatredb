@@ -39,6 +39,7 @@ from backend.texts import (
     add_title,
     credit_line,
     family_roots,
+    family_roots_many,
     inherited_text_authors,
     resolve_staged_text,
     resolve_text,
@@ -117,6 +118,70 @@ def test_family_excludes_based_on_and_rejects_cycles(session):
     assert [row.id for row in family_roots(session, german.id)] == [musical.id]
     with pytest.raises(ValueError, match="cycle"):
         add_lineage(session, german.id, novel.id, "based_on")
+
+
+def test_author_family_cache_reuses_queries_and_sees_writes_and_rollback(session):
+    author = Person(name="Author")
+    root = Text(title="Original")
+    session.add_all([author, root])
+    session.flush()
+    session.add(TextContribution(text_id=root.id, person_id=author.id, role="author"))
+    session.commit()
+    people = CreditPeople(session)
+    author_ids = {author.id}
+    statements = []
+
+    def capture(_connection, _cursor, statement, _parameters, _context, _many):
+        statements.append(statement)
+
+    event.listen(session.get_bind(), "before_cursor_execute", capture)
+    try:
+        with people.cached_author_texts():
+            assert people.author_texts(author_ids) == [root]
+            assert people.title_keys([root]) == {root.id: {"original"}}
+            queries = len(statements)
+            assert people.author_texts(author_ids) == [root]
+            assert people.title_keys([root]) == {root.id: {"original"}}
+            assert len(statements) == queries
+            add_title(session, root, "Ein Traum")
+            assert people.title_keys([root])[root.id] == {"original", "traum"}
+            with session.begin_nested() as transaction:
+                version = Text(title="Version")
+                session.add(version)
+                session.flush()
+                add_lineage(session, root.id, version.id, "translation")
+                assert {text.id for text in people.author_texts(author_ids)} == {root.id, version.id}
+                session.delete(session.exec(select(TextContribution)).one())
+                assert people.author_texts(author_ids) == []
+                transaction.rollback()
+            assert people.author_texts(author_ids) == [root]
+            assert people.title_keys([root]) == {root.id: {"original", "traum"}}
+        queries = len(statements)
+        assert people.author_texts(author_ids) == [root]
+        assert len(statements) > queries
+    finally:
+        event.remove(session.get_bind(), "before_cursor_execute", capture)
+
+
+def test_family_lookup_batches_large_frontiers_with_database_parameter_limit(session):
+    texts = [Text(title=f"Work {index}") for index in range(600)]
+    session.add_all(texts)
+    session.flush()
+    session.add_all(
+        TextLineage(source_text_id=root.id, derived_text_id=version.id, relation=LineageRelation.TRANSLATION)
+        for root, version in zip(texts[::2], texts[1::2], strict=True)
+    )
+    session.flush()
+    connection = session.connection().connection.driver_connection
+    assert isinstance(connection, sqlite3.Connection)
+    original_limit = connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    try:
+        roots = family_roots_many(session, [text.id for text in texts])
+        assert len(roots) == 600
+        for root, version in zip(texts[::2], texts[1::2], strict=True):
+            assert roots[root.id] == roots[version.id] == [root]
+    finally:
+        connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, original_limit)
 
 
 def test_inherited_text_authors_follow_versions_but_not_based_on(session):

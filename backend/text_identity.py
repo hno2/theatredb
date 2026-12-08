@@ -4,6 +4,7 @@ import re
 import unicodedata
 import uuid
 from collections import defaultdict
+from functools import lru_cache
 from itertools import batched
 
 from sqlmodel import Session, col, select
@@ -14,6 +15,7 @@ from backend.models import Text, TextContribution, TextTitle
 _ARTICLE = re.compile(r"^(?:der|die|das|den|dem|des|ein|eine|einen|einem|einer|eines|a|an|the)\s+")
 
 
+@lru_cache(maxsize=16384)
 def text_title_key(title: str) -> str:
     """Ignore articles, case, accents, punctuation and spacing; fold umlaut spellings."""
     title = unicodedata.normalize("NFKC", title).casefold()

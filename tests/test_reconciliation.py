@@ -614,6 +614,34 @@ def test_person_and_text_title_only_matches_remain_review(db) -> None:
     assert find_candidates("text", {"title": "Hamlet"}, context={"authors": ["Other"]})[0]["conflicts"]
 
 
+def test_text_candidate_author_evidence_is_batched_and_keeps_conflicts(db) -> None:
+    author, other, translator = save(db, Person(name="Author"), Person(name="Other"), Person(name="Translator"))
+    works = save(db, *(Text(title="Hamlet") for _ in range(40)))
+    save(
+        db,
+        *(
+            TextContribution(text_id=work.id, person_id=author.id if index % 2 else other.id, role="Autor")
+            for index, work in enumerate(works)
+        ),
+        *(TextContribution(text_id=work.id, person_id=translator.id, role="translator") for work in works),
+    )
+    queries = []
+
+    def capture(_connection, _cursor, statement, _parameters, _context, _many):
+        if statement.lstrip().startswith("SELECT") and "JOIN person" in statement and "textcontribution" in statement:
+            queries.append(statement)
+
+    event.listen(db, "before_cursor_execute", capture)
+    try:
+        candidates = find_candidates("text", {"title": "Hamlet"}, context={"authors": ["Author"]})
+    finally:
+        event.remove(db, "before_cursor_execute", capture)
+    assert len(candidates) == 40
+    assert sum(candidate["recommendation"] == "strong" for candidate in candidates) == 20
+    assert sum(candidate["conflicts"] == ["Abweichende Autoren"] for candidate in candidates) == 20
+    assert len(queries) == 1
+
+
 def test_search_manual_pair_with_different_names_and_discovery(db) -> None:
     left, right = save(
         db, Organization(name="Same", address_locality="Berlin"), Organization(name="Same", address_locality="Hamburg")
