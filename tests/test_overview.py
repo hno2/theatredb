@@ -19,6 +19,17 @@ APP = Path(__file__).resolve().parents[1] / "frontend" / "app.py"
 HomepageFixture = tuple[AppTest, list[Organization]]
 
 
+def test_legal_page_is_available_from_public_navigation(homepage: HomepageFixture) -> None:
+    app = AppTest.from_file(APP).run()
+    assert not app.exception
+    assert len(app.sidebar.get("page_link")) == 2
+    app.switch_page("views/legal.py").run()
+    assert not app.exception
+    assert [header.value for header in app.header] == ["Impressum", "Datenschutzerklärung", "Nutzungsbedingungen"]
+    assert not app.sidebar.get("link_button")
+    assert len(app.main.get("link_button")) == 1
+
+
 @pytest.mark.parametrize(
     ("lat", "lon", "expected"),
     [
