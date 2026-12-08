@@ -9,6 +9,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from streamlit.testing.v1 import AppTest
 
 from backend import user_management
+from backend.entity_management import update_entities
 from backend.models import (
     Award,
     EntitySource,
@@ -16,11 +17,16 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionTag,
     Source,
+    TagOrigin,
+    TagStatus,
     Text,
     TextContribution,
 )
+from backend.taxonomy import facet_options, set_production_tags, sync_vocabulary
 from frontend.management.filters import field_value_options
+from frontend.management.productions import _apply_bulk_tag_changes
 from frontend.management.uifactory import _build_fields, _production_choices, _rename_existing_fk_if_changed
 
 PRODUCTION_APP = Path(__file__).resolve().parents[1] / "frontend" / "management" / "productions.py"
@@ -843,6 +849,7 @@ def test_cast_and_crew_editor_shows_person_name_without_ids(db) -> None:
     app = AppTest.from_file(str(PRODUCTION_APP)).run()
     dataframe_key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     app.session_state[dataframe_key] = {"selection": {"rows": [0], "columns": []}}
+    app.query_params["tab"] = "Cast & Crew"
     app.run()
 
     assert not app.exception
@@ -855,6 +862,182 @@ def test_cast_and_crew_editor_shows_person_name_without_ids(db) -> None:
     column_config = json.loads(editor.proto.columns)
     assert column_config["__id"]["hidden"]
     assert column_config["person_id"]["label"] == "Person"
+
+
+def _select_productions(app: AppTest, indices: list[int]) -> AppTest:
+    key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
+    app.session_state[key] = {"selection": {"rows": indices, "columns": []}}
+    return app.run()
+
+
+def test_production_tabs_and_multiple_selection_roundtrip(db) -> None:
+    productions = [Production(name=name) for name in ("Alpha", "Beta")]
+    ids = [str(production.id) for production in productions]
+    with Session(db) as session:
+        session.add_all(productions)
+        session.commit()
+    app = AppTest.from_file(str(PRODUCTION_APP)).run()
+    _select_productions(app, [0])
+    assert not app.exception
+    assert [tab.label for tab in app.tabs] == ["Edit", "Profil & Inhalt", "Cast & Crew :grey-badge[0]"]
+    _select_productions(app, [0, 1])
+    assert not app.exception
+    assert app.query_params["production"] == ids
+    name = next(widget for widget in app.text_input if widget.label == "Name")
+    assert name.value == "Mehrere"
+    assert name.disabled
+    assert all(widget.label != "Felder ändern" for widget in app.multiselect)
+    restored = AppTest.from_file(str(PRODUCTION_APP))
+    restored.query_params.update(dict(app.query_params))
+    restored.run()
+    assert not restored.exception
+    assert "2 Einträge gemeinsam bearbeiten" in [header.value for header in restored.subheader]
+    assert restored.query_params["production"] == ids
+
+
+def test_bulk_edit_changes_only_edited_fields_and_preserves_individual_list_values(db) -> None:
+    with Session(db) as session:
+        session.add_all(
+            [
+                Production(name="Alpha", duration=90, description="Common", tags=["Komödie", "Gemeinsam"]),
+                Production(name="Beta", duration=120, description="Common", tags=["Drama", "Gemeinsam"]),
+            ]
+        )
+        session.commit()
+    app = AppTest.from_file(str(PRODUCTION_APP)).run()
+    _select_productions(app, [0, 1])
+    assert not app.exception
+    assert all(widget.label not in {"Performance Venues", "Performance Dates"} for widget in app.text_input)
+    assert next(widget for widget in app.text_input if widget.label == "Description").value == "Common"
+    duration = next(widget for widget in app.text_input if widget.label == "Duration (Mehrere)")
+    duration.set_value("95")
+    tags = next(widget for widget in app.text_area if widget.label == "Tags (Mehrere)")
+    assert tags.value == "Gemeinsam"
+    tags.set_value("Tragödie")
+    next(button for button in app.button if button.label == "Änderungen auf alle anwenden").click().run()
+    assert not app.exception
+    with Session(db) as session:
+        saved = session.exec(select(Production).order_by(Production.name)).all()
+        assert [(row.name, row.duration, row.tags) for row in saved] == [
+            ("Alpha", 95, ["Komödie", "Tragödie"]),
+            ("Beta", 95, ["Drama", "Tragödie"]),
+        ]
+        assert all(row.description == "Common" for row in saved)
+
+
+def test_bulk_edit_untouched_mixed_values_are_not_cleared(db) -> None:
+    with Session(db) as session:
+        session.add_all(
+            [
+                Production(name="Alpha", duration=90, description="One"),
+                Production(name="Beta", duration=120, description="Two"),
+            ]
+        )
+        session.commit()
+    app = AppTest.from_file(str(PRODUCTION_APP)).run()
+    _select_productions(app, [0, 1])
+    description = next(widget for widget in app.text_input if widget.label == "Description")
+    assert description.disabled
+    assert description.value == "Mehrere"
+    next(widget for widget in app.text_input if widget.label == "Suggested Min Age").set_value("12")
+    next(button for button in app.button if button.label == "Änderungen auf alle anwenden").click().run()
+    assert not app.exception
+    with Session(db) as session:
+        saved = session.exec(select(Production).order_by(Production.name)).all()
+        assert [(row.name, row.duration, row.description, row.suggested_min_age) for row in saved] == [
+            ("Alpha", 90, "One", 12),
+            ("Beta", 120, "Two", 12),
+        ]
+
+
+def test_bulk_edit_failure_rolls_back_whole_selection(db) -> None:
+    production = Production(name="Alpha", duration=90)
+    production_id = production.id
+    with Session(db) as session:
+        session.add(production)
+        session.commit()
+    with pytest.raises(ValueError, match="not found"):
+        update_entities(
+            Production,
+            entity_ids=[str(production_id), "00000000-0000-0000-0000-000000000001"],
+            payload={"duration": 95},
+            actor_id=None,
+            append_fields=set(),
+        )
+    with Session(db) as session:
+        saved = session.get(Production, production_id)
+        assert saved is not None
+        assert saved.duration == 90
+
+
+def test_bulk_sparte_add_preserves_other_tags_and_replace_is_facet_scoped(db) -> None:
+    productions = [Production(name=name) for name in ("Alpha", "Beta")]
+    ids = [production.id for production in productions]
+    with Session(db) as session:
+        sync_vocabulary(session)
+        session.add_all(productions)
+        session.commit()
+        set_production_tags(session, ids[0], {"form.oper", "theme.migration"}, None)
+        set_production_tags(session, ids[1], {"form.tanz", "premiere.ua"}, None)
+        session.commit()
+    app = AppTest.from_file(str(PRODUCTION_APP)).run()
+    _select_productions(app, [0, 1])
+    assert not app.exception
+    assert all(widget.label != "Facetten ändern" for widget in app.multiselect)
+    assert len([widget for widget in app.multiselect if widget.label.startswith(("Profil:", "Inhalt:"))]) == 9
+    next(widget for widget in app.multiselect if widget.label == "Profil: Sparte (Mehrere)").set_value(
+        ["form.schauspiel"]
+    )
+    next(button for button in app.button if button.label == "Merkmale auf alle anwenden").click().run()
+    assert not app.exception
+    with Session(db) as session:
+        rows = session.exec(select(ProductionTag).where(ProductionTag.status == TagStatus.PUBLISHED)).all()
+        assignments = {(row.production_id, row.tag_code) for row in rows}
+        assert assignments == {
+            (ids[0], "form.oper"),
+            (ids[0], "theme.migration"),
+            (ids[0], "form.schauspiel"),
+            (ids[1], "form.tanz"),
+            (ids[1], "premiere.ua"),
+            (ids[1], "form.schauspiel"),
+        }
+        assert all(row.origin == TagOrigin.MANUAL for row in rows)
+        options = facet_options(session)
+    _apply_bulk_tag_changes(ids, options, {"form": "Ersetzen"}, {"form": {"form.performance"}}, None)
+    with Session(db) as session:
+        rows = session.exec(select(ProductionTag).where(ProductionTag.status == TagStatus.PUBLISHED)).all()
+        assert {(row.production_id, row.tag_code) for row in rows} == {
+            (ids[0], "form.performance"),
+            (ids[0], "theme.migration"),
+            (ids[1], "form.performance"),
+            (ids[1], "premiere.ua"),
+        }
+
+
+def test_bulk_tags_remove_only_shared_values_and_ignore_untouched_facets(db) -> None:
+    productions = [Production(name=name) for name in ("Alpha", "Beta")]
+    ids = [production.id for production in productions]
+    with Session(db) as session:
+        sync_vocabulary(session)
+        session.add_all(productions)
+        session.commit()
+        set_production_tags(session, ids[0], {"form.schauspiel", "form.oper", "theme.migration"}, None)
+        set_production_tags(session, ids[1], {"form.schauspiel", "form.tanz"}, None)
+        session.commit()
+    app = AppTest.from_file(str(PRODUCTION_APP)).run()
+    _select_productions(app, [0, 1])
+    sparte = next(widget for widget in app.multiselect if widget.label == "Profil: Sparte (Mehrere)")
+    assert sparte.value == ["form.schauspiel"]
+    sparte.set_value([])
+    next(button for button in app.button if button.label == "Merkmale auf alle anwenden").click().run()
+    assert not app.exception
+    with Session(db) as session:
+        rows = session.exec(select(ProductionTag).where(ProductionTag.status == TagStatus.PUBLISHED)).all()
+        assert {(row.production_id, row.tag_code) for row in rows} == {
+            (ids[0], "form.oper"),
+            (ids[0], "theme.migration"),
+            (ids[1], "form.tanz"),
+        }
 
 
 def test_renaming_cast_and_crew_name_updates_shared_person(db) -> None:

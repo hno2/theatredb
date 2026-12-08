@@ -67,6 +67,7 @@ def _apply_bulk_tag_changes(
     modes: dict[str, str],
     changes: dict[str, set[str]],
     actor_id: str | None,
+    removed: dict[str, set[str]] | None = None,
 ) -> None:
     with get_session() as session:
         for identifier in ids:
@@ -76,6 +77,7 @@ def _apply_bulk_tag_changes(
                 item["code"] for item in production_tags(session, identifier) if item["status"] == TagStatus.PUBLISHED
             }
             for facet, selected in changes.items():
+                codes.difference_update((removed or {}).get(facet, set()))
                 if modes[facet] == "Ersetzen":
                     codes.difference_update(code for code, _ in options[facet])
                 codes.update(selected)
@@ -93,37 +95,39 @@ def _bulk_tag_editor(rows: list[dict]) -> None:
         ]
     key = "production_bulk_tags_" + "_".join(sorted(map(str, ids)))
     with st.expander("Profil & Inhalt", expanded=True, icon=":material/sell:"):
-        st.caption("Ergänzen erhält vorhandene Merkmale. Ersetzen betrifft nur ausdrücklich gewählte Facetten.")
-        changed = st.multiselect(
-            "Facetten ändern", list(options), format_func=lambda facet: FACETS[facet][1], key=f"{key}_facets"
+        st.caption(
+            "Gemeinsame Merkmale sind ausgewählt. „Mehrere“ kennzeichnet unterschiedliche Werte. "
+            "Neue Merkmale werden allen hinzugefügt; individuelle Merkmale bleiben erhalten."
         )
         with st.form(key):
             changes = {}
-            modes = {}
-            for facet in changed:
-                labels = dict(options[facet])
+            removed = {}
+            columns = st.columns(3)
+            for index, (facet, entries) in enumerate(options.items()):
+                labels = dict(entries)
                 values = [codes & labels.keys() for codes in published]
-                common = values[0] if all(value == values[0] for value in values) else None
+                common = set.intersection(*values)
                 label = f"{LAYER_LABELS[FACETS[facet][0]]}: {FACETS[facet][1]}"
-                if common is None:
-                    st.caption(f"{label}: Mehrere")
-                else:
-                    st.caption(f"{label}: {', '.join(labels[code] for code in labels if code in common) or '—'}")
-                modes[facet] = st.selectbox(
-                    f"{FACETS[facet][1]}: Aktion", ["Ergänzen", "Ersetzen"], key=f"{key}_{facet}_mode"
-                )
-                changes[facet] = set(
-                    st.multiselect(
-                        label,
-                        list(labels),
-                        default=[code for code in labels if code in (common or set())],
-                        format_func=labels.__getitem__,
-                        key=f"{key}_{facet}",
+                mixed = not all(value == values[0] for value in values)
+                with columns[index % 3]:
+                    selected = set(
+                        st.multiselect(
+                            f"{label} (Mehrere)" if mixed else label,
+                            list(labels),
+                            default=[code for code in labels if code in common],
+                            placeholder="Mehrere" if mixed else None,
+                            format_func=labels.__getitem__,
+                            key=f"{key}_{facet}",
+                        )
                     )
-                )
-            if st.form_submit_button("Merkmale auf alle anwenden", disabled=not changed, icon=":material/save:"):
+                if selected != common:
+                    changes[facet] = selected - common
+                    removed[facet] = common - selected
+            if st.form_submit_button("Merkmale auf alle anwenden", icon=":material/save:") and changes:
                 try:
-                    _apply_bulk_tag_changes(ids, options, modes, changes, _actor_id())
+                    _apply_bulk_tag_changes(
+                        ids, options, dict.fromkeys(changes, "Ergänzen"), changes, _actor_id(), removed
+                    )
                 except (ValueError, SQLAlchemyError) as exc:
                     st.error(f"Merkmale konnten nicht gespeichert werden: {exc}")
                 else:

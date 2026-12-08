@@ -1387,24 +1387,9 @@ def _render_add_form(model_cls: type[SQLModel], fields: list[_FieldUI], actor: s
             st.rerun()
 
 
-def _bulk_display_value(field: _FieldUI, value: object) -> object:
-    if field.fk_model is None or not value:
-        return value
-    entities = entities_by_ids(field.fk_model, {UUID(str(value))})
-    labels = (
-        field.fk_labels(entities)
-        if field.fk_labels
-        else {_id_of(entity): str(getattr(entity, field.fk_display)) for entity in entities}
-    )
-    return labels.get(str(value), str(value))
-
-
-def _bulk_field_summary(
-    fields: list[_FieldUI], rows: list[dict]
-) -> tuple[dict[str, Any], set[str], list[dict[str, str]]]:
+def _bulk_field_defaults(fields: list[_FieldUI], rows: list[dict]) -> tuple[dict[str, Any], set[str]]:
     defaults = {}
     mixed = set()
-    summary = []
     for field in fields:
         values = [
             _domain_date_input(row.get(field.name), row.get(f"{field.name}_precision"))
@@ -1413,53 +1398,83 @@ def _bulk_field_summary(
             for row in rows
         ]
         if all(value == values[0] for value in values):
-            defaults[field.name] = rows[0].get(field.name)
+            defaults[field.name] = (
+                dt.datetime.fromisoformat(str(values[0]))
+                if field.kind == "datetime" and values[0]
+                else rows[0].get(field.name)
+            )
             defaults[f"{field.name}_precision"] = rows[0].get(f"{field.name}_precision")
-            display = _bulk_display_value(field, values[0])
-            summary.append({"Feld": field.label, "Wert": str(display) if display is not None else "—"})
         else:
             mixed.add(field.name)
-            summary.append({"Feld": field.label, "Wert": "Mehrere"})
-    return defaults, mixed, summary
+            if field.kind in {"list_text", "multiselect"}:
+                defaults[field.name] = [
+                    value for value in (values[0] or []) if all(value in (other or []) for other in values[1:])
+                ]
+    return defaults, mixed
+
+
+def _bulk_initial_value(field: _FieldUI, defaults: dict) -> FormValue:
+    value = defaults.get(field.name)
+    if field.kind == "domain_date":
+        return _domain_date_input(value, defaults.get(f"{field.name}_precision")) or None
+    if field.kind == "datetime" and value:
+        return dt.datetime.fromisoformat(str(value)).date()
+    if field.kind in {"list_text", "multiselect"}:
+        return value or []
+    if field.kind == "bool":
+        return bool(value)
+    return value.strip() or None if isinstance(value, str) else value
 
 
 def _render_bulk_edit_form(
     model_cls: type[SQLModel], fields: list[_FieldUI], rows: list[dict], actor: str | None
 ) -> None:
     st.subheader(f"{len(rows)} Einträge gemeinsam bearbeiten")
-    st.caption("Nur gewählte Felder werden geändert. „Mehrere“ bedeutet unterschiedliche Werte.")
-    fields = [field for field in fields if field.name not in QUALITY_FIELDS and field.kind not in {"json", "venues"}]
-    defaults, mixed, summary = _bulk_field_summary(fields, rows)
-    st.dataframe(summary, hide_index=True, alt="Gemeinsame und unterschiedliche Feldwerte der Auswahl")
+    st.caption(
+        "Nur geänderte Felder werden gespeichert. Unterschiedliche Textfelder sind mit „Mehrere“ deaktiviert. "
+        "Listen zeigen gemeinsame Werte; Ergänzungen und Entfernen gemeinsamer Werte gelten für alle. "
+        "Individuelle Werte bleiben erhalten."
+    )
+    fields = [
+        field
+        for field in fields
+        if field.name not in QUALITY_FIELDS
+        and field.kind not in {"json", "venues"}
+        and (
+            field.kind != "text" or all(row.get(field.name) is None or isinstance(row[field.name], str) for row in rows)
+        )
+    ]
+    defaults, mixed = _bulk_field_defaults(fields, rows)
     key = f"bulk_{model_cls.__name__.lower()}_{stable_digest(sorted(str(row['id']) for row in rows))}"
-    labels = {field.name: field.label for field in fields}
-    selected = st.multiselect("Felder ändern", list(labels), format_func=labels.__getitem__, key=f"{key}_fields")
-    chosen = [field for field in fields if field.name in selected]
-    if not chosen:
-        return
     errors = _FormErrors.load(key)
-    _render_fk_search_fields(chosen, key)
+    _render_fk_search_fields([field for field in fields if field.fk_model], key)
     with st.form(key):
         payload = {}
         append_fields = set()
-        for field in chosen:
-            if field.name in mixed:
-                st.caption(f"{field.label}: Mehrere")
-            if field.kind in {"list_text", "multiselect"}:
-                mode = st.selectbox(f"{field.label}: Aktion", ["Ergänzen", "Ersetzen"], key=f"{key}_mode_{field.name}")
-                if mode == "Ergänzen":
-                    append_fields.add(field.name)
-            payload[field.name] = _render_field(
+        remove_values = {}
+        for field in fields:
+            if field.name in mixed and field.kind in {"text", "bool"}:
+                st.text_input(field.label, value="Mehrere", disabled=True, key=_field_key(key, field.name))
+                continue
+            initial = _bulk_initial_value(field, defaults)
+            value = _render_field(
                 replace(field, label=f"{field.label} (Mehrere)" if field.name in mixed else field.label),
-                {} if field.name in append_fields else defaults,
+                defaults,
                 form_key=key,
                 errors=errors.fields,
                 accept_new_fk=False,
             )
-        st.caption("Ersetzen überschreibt das gewählte Feld bei allen Einträgen; leere Werte löschen es.")
+            if value == initial:
+                continue
+            payload[field.name] = value
+            if field.kind in {"list_text", "multiselect"}:
+                if not isinstance(initial, list) or not isinstance(value, list):
+                    raise TypeError(f"{field.name} is not a list")
+                append_fields.add(field.name)
+                remove_values[field.name] = [item for item in initial if item not in value]
         if errors.global_error:
             st.error(errors.global_error)
-        if st.form_submit_button("Änderungen auf alle anwenden", icon=":material/save:", type="primary"):
+        if st.form_submit_button("Änderungen auf alle anwenden", icon=":material/save:", type="primary") and payload:
             try:
                 update_entities(
                     model_cls,
@@ -1467,6 +1482,7 @@ def _render_bulk_edit_form(
                     payload=payload,
                     actor_id=actor,
                     append_fields=append_fields,
+                    remove_values=remove_values,
                 )
             except (ValueError, TypeError, SQLAlchemyError) as exc:
                 _FormErrors(*_extract_validation_errors(exc)).save(key)
@@ -1474,7 +1490,7 @@ def _render_bulk_edit_form(
                 errors.clear(key)
                 _clear_choice_caches()
                 st.session_state["_flash"] = f"{len(rows)} Einträge gespeichert."
-                _clear_form_widget_state(key, chosen)
+                _clear_form_widget_state(key, fields)
             st.rerun()
 
 

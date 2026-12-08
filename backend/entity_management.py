@@ -931,8 +931,9 @@ def update_entities(
     payload: dict[str, Any],
     actor_id: str | None,
     append_fields: set[str],
+    remove_values: dict[str, list[str]] | None = None,
 ) -> None:
-    """Apply one explicit patch atomically, optionally appending to list fields without duplicates."""
+    """Apply a patch atomically; list deltas preserve values not shared by the selection."""
     with get_session() as session:
         for entity_id in entity_ids:
             entity = session.get(model_cls, UUID(entity_id))
@@ -944,7 +945,8 @@ def update_entities(
                 added = patch[field]
                 if not isinstance(current, list) or not isinstance(added, list):
                     raise TypeError(f"{field} is not a list")
-                patch[field] = list(dict.fromkeys([*current, *added]))
+                removed = (remove_values or {}).get(field, [])
+                patch[field] = list(dict.fromkeys([*(value for value in current if value not in removed), *added]))
             _update_entity(session, model_cls, entity_id, patch, actor_id)
         session.commit()
 
