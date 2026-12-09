@@ -22,11 +22,14 @@ from backend.entity_management import (
     json_field_filter,
 )
 from backend.models import (
+    EntitySource,
+    EntityType,
     LineageRelation,
     Organization,
     Person,
     Production,
     ProductionMembership,
+    Source,
     Text,
     TextContribution,
     TextLineage,
@@ -157,7 +160,8 @@ def test_text_detail_keeps_catalog_metadata_and_personal_actions(catalog_db):
     assert "Schauspiel" in [element.value for element in app.text]
     assert "Variante" in [element.value for element in app.text]
     assert any("Anmelden, damit" in element.value for element in app.caption)
-    assert any(f"detail?kind=person&amp;id={person_id}" in element.value for element in app.markdown)
+    html = "\n".join(item.proto.body for item in app.get("html"))
+    assert f"detail?kind=person&amp;id={person_id}" in html
     assert not app.get("deck_gl_json_chart")
     assert any("Noch keine Theaterkoordinaten" in element.value for element in app.caption)
 
@@ -346,7 +350,8 @@ def test_text_detail_shows_cast_rights_authors_and_unique_theatre_locations(cata
     app.query_params.update(kind="text", id=text_id)
     app.run()
     assert not app.exception
-    assert "<h3>" in app.markdown[1].value and "Z Person" in app.markdown[1].value
+    html = "\n".join(item.proto.body for item in app.get("html"))
+    assert 'class="text-detail-authors"' in html and "Z Person" in html
     assert {metric.label: metric.value for metric in app.metric} == {
         "Rollen gesamt": "4-6",
         "Frauen": "0",
@@ -678,6 +683,106 @@ def test_text_catalog_groups_lineage_deduplicates_titles_and_searches_subcard_co
     assert ">August Wilhelm Schlegel</a>" in html
     # Same-title translation omits redundant "Hamlet" title in its row
     assert html.count(">Hamlet</a>") == 1
+
+
+def test_text_detail_renders_shared_lineage_card_and_sources(catalog_db):
+    with get_session() as session:
+        shakespeare = Person(name="William Shakespeare")
+        schlegel = Person(name="August Wilhelm Schlegel")
+        hamlet = Text(title="Hamlet", genre="play", languages=["en"])
+        tr_same = Text(title="Hamlet", genre="play", languages=["de"])
+        source = Source(name="Theatertexte", base_url="https://theatertexte.de")
+        session.add_all([shakespeare, schlegel, hamlet, tr_same, source])
+        session.flush()
+        session.add_all(
+            [
+                TextContribution(text_id=hamlet.id, person_id=shakespeare.id, role="author"),
+                TextContribution(text_id=tr_same.id, person_id=schlegel.id, role="translator"),
+                TextLineage(source_text_id=hamlet.id, derived_text_id=tr_same.id, relation=LineageRelation.TRANSLATION),
+                Production(name="Hamlet", text_id=hamlet.id),
+                Production(name="Hamlet Schlegel", text_id=tr_same.id),
+                EntitySource(
+                    entity_type=EntityType.TEXT,
+                    entity_id=hamlet.id,
+                    source_id=source.id,
+                    external_url="https://theatertexte.de/hamlet",
+                ),
+            ]
+        )
+        session.commit()
+        hamlet_id, tr_id = str(hamlet.id), str(tr_same.id)
+
+    # Root text detail: shows family lineage card + sources
+    root_app = AppTest.from_file(VIEWS / "detail.py")
+    root_app.query_params.update(kind="text", id=hamlet_id)
+    root_app.run()
+    assert not root_app.exception
+    root_html = "\n".join(item.proto.body for item in root_app.get("html"))
+    assert "August Wilhelm Schlegel" in root_html
+    assert '>2</span><span class="text-card-stat-label">Produktionen gesamt</span>' in root_html
+    assert any("Quellen & Nachweise" in item.value for item in root_app.subheader)
+    assert any("Theatertexte" in item.value for item in root_app.markdown)
+
+    # Derived text detail: shows upstream origin + root header + Aktuell marker on self
+    derived_app = AppTest.from_file(VIEWS / "detail.py")
+    derived_app.query_params.update(kind="text", id=tr_id)
+    derived_app.run()
+    assert not derived_app.exception
+    derived_html = "\n".join(item.proto.body for item in derived_app.get("html"))
+    assert 'class="text-detail-origin"' in derived_html and "Übersetzung von" in derived_html
+    assert '<span class="text-card-match">Aktuell</span>' in derived_html
+    assert ">Hamlet</a></h4>" in derived_html
+
+
+def test_text_search_defaults_to_relevance_prioritizes_main_title_and_highlights(catalog_db):
+    with get_session() as session:
+        hamlet = Text(title="Hamlet", genre="play", languages=["en"])
+        alpha_prefix = Text(title="A Hamlet Story", genre="play", languages=["de"])
+        subcard_parent = Text(title="Alpha Werk", genre="play", languages=["de"])
+        subcard_child = Text(title="Hamlet Variation", genre="play", languages=["de"])
+        mueller = Person(name="Heiner Müller")
+        session.add_all([hamlet, alpha_prefix, subcard_parent, subcard_child, mueller])
+        session.flush()
+        session.add_all(
+            [
+                TextContribution(text_id=subcard_child.id, person_id=mueller.id, role="author"),
+                TextLineage(
+                    source_text_id=subcard_parent.id,
+                    derived_text_id=subcard_child.id,
+                    relation=LineageRelation.BASED_ON,
+                ),
+                # Give Alpha Werk far more productions so production-count sort would put it first.
+                *(Production(name=f"Alpha {i}", text_id=subcard_parent.id) for i in range(10)),
+                Production(name="Hamlet", text_id=hamlet.id),
+            ]
+        )
+        session.commit()
+
+    # Without search: no "Relevanz" sort option
+    app = AppTest.from_file(VIEWS / "catalog_texts.py")
+    app.run()
+    assert not app.exception
+    assert "Relevanz" not in app.selectbox(key="sort").options
+
+    # Enter search "Hamlet": switches to Relevanz (default), exact main title ranks #1, terms highlighted
+    app.text_input(key="q").set_value("Hamlet").run()
+    assert not app.exception
+    assert app.selectbox(key="sort").value == "relevance"
+    assert "Relevanz" in app.selectbox(key="sort").options
+    html_cards = [item.proto.body for item in app.get("html") if 'class="text-card"' in item.proto.body]
+    assert '<mark class="text-card-hl">Hamlet</mark>' in html_cards[0]
+    assert ">Alpha Werk</a>" not in html_cards[0]
+
+    # Accent-insensitive highlight ("muller" highlights "Müller")
+    app.text_input(key="q").set_value("muller").run()
+    assert not app.exception
+    html_muller = "\n".join(item.proto.body for item in app.get("html"))
+    assert '<mark class="text-card-hl">Müller</mark>' in html_muller
+
+    # Clearing search removes Relevanz option cleanly
+    app.text_input(key="q").set_value("").run()
+    assert not app.exception
+    assert "Relevanz" not in app.selectbox(key="sort").options
 
 
 def test_catalog_chips_remove_only_their_filter_and_keep_url_sort(catalog_db):

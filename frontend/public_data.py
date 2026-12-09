@@ -160,7 +160,7 @@ def catalog_text_families_page(
     *,
     limit: int,
     offset: int = 0,
-    sort_by: Literal["name", "premiere"] = "premiere",
+    sort_by: Literal["relevance", "name", "premiere"] = "premiere",
     descending: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
     """Cache paginated root-text cards with their lineage and rolled-up production totals."""
@@ -183,7 +183,7 @@ def _catalog_text_families_page(
     _filters: Sequence[ColumnElement[bool]],
     limit: int,
     offset: int,
-    sort_by: Literal["name", "premiere"],
+    sort_by: Literal["relevance", "name", "premiere"],
     descending: bool,
 ) -> tuple[list[dict[str, Any]], int]:
     return entity_management.catalog_text_families_page(
@@ -196,6 +196,12 @@ def _catalog_text_families_page(
         focused=focused(),
         lineage_index=_text_lineage_index(),
     )
+
+
+@public_cache
+def get_text_family_cards(text_id: str) -> list[dict[str, Any]]:
+    """Cache the root-family lineage card(s) for a single text detail page."""
+    return entity_management.text_family_cards(text_id, focused=focused(), lineage_index=_text_lineage_index())
 
 
 def catalog_suggestions(

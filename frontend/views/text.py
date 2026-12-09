@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from collections.abc import Sequence
 from html import escape
 from typing import Literal
 
@@ -15,16 +16,16 @@ from backend import library
 from backend.config import LINEAGE_LABELS, TEXT_GENRES, canonical_role, role_label
 from backend.focus import entity_filter
 from backend.models import Person
+from backend.search_normalization import fold_search
 from backend.texts import inherited_text_authors
 from backend.user_management import get_session
 from frontend.focus import focused
 from frontend.i18n import gettext_text as _
 from frontend.i18n import localized_field
 from frontend.management.filters import filter_panel, render_active_filters, render_sort
-from frontend.public_data import public_cache
+from frontend.public_data import get_text_family_cards, public_cache
 from frontend.views.helpers import (
     entity_anchor,
-    entity_link,
     entity_url,
     has_coordinates,
     render_entity_title,
@@ -38,6 +39,7 @@ from frontend.views.organization import (
     domain_date_label,
     production_card_heading,
     render_production_card_content,
+    render_sources,
 )
 from frontend.views.overview import theater_map
 from frontend.views.personal import render_actions
@@ -351,29 +353,416 @@ def _render_text_details(data: dict) -> None:
                     st.markdown(note)
 
 
+_LINEAGE_GROUPS = (
+    ("translations", "Übersetzungen", "Übersetzung"),
+    ("adaptations", "Bearbeitungen", "Bearbeitung"),
+    ("other_linked", "Weitere verknüpfte Texte", "Verknüpfter Text"),
+)
+_LINEAGE_ROLE_ORDER = {
+    "translation": ("translator", "adapter", "author", "composer"),
+    "adaptation": ("adapter", "author", "translator", "composer"),
+    "based_on": ("author", "composer", "adapter", "translator"),
+}
+_LINEAGE_PREVIEW_LIMIT = 3
+
+_TEXT_CARD_CSS = """
+<style>
+[class*="st-key-text-card-"] {
+    height: 100%; box-sizing: border-box;
+    border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+    border-radius: 2px; background: var(--st-background-color, #fcfcfa);
+    padding: .85rem 1rem;
+}
+.text-card { display: flex; flex-direction: column; font-size: .9rem; line-height: 1.35; }
+.text-card-head h4 {
+    margin: 0; padding: 0; font-size: 1.2rem; line-height: 1.25; font-weight: 700;
+}
+.text-card-head h4 a {
+    color: var(--st-green-color, #1d5c4a); text-decoration: underline;
+    text-underline-offset: 2px; overflow-wrap: anywhere;
+}
+.text-card-authors { margin-top: .15rem; font-size: .86rem; color: color-mix(in srgb, currentColor 62%, transparent); }
+.text-card-authors a { color: inherit; text-decoration: none; }
+.text-card-authors a:hover, .text-card-authors a:focus-visible { text-decoration: underline; color: currentColor; }
+.text-card-tags { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .45rem; }
+.text-card-tags span {
+    padding: .08rem .35rem; font-size: .74rem; line-height: 1.35; border-radius: 2px;
+    background: color-mix(in srgb, currentColor 7%, transparent);
+    color: color-mix(in srgb, currentColor 78%, transparent);
+}
+.text-card-rule {
+    border: 0; border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+    margin: .55rem 0;
+}
+.text-card-stats {
+    display: grid; grid-template-columns: 1fr 1fr; gap: .75rem;
+}
+.text-card-stat { display: flex; flex-direction: column; gap: .05rem; }
+.text-card-stat + .text-card-stat {
+    border-left: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+    padding-left: .75rem;
+}
+.text-card-stat-num {
+    font-size: 1.45rem; font-weight: 700; line-height: 1.1;
+    font-variant-numeric: tabular-nums; color: var(--st-text-color, #161615);
+}
+.text-card-stat-num.prominent { color: var(--st-green-color, #1d5c4a); }
+.text-card-stat-label {
+    font-size: .72rem; color: color-mix(in srgb, currentColor 58%, transparent);
+}
+.text-card-section-title {
+    display: flex; align-items: baseline; gap: .35rem; margin: 0 0 .3rem;
+    font-size: .74rem; font-weight: 600; letter-spacing: .02em;
+    text-transform: uppercase; color: color-mix(in srgb, currentColor 60%, transparent);
+}
+.text-card-section-count {
+    font-variant-numeric: tabular-nums; font-weight: 500;
+    color: color-mix(in srgb, currentColor 45%, transparent);
+}
+.text-card-rows { margin: 0; padding: 0; display: flex; flex-direction: column; gap: .2rem; }
+.text-card-row {
+    display: flex; align-items: baseline; justify-content: space-between; gap: .6rem;
+    font-size: .84rem; line-height: 1.3;
+}
+.text-card-row-main { min-width: 0; overflow-wrap: anywhere; }
+.text-card-row-main a { color: inherit; text-decoration: none; }
+.text-card-row-main a:hover, .text-card-row-main a:focus-visible { text-decoration: underline; }
+.text-card-row-title { font-weight: 600; }
+.text-card-row-credit { color: color-mix(in srgb, currentColor 62%, transparent); }
+.text-card-lang {
+    font-family: var(--st-code-font, "IBM Plex Mono", monospace);
+    font-size: .7rem; color: color-mix(in srgb, currentColor 52%, transparent);
+    margin-left: .3rem;
+}
+.text-card-match {
+    display: inline-block; padding: 0 .3rem; margin-right: .3rem; border-radius: 2px;
+    font-size: .68rem; font-weight: 600; line-height: 1.4;
+    background: color-mix(in srgb, var(--st-green-color, #1d5c4a) 14%, transparent);
+    color: var(--st-green-color, #1d5c4a);
+}
+.text-card-hl {
+    background: color-mix(in srgb, var(--st-green-color, #1d5c4a) 18%, transparent);
+    color: inherit; padding: 0 1px; border-radius: 2px;
+}
+.text-card-row-count {
+    flex-shrink: 0; white-space: nowrap; font-size: .75rem;
+    font-variant-numeric: tabular-nums; color: color-mix(in srgb, currentColor 55%, transparent);
+}
+.text-card-more { margin-top: .28rem; }
+.text-card-more summary {
+    cursor: pointer; font-size: .76rem; color: color-mix(in srgb, currentColor 60%, transparent);
+    list-style: none; user-select: none;
+}
+.text-card-more summary::-webkit-details-marker { display: none; }
+.text-card-more summary:hover { color: currentColor; text-decoration: underline; }
+.text-card-more .text-card-rows { margin-top: .22rem; }
+.text-detail-authors {
+    margin: -.35rem 0 .25rem; font-size: 1.05rem; font-weight: 500;
+    color: color-mix(in srgb, currentColor 62%, transparent);
+}
+.text-detail-authors a { color: inherit; text-decoration: none; }
+.text-detail-authors a:hover, .text-detail-authors a:focus-visible { text-decoration: underline; color: currentColor; }
+.text-detail-origin {
+    margin: 0 0 .35rem; font-size: .86rem; color: color-mix(in srgb, currentColor 62%, transparent);
+}
+.text-detail-origin a { color: var(--st-green-color, #1d5c4a); text-decoration: none; }
+.text-detail-origin a:hover, .text-detail-origin a:focus-visible { text-decoration: underline; }
+</style>
+"""
+
+
+def _subcard_credits(item: dict, relation: str) -> list[tuple[str, str]]:
+    """Return deduplicated (person_id, name) pairs ordered by relevance to the lineage relation."""
+    priority = _LINEAGE_ROLE_ORDER.get(relation, ("author", "translator", "adapter", "composer"))
+    by_role: dict[str, list[tuple[str, str]]] = {}
+    fallback: list[tuple[str, str]] = []
+    for credit in item.get("contributions") or []:
+        person = credit.get("person") or {}
+        if not (person.get("id") and person.get("name")):
+            continue
+        pair = (str(person["id"]), person["name"])
+        role = canonical_role(credit.get("role")) or ""
+        if role in priority:
+            by_role.setdefault(role, []).append(pair)
+        else:
+            fallback.append(pair)
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for role in priority:
+        for person_id, name in by_role.get(role, ()):
+            if person_id not in seen:
+                seen.add(person_id)
+                ordered.append((person_id, name))
+    if not ordered:
+        for person_id, name in fallback:
+            if person_id not in seen:
+                seen.add(person_id)
+                ordered.append((person_id, name))
+    return ordered
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _highlight_html(text: str, terms: Sequence[str]) -> str:
+    """HTML-escape text and highlight search terms accent- and case-insensitively."""
+    folded_terms = sorted({ft for t in terms if (ft := fold_search(t).strip())}, key=len, reverse=True)
+    if not folded_terms or not text:
+        return escape(text)
+    pairs = [(fc, idx) for idx, ch in enumerate(text) for fc in fold_search(ch)]
+    folded_text = "".join(fc for fc, _ in pairs)
+    spans: list[tuple[int, int]] = []
+    for term in folded_terms:
+        start = 0
+        while (pos := folded_text.find(term, start)) != -1:
+            spans.append((pairs[pos][1], pairs[pos + len(term) - 1][1] + 1))
+            start = pos + len(term)
+    if not spans:
+        return escape(text)
+    out: list[str] = []
+    cursor = 0
+    for start, end in _merge_spans(spans):
+        out.extend((escape(text[cursor:start]), f'<mark class="text-card-hl">{escape(text[start:end])}</mark>'))
+        cursor = end
+    out.append(escape(text[cursor:]))
+    return "".join(out)
+
+
+def _highlighted_anchor(label: str, kind: str, entity_id: str, terms: Sequence[str]) -> str:
+    url = entity_url(kind, entity_id, path="detail")
+    return f'<a href="{escape(url, quote=True)}" target="_self">{_highlight_html(label, terms)}</a>'
+
+
+def _highlighted_author_links(data: dict, terms: Sequence[str]) -> list[str]:
+    authors = {
+        str(person["id"]): person["name"]
+        for credit in data.get("contributions") or []
+        if canonical_role(credit.get("role")) == "author"
+        and (person := credit.get("person") or {}).get("id")
+        and person.get("name")
+    }
+    return [_highlighted_anchor(name, "person", person_id, terms) for person_id, name in authors.items()]
+
+
+def _format_lineage_row_html(
+    item: dict,
+    root_title_folded: str,
+    singular_label: str,
+    *,
+    current_id: str | None = None,
+    highlight_terms: Sequence[str] = (),
+) -> str:
+    """Format one compact lineage row; omit title when it matches the root text."""
+    title = (item.get("title") or "").strip()
+    same_title = title.casefold() == root_title_folded
+    relation = item.get("relation") or ""
+    credits = _subcard_credits(item, relation)
+    langs = ", ".join(item.get("languages") or [])
+    prod_count = item.get("production_count", 0)
+
+    is_current = current_id is not None and str(item.get("id")) == current_id
+    if is_current:
+        lead = '<span class="text-card-match">Aktuell</span>'
+    elif item.get("matched") and current_id is None:
+        lead = '<span class="text-card-match">Treffer</span>'
+    else:
+        lead = ""
+
+    if same_title:
+        if credits:
+            label = ", ".join(name for _, name in credits)
+        elif subtitle := (item.get("subtitle") or "").strip():
+            label = subtitle
+        elif langs:
+            label = f"{singular_label} ({langs})"
+            langs = ""
+        else:
+            label = singular_label
+        main_html = (
+            f"<strong>{_highlight_html(label, highlight_terms)}</strong>"
+            if is_current
+            else _highlighted_anchor(label, "text", item["id"], highlight_terms)
+        )
+    else:
+        title_html = (
+            _highlight_html(title, highlight_terms)
+            if is_current
+            else _highlighted_anchor(title, "text", item["id"], highlight_terms)
+        )
+        title_link = f'<span class="text-card-row-title">{title_html}</span>'
+        if credits:
+            credit_links = ", ".join(_highlighted_anchor(name, "person", pid, highlight_terms) for pid, name in credits)
+            main_html = f'{title_link} <span class="text-card-row-credit">· {credit_links}</span>'
+        else:
+            main_html = title_link
+
+    lang_html = f'<span class="text-card-lang">{escape(langs)}</span>' if langs else ""
+    count_html = (
+        f'<span class="text-card-row-count">{prod_count} Prod.</span>'
+        if prod_count > 0
+        else '<span class="text-card-row-count">&ndash;</span>'
+    )
+    return (
+        f'<div class="text-card-row"><span class="text-card-row-main">{lead}{main_html}{lang_html}</span>'
+        f"{count_html}</div>"
+    )
+
+
+def render_text_family_card(
+    entry: dict,
+    *,
+    preview_limit: int = _LINEAGE_PREVIEW_LIMIT,
+    current_id: str | None = None,
+    show_header: bool = True,
+    key_prefix: str = "text-card",
+    highlight_terms: Sequence[str] = (),
+) -> None:
+    """Render a compact research-grade text card with stats and grouped lineage."""
+    root_title = (entry.get("title") or "").strip()
+    root_title_folded = root_title.casefold()
+    translations = entry.get("translations") or []
+    adaptations = entry.get("adaptations") or []
+    other_linked = entry.get("other_linked") or []
+    total_linked = len(translations) + len(adaptations) + len(other_linked)
+    total_prods = entry.get("total_production_count", entry.get("production_count", 0))
+
+    parts = ['<article class="text-card">']
+    if show_header:
+        tags: list[str] = []
+        if genre := entry.get("genre") or "":
+            tags.append(TEXT_GENRES.get(genre, genre))
+        if langs := ", ".join(entry.get("languages") or []):
+            tags.append(langs)
+        tags.extend(text_badges(entry))
+        parts.append(
+            f'<div class="text-card-head"><h4>{_highlighted_anchor(root_title, "text", entry["id"], highlight_terms)}</h4>'
+        )
+        if authors := _highlighted_author_links(entry, highlight_terms):
+            parts.append(f'<div class="text-card-authors">{" · ".join(authors)}</div>')
+        if tags:
+            chips = "".join(f"<span>{escape(tag)}</span>" for tag in dict.fromkeys(tags))
+            parts.append(f'<div class="text-card-tags">{chips}</div>')
+        parts.extend(("</div>", '<hr class="text-card-rule">'))
+
+    prod_cls = "text-card-stat-num prominent" if total_prods > 0 else "text-card-stat-num"
+    prod_label = "Produktion gesamt" if total_prods == 1 else "Produktionen gesamt"
+    linked_label = "Verknüpfter Text" if total_linked == 1 else "Verknüpfte Texte"
+    parts.append(
+        '<div class="text-card-stats">'
+        f'<div class="text-card-stat"><span class="{prod_cls}">{total_prods}</span>'
+        f'<span class="text-card-stat-label">{prod_label}</span></div>'
+        f'<div class="text-card-stat"><span class="text-card-stat-num">{total_linked}</span>'
+        f'<span class="text-card-stat-label">{linked_label}</span></div>'
+        "</div>"
+    )
+
+    non_empty_groups = [
+        (plural_label, singular_label, items)
+        for field, plural_label, singular_label in _LINEAGE_GROUPS
+        if (items := entry.get(field) or [])
+    ]
+    for plural_label, singular_label, items in non_empty_groups:
+        matched_count = sum(
+            1 for item in items if item.get("matched") or (current_id is not None and str(item.get("id")) == current_id)
+        )
+        visible_limit = max(preview_limit, matched_count)
+        if len(items) == visible_limit + 1:
+            visible_limit = len(items)
+        visible = items[:visible_limit]
+        overflow = items[visible_limit:]
+
+        section_label = singular_label if len(items) == 1 else plural_label
+        rows_html = "".join(
+            _format_lineage_row_html(
+                item, root_title_folded, singular_label, current_id=current_id, highlight_terms=highlight_terms
+            )
+            for item in visible
+        )
+        parts.append(
+            '<hr class="text-card-rule">'
+            f'<div class="text-card-section-title">{escape(section_label)} '
+            f'<span class="text-card-section-count">{len(items)}</span></div>'
+            f'<div class="text-card-rows">{rows_html}</div>'
+        )
+        if overflow:
+            overflow_html = "".join(
+                _format_lineage_row_html(
+                    item, root_title_folded, singular_label, current_id=current_id, highlight_terms=highlight_terms
+                )
+                for item in overflow
+            )
+            parts.append(
+                f'<details class="text-card-more"><summary>+ {len(overflow)} weitere anzeigen</summary>'
+                f'<div class="text-card-rows">{overflow_html}</div></details>'
+            )
+
+    parts.append("</article>")
+    with st.container(key=f"{key_prefix}-{entry['id']}"):
+        st.html(_TEXT_CARD_CSS + "".join(parts))
+
+
 def _render_text_connections(data: dict) -> None:
     if variants := sorted({row["title"] for row in data.get("titles") or [] if row["title"] != data["title"]}):
         st.subheader(_("Other titles"))
         for variant in variants:
             st.text(variant)
-    for contribution in data.get("contributions") or []:
-        if canonical_role(contribution.get("role")) == "author":
-            continue
-        person = contribution.get("person") or {}
-        if person.get("id"):
-            st.caption(role_label(contribution.get("role")) or "Mitwirkung")
-            entity_link(person["name"], "person", person["id"])
-    for lineage in data.get("lineages_as_derived") or []:
-        if source := lineage.get("source_text"):
-            st.caption(LINEAGE_LABELS.get(lineage.get("relation") or "", "Bezug") + " von")
-            entity_link(source["title"], "text", source["id"])
+    other_credits = [
+        (role_label(contribution.get("role")) or "Mitwirkung", person["name"], str(person["id"]))
+        for contribution in data.get("contributions") or []
+        if canonical_role(contribution.get("role")) != "author"
+        and (person := contribution.get("person") or {}).get("id")
+        and person.get("name")
+    ]
+    if other_credits:
+        rows = "".join(
+            f'<div class="text-card-row"><span class="text-card-row-main">'
+            f"{entity_anchor(name, 'person', pid, path='detail')}</span>"
+            f'<span class="text-card-row-count">{escape(role)}</span></div>'
+            for role, name, pid in other_credits
+        )
+        with st.container(key=f"text-card-credits-{data['id']}"):
+            st.html(
+                _TEXT_CARD_CSS + '<article class="text-card"><div class="text-card-section-title">Mitwirkende '
+                f'<span class="text-card-section-count">{len(other_credits)}</span></div>'
+                f'<div class="text-card-rows">{rows}</div></article>'
+            )
+
+
+def _render_text_lineage(data: dict) -> None:
+    """Render the shared research-grade lineage card for this text's work family."""
+    text_id = str(data["id"])
+    families = get_text_family_cards(text_id)
+    linked_families = [
+        family
+        for family in families
+        if (family.get("translations") or family.get("adaptations") or family.get("other_linked"))
+    ]
+    if not linked_families:
+        return
+    st.subheader("Werkfamilie & Fassungen", anchor=False)
+    for family in linked_families:
+        is_root = str(family["id"]) == text_id
+        render_text_family_card(
+            family,
+            preview_limit=8,
+            current_id=text_id,
+            show_header=not is_root,
+            key_prefix="text-card-detail",
+        )
 
 
 def render_text_page(data: dict) -> None:
     """Show one text version publicly."""
     render_entity_title(data["title"], "text", data.get("id"))
     if authors := author_links(data):
-        st.markdown(f"<h3>{' · '.join(authors)}</h3>", unsafe_allow_html=True)
+        st.html(_TEXT_CARD_CSS + f'<div class="text-detail-authors">{" · ".join(authors)}</div>')
     direct_ids = {
         str(person["id"])
         for credit in data.get("contributions") or []
@@ -384,8 +773,17 @@ def render_text_page(data: dict) -> None:
         for person_id, name in source_author_links(str(data["id"]))
         if person_id not in direct_ids
     ]
+    upstream_links = [
+        f"{escape(LINEAGE_LABELS.get(lineage.get('relation') or '', 'Bezug'))} von "
+        f"{entity_anchor(source['title'], 'text', source['id'], path='detail')}"
+        for lineage in data.get("lineages_as_derived") or []
+        if (source := lineage.get("source_text")) and source.get("id")
+    ]
+    origin_parts = [*upstream_links]
     if original_authors:
-        st.markdown(f"Vorlage: {' · '.join(original_authors)}", unsafe_allow_html=True)
+        origin_parts.append(f"Vorlage: {' · '.join(original_authors)}")
+    if origin_parts:
+        st.html(_TEXT_CARD_CSS + f'<div class="text-detail-origin">{" · ".join(origin_parts)}</div>')
     if subtitle := localized_field(data, "subtitle"):
         st.markdown(subtitle)
     genre = data.get("genre") or ""
@@ -407,8 +805,10 @@ def render_text_page(data: dict) -> None:
     if description := localized_field(data, "description"):
         st.subheader(_("Description"))
         render_description(description, "text", data.get("id"))
+    _render_text_lineage(data)
     _render_text_details(data)
     _render_text_connections(data)
+    render_sources(data.get("sources") or [], compact=True)
     st.subheader(_("Where is this text staged?"))
     if rows:
         _render_staging_browser(rows, data["id"], data["title"])

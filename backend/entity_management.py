@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -32,8 +33,8 @@ from backend.date_precision import DatePrecision
 from backend.focus import entity_filter, production_filter
 from backend.reconciliation import resolve_id
 from backend.scd2 import add_scd2_event
-from backend.search import SearchModel, configure_search, public_search_filters, public_search_rank
-from backend.search_normalization import manual_search
+from backend.search import SearchModel, configure_search, parse_search, public_search_filters, public_search_rank
+from backend.search_normalization import fold_search, manual_search
 from backend.seasons import season_entries
 from backend.taxonomy import production_card_tags, production_tags
 from backend.user_management import get_session
@@ -1002,6 +1003,95 @@ def _unfiltered_text_family_roots(
     return page_ids, total
 
 
+def _direct_field_hit_ids(session: Session, candidate_ids: set[UUID], terms: Sequence[str]) -> set[UUID]:
+    """Identify which candidate texts have a non-fuzzy substring match in TextTitle or Person.name."""
+    if not candidate_ids or not terms:
+        return set()
+    by_text: dict[UUID, list[str]] = {}
+    for batch in batched(candidate_ids, 400, strict=False):
+        for text_id, alias in session.exec(
+            select(TextTitle.text_id, TextTitle.title).where(col(TextTitle.text_id).in_(batch))
+        ).all():
+            by_text.setdefault(text_id, []).append(fold_search(alias))
+        for text_id, name in session.exec(
+            select(TextContribution.text_id, Person.name)
+            .join(Person, col(Person.id) == col(TextContribution.person_id))
+            .where(col(TextContribution.text_id).in_(batch))
+        ).all():
+            by_text.setdefault(text_id, []).append(fold_search(name))
+    return {text_id for text_id, values in by_text.items() if all(any(term in val for val in values) for term in terms)}
+
+
+def _title_match_tier(title_folded: str, joined_terms: str, terms: Sequence[str]) -> int | None:
+    """Return 0 (exact), 1 (whole-word), 2 (substring) for a title, or None if not a direct title match."""
+    if title_folded == joined_terms:
+        return 0
+    if all(re.search(rf"(^|\W){re.escape(term)}(\W|$)", title_folded) for term in terms):
+        return 1
+    if all(term in title_folded for term in terms):
+        return 2
+    return None
+
+
+def _rank_text_family_roots(
+    session: Session,
+    index: TextLineageIndex,
+    matched_by_root: dict[UUID, set[UUID]],
+    titles: dict[UUID, str],
+    search: str,
+    *,
+    descending: bool,
+) -> list[UUID]:
+    """Rank matched roots: main title (exact/word/substr) > main text fields > subcards > fuzzy."""
+    parsed = parse_search(search) if search.strip() else None
+    terms = tuple(fold_search(term) for term in (parsed.terms if parsed else ()))
+    if not terms:
+        return sorted(
+            matched_by_root,
+            key=lambda rid: (
+                -(index.family_counts.get(rid, index.direct_counts.get(rid, 0)))
+                if descending
+                else index.family_counts.get(rid, index.direct_counts.get(rid, 0)),
+                titles.get(rid, "").casefold(),
+                str(rid),
+            ),
+        )
+
+    joined = " ".join(terms)
+    all_matched_ids = {tid for tids in matched_by_root.values() for tid in tids}
+    missing_titles = [tid for tid in (all_matched_ids | matched_by_root.keys()) if tid not in titles]
+    if missing_titles:
+        titles.update(_fetch_titles(session, missing_titles))
+
+    title_tiers: dict[UUID, int | None] = {
+        tid: _title_match_tier(fold_search(titles.get(tid, "")), joined, terms)
+        for tid in all_matched_ids | matched_by_root.keys()
+    }
+    non_title_candidates = {tid for tid in all_matched_ids if title_tiers.get(tid) is None}
+    field_hits = _direct_field_hit_ids(session, non_title_candidates, terms)
+
+    def sort_key(root_id: UUID) -> tuple[int, int, str, str]:
+        matched_set = matched_by_root[root_id]
+        root_title_tier = title_tiers.get(root_id)
+        if root_title_tier is not None:
+            tier = root_title_tier
+        elif root_id in field_hits:
+            tier = 3
+        elif any(tid != root_id and (title_tiers.get(tid) is not None or tid in field_hits) for tid in matched_set):
+            tier = 4
+        else:
+            tier = 5
+        prods = index.family_counts.get(root_id, index.direct_counts.get(root_id, 0))
+        return (
+            tier if descending else -tier,
+            -prods if descending else prods,
+            titles.get(root_id, "").casefold(),
+            str(root_id),
+        )
+
+    return sorted(matched_by_root, key=sort_key)
+
+
 def _filtered_text_family_roots(
     session: Session,
     index: TextLineageIndex,
@@ -1010,7 +1100,7 @@ def _filtered_text_family_roots(
     *,
     limit: int,
     offset: int,
-    sort_by: Literal["name", "premiere"],
+    sort_by: Literal["relevance", "name", "premiere"],
     descending: bool,
     focused: bool,
 ) -> tuple[list[UUID], int, dict[UUID, set[UUID]]]:
@@ -1018,9 +1108,17 @@ def _filtered_text_family_roots(
     matches = (
         _matching_entities(Text, search, filters, production_context=True, focused=focused).order_by(None).subquery()
     )
-    matched_ids = list(session.exec(select(matches.c.id)).all())
-    if not matched_ids:
-        return [], 0, {}
+    if sort_by == "relevance":
+        matched_rows = list(session.exec(select(matches.c.id, matches.c.title)).all())
+        if not matched_rows:
+            return [], 0, {}
+        titles = dict(matched_rows)
+        matched_ids = [text_id for text_id, _ in matched_rows]
+    else:
+        matched_ids = list(session.exec(select(matches.c.id)).all())
+        if not matched_ids:
+            return [], 0, {}
+        titles = {}
 
     matched_by_root: dict[UUID, set[UUID]] = {}
     for text_id in matched_ids:
@@ -1030,6 +1128,10 @@ def _filtered_text_family_roots(
     total = len(matched_by_root)
     if offset >= total:
         return [], total, matched_by_root
+
+    if sort_by == "relevance":
+        ordered = _rank_text_family_roots(session, index, matched_by_root, titles, search, descending=descending)
+        return ordered[offset : offset + limit], total, matched_by_root
 
     if sort_by == "name":
         root_ids = list(matched_by_root)
@@ -1146,7 +1248,7 @@ def catalog_text_families_page(
     *,
     limit: int,
     offset: int = 0,
-    sort_by: Literal["name", "premiere"] = "premiere",
+    sort_by: Literal["relevance", "name", "premiere"] = "premiere",
     descending: bool = True,
     focused: bool = False,
     lineage_index: TextLineageIndex | None = None,
@@ -1154,7 +1256,7 @@ def catalog_text_families_page(
     """Fetch one page of root texts with grouped lineage and rolled-up production totals."""
     if not 1 <= limit <= 100 or offset < 0:
         raise ValueError("Invalid catalog page bounds")
-    if sort_by not in {"name", "premiere"}:
+    if sort_by not in {"relevance", "name", "premiere"}:
         raise ValueError("Invalid catalog sort field")
 
     index = lineage_index if lineage_index is not None else build_text_lineage_index(focused=focused)
@@ -1174,13 +1276,34 @@ def catalog_text_families_page(
                 focused=focused,
             )
         else:
+            effective_sort: Literal["name", "premiere"] = "premiere" if sort_by == "relevance" else sort_by
             page_root_ids, total = _unfiltered_text_family_roots(
-                session, index, limit=limit, offset=offset, sort_by=sort_by, descending=descending, focused=focused
+                session,
+                index,
+                limit=limit,
+                offset=offset,
+                sort_by=effective_sort,
+                descending=descending,
+                focused=focused,
             )
             matched_by_root = {}
         if not page_root_ids:
             return [], total
         return _hydrate_text_family_cards(session, index, page_root_ids, matched_by_root), total
+
+
+def text_family_cards(
+    text_id: str,
+    *,
+    focused: bool = False,
+    lineage_index: TextLineageIndex | None = None,
+) -> list[dict[str, Any]]:
+    """Return hydrated root-family card(s) containing text_id, reusing the cached lineage index."""
+    uid = UUID(text_id)
+    index = lineage_index if lineage_index is not None else build_text_lineage_index(focused=focused)
+    root_ids = list(index.roots_by_member.get(uid, (uid,)))
+    with get_session() as session:
+        return _hydrate_text_family_cards(session, index, root_ids, {root_id: {uid} for root_id in root_ids})
 
 
 def catalog_summary(

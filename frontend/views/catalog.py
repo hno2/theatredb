@@ -13,7 +13,7 @@ import streamlit as st
 from sqlalchemy.sql import ColumnElement
 from sqlmodel import col
 
-from backend.config import TEXT_GENRES, canonical_role
+from backend.config import TEXT_GENRES
 from backend.entity_management import (
     CatalogModel,
     catalog_summary,
@@ -40,7 +40,7 @@ from frontend.views.organization import _PRODUCTION_CARD_CSS, parse_date, render
 from frontend.views.overview import theater_map
 from frontend.views.settings import verified_only
 from frontend.views.staging_hover import staging_hover
-from frontend.views.text import author_links, text_badges
+from frontend.views.text import render_text_family_card
 
 PAGE_SIZE = 12
 UPCOMING_PAGE_SIZE = 6
@@ -147,266 +147,12 @@ def _extra_filter_fields(kind: str) -> list[_FieldUI]:
     return [tags]
 
 
-_LINEAGE_GROUPS = (
-    ("translations", "Übersetzungen", "Übersetzung"),
-    ("adaptations", "Bearbeitungen", "Bearbeitung"),
-    ("other_linked", "Weitere verknüpfte Texte", "Verknüpfter Text"),
-)
-_LINEAGE_ROLE_ORDER = {
-    "translation": ("translator", "adapter", "author", "composer"),
-    "adaptation": ("adapter", "author", "translator", "composer"),
-    "based_on": ("author", "composer", "adapter", "translator"),
-}
-_LINEAGE_PREVIEW_LIMIT = 3
-
-_TEXT_CARD_CSS = """
-<style>
-[class*="st-key-text-card-"] {
-    height: 100%; box-sizing: border-box;
-    border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-    border-radius: 2px; background: var(--st-background-color, #fcfcfa);
-    padding: .85rem 1rem;
-}
-.text-card { display: flex; flex-direction: column; font-size: .9rem; line-height: 1.35; }
-.text-card-head h4 {
-    margin: 0; padding: 0; font-size: 1.2rem; line-height: 1.25; font-weight: 700;
-}
-.text-card-head h4 a {
-    color: var(--st-green-color, #1d5c4a); text-decoration: underline;
-    text-underline-offset: 2px; overflow-wrap: anywhere;
-}
-.text-card-authors { margin-top: .15rem; font-size: .86rem; color: color-mix(in srgb, currentColor 62%, transparent); }
-.text-card-authors a { color: inherit; text-decoration: none; }
-.text-card-authors a:hover, .text-card-authors a:focus-visible { text-decoration: underline; color: currentColor; }
-.text-card-tags { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .45rem; }
-.text-card-tags span {
-    padding: .08rem .35rem; font-size: .74rem; line-height: 1.35; border-radius: 2px;
-    background: color-mix(in srgb, currentColor 7%, transparent);
-    color: color-mix(in srgb, currentColor 78%, transparent);
-}
-.text-card-rule {
-    border: 0; border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
-    margin: .55rem 0;
-}
-.text-card-stats {
-    display: grid; grid-template-columns: 1fr 1fr; gap: .75rem;
-}
-.text-card-stat { display: flex; flex-direction: column; gap: .05rem; }
-.text-card-stat + .text-card-stat {
-    border-left: 1px solid color-mix(in srgb, currentColor 14%, transparent);
-    padding-left: .75rem;
-}
-.text-card-stat-num {
-    font-size: 1.45rem; font-weight: 700; line-height: 1.1;
-    font-variant-numeric: tabular-nums; color: var(--st-text-color, #161615);
-}
-.text-card-stat-num.prominent { color: var(--st-green-color, #1d5c4a); }
-.text-card-stat-label {
-    font-size: .72rem; color: color-mix(in srgb, currentColor 58%, transparent);
-}
-.text-card-section-title {
-    display: flex; align-items: baseline; gap: .35rem; margin: 0 0 .3rem;
-    font-size: .74rem; font-weight: 600; letter-spacing: .02em;
-    text-transform: uppercase; color: color-mix(in srgb, currentColor 60%, transparent);
-}
-.text-card-section-count {
-    font-variant-numeric: tabular-nums; font-weight: 500;
-    color: color-mix(in srgb, currentColor 45%, transparent);
-}
-.text-card-rows { margin: 0; padding: 0; display: flex; flex-direction: column; gap: .2rem; }
-.text-card-row {
-    display: flex; align-items: baseline; justify-content: space-between; gap: .6rem;
-    font-size: .84rem; line-height: 1.3;
-}
-.text-card-row-main { min-width: 0; overflow-wrap: anywhere; }
-.text-card-row-main a { color: inherit; text-decoration: none; }
-.text-card-row-main a:hover, .text-card-row-main a:focus-visible { text-decoration: underline; }
-.text-card-row-title { font-weight: 600; }
-.text-card-row-credit { color: color-mix(in srgb, currentColor 62%, transparent); }
-.text-card-lang {
-    font-family: var(--st-code-font, "IBM Plex Mono", monospace);
-    font-size: .7rem; color: color-mix(in srgb, currentColor 52%, transparent);
-    margin-left: .3rem;
-}
-.text-card-match {
-    display: inline-block; padding: 0 .3rem; margin-right: .3rem; border-radius: 2px;
-    font-size: .68rem; font-weight: 600; line-height: 1.4;
-    background: color-mix(in srgb, var(--st-green-color, #1d5c4a) 14%, transparent);
-    color: var(--st-green-color, #1d5c4a);
-}
-.text-card-row-count {
-    flex-shrink: 0; white-space: nowrap; font-size: .75rem;
-    font-variant-numeric: tabular-nums; color: color-mix(in srgb, currentColor 55%, transparent);
-}
-.text-card-more { margin-top: .28rem; }
-.text-card-more summary {
-    cursor: pointer; font-size: .76rem; color: color-mix(in srgb, currentColor 60%, transparent);
-    list-style: none; user-select: none;
-}
-.text-card-more summary::-webkit-details-marker { display: none; }
-.text-card-more summary:hover { color: currentColor; text-decoration: underline; }
-.text-card-more .text-card-rows { margin-top: .22rem; }
-</style>
-"""
-
-
-def _subcard_credits(item: dict, relation: str) -> list[tuple[str, str]]:
-    """Return deduplicated (person_id, name) pairs ordered by relevance to the lineage relation."""
-    priority = _LINEAGE_ROLE_ORDER.get(relation, ("author", "translator", "adapter", "composer"))
-    by_role: dict[str, list[tuple[str, str]]] = {}
-    fallback: list[tuple[str, str]] = []
-    for credit in item.get("contributions") or []:
-        person = credit.get("person") or {}
-        if not (person.get("id") and person.get("name")):
-            continue
-        pair = (str(person["id"]), person["name"])
-        role = canonical_role(credit.get("role")) or ""
-        if role in priority:
-            by_role.setdefault(role, []).append(pair)
-        else:
-            fallback.append(pair)
-    ordered: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for role in priority:
-        for person_id, name in by_role.get(role, ()):
-            if person_id not in seen:
-                seen.add(person_id)
-                ordered.append((person_id, name))
-    if not ordered:
-        for person_id, name in fallback:
-            if person_id not in seen:
-                seen.add(person_id)
-                ordered.append((person_id, name))
-    return ordered
-
-
-def _format_lineage_row_html(item: dict, root_title_folded: str, singular_label: str) -> str:
-    """Format one compact lineage row; omit title when it matches the root text."""
-    title = (item.get("title") or "").strip()
-    same_title = title.casefold() == root_title_folded
-    relation = item.get("relation") or ""
-    credits = _subcard_credits(item, relation)
-    langs = ", ".join(item.get("languages") or [])
-    prod_count = item.get("production_count", 0)
-
-    lead = '<span class="text-card-match">Treffer</span>' if item.get("matched") else ""
-
-    if same_title:
-        if credits:
-            label = ", ".join(name for _, name in credits)
-        elif subtitle := (item.get("subtitle") or "").strip():
-            label = subtitle
-        elif langs:
-            label = f"{singular_label} ({langs})"
-            langs = ""
-        else:
-            label = singular_label
-        main_html = entity_anchor(label, "text", item["id"], path="detail")
-    else:
-        title_link = (
-            f'<span class="text-card-row-title">{entity_anchor(title, "text", item["id"], path="detail")}</span>'
-        )
-        if credits:
-            credit_links = ", ".join(entity_anchor(name, "person", pid, path="detail") for pid, name in credits)
-            main_html = f'{title_link} <span class="text-card-row-credit">· {credit_links}</span>'
-        else:
-            main_html = title_link
-
-    lang_html = f'<span class="text-card-lang">{escape(langs)}</span>' if langs else ""
-    count_html = (
-        f'<span class="text-card-row-count">{prod_count} Prod.</span>'
-        if prod_count > 0
-        else '<span class="text-card-row-count">&ndash;</span>'
-    )
-    return f'<div class="text-card-row"><span class="text-card-row-main">{lead}{main_html}{lang_html}</span>{count_html}</div>'
-
-
-def _render_text_family_card(entry: dict) -> None:
-    """Render a compact research-grade text card with stats and grouped lineage."""
-    root_title = (entry.get("title") or "").strip()
-    root_title_folded = root_title.casefold()
-    translations = entry.get("translations") or []
-    adaptations = entry.get("adaptations") or []
-    other_linked = entry.get("other_linked") or []
-    total_linked = len(translations) + len(adaptations) + len(other_linked)
-    total_prods = entry.get("total_production_count", entry.get("production_count", 0))
-
-    # Build header tags: genre, languages, cast roles, min age
-    tags: list[str] = []
-    if genre := entry.get("genre") or "":
-        tags.append(TEXT_GENRES.get(genre, genre))
-    if langs := ", ".join(entry.get("languages") or []):
-        tags.append(langs)
-    tags.extend(text_badges(entry))
-
-    parts = [
-        '<article class="text-card">',
-        f'<div class="text-card-head"><h4>{entity_anchor(root_title, "text", entry["id"], path="detail")}</h4>',
-    ]
-    if authors := author_links(entry):
-        parts.append(f'<div class="text-card-authors">{" · ".join(authors)}</div>')
-    if tags:
-        chips = "".join(f"<span>{escape(tag)}</span>" for tag in dict.fromkeys(tags))
-        parts.append(f'<div class="text-card-tags">{chips}</div>')
-    parts.append("</div>")
-
-    # Prominent 2-column stat bar: total productions | linked texts
-    prod_cls = "text-card-stat-num prominent" if total_prods > 0 else "text-card-stat-num"
-    prod_label = "Produktion gesamt" if total_prods == 1 else "Produktionen gesamt"
-    linked_label = "Verknüpfter Text" if total_linked == 1 else "Verknüpfte Texte"
-    parts.append(
-        '<hr class="text-card-rule">'
-        '<div class="text-card-stats">'
-        f'<div class="text-card-stat"><span class="{prod_cls}">{total_prods}</span>'
-        f'<span class="text-card-stat-label">{prod_label}</span></div>'
-        f'<div class="text-card-stat"><span class="text-card-stat-num">{total_linked}</span>'
-        f'<span class="text-card-stat-label">{linked_label}</span></div>'
-        "</div>"
-    )
-
-    # Lineage sections separated by hairline rules, capped for scanability
-    non_empty_groups = [
-        (plural_label, singular_label, items)
-        for field, plural_label, singular_label in _LINEAGE_GROUPS
-        if (items := entry.get(field) or [])
-    ]
-    for plural_label, singular_label, items in non_empty_groups:
-        matched_count = sum(1 for item in items if item.get("matched"))
-        visible_limit = max(_LINEAGE_PREVIEW_LIMIT, matched_count)
-        # Never replace a single remaining item with a "+ 1 weitere" toggle.
-        if len(items) == visible_limit + 1:
-            visible_limit = len(items)
-        visible = items[:visible_limit]
-        overflow = items[visible_limit:]
-
-        section_label = singular_label if len(items) == 1 else plural_label
-        rows_html = "".join(_format_lineage_row_html(item, root_title_folded, singular_label) for item in visible)
-        parts.append(
-            '<hr class="text-card-rule">'
-            f'<div class="text-card-section-title">{escape(section_label)} '
-            f'<span class="text-card-section-count">{len(items)}</span></div>'
-            f'<div class="text-card-rows">{rows_html}</div>'
-        )
-        if overflow:
-            overflow_html = "".join(
-                _format_lineage_row_html(item, root_title_folded, singular_label) for item in overflow
-            )
-            parts.append(
-                f'<details class="text-card-more"><summary>+ {len(overflow)} weitere anzeigen</summary>'
-                f'<div class="text-card-rows">{overflow_html}</div></details>'
-            )
-
-    parts.append("</article>")
-    with st.container(key=f"text-card-{entry['id']}"):
-        st.html(_TEXT_CARD_CSS + "".join(parts))
-
-
-def _render_entry(kind: str, entry: dict) -> None:
+def _render_entry(kind: str, entry: dict, *, highlight_terms: Sequence[str] = ()) -> None:
     if kind == "production":
         render_production_card(entry)
         return
     if kind == "text":
-        _render_text_family_card(entry)
+        render_text_family_card(entry, highlight_terms=highlight_terms)
         return
     title = entry["name"]
     if kind == "organization":
@@ -513,16 +259,16 @@ def _load_more_upcoming() -> None:
     st.session_state["upcoming_limit"] = st.session_state.get("upcoming_limit", UPCOMING_PAGE_SIZE) + UPCOMING_PAGE_SIZE
 
 
-def _render_entries(kind: str, entries: list[dict]) -> None:
+def _render_entries(kind: str, entries: list[dict], *, highlight_terms: Sequence[str] = ()) -> None:
     if kind in {"production", "organization", "text"}:
         columns = 3 if kind == "production" else 2
         grid = st.grid(columns, min_column_width=280, gap="medium")
         for entry in entries:
             with grid.cell():
-                _render_entry(kind, entry)
+                _render_entry(kind, entry, highlight_terms=highlight_terms)
     else:
         for entry in entries:
-            _render_entry(kind, entry)
+            _render_entry(kind, entry, highlight_terms=highlight_terms)
 
 
 def _render_upcoming(upcoming: list[dict], count: int) -> None:
@@ -733,28 +479,73 @@ def _fetch_catalog_page(
     page_filters: Sequence[ColumnElement[bool]],
     *,
     page: int,
-    sort_by: Literal["name", "premiere"],
+    sort_by: Literal["relevance", "name", "premiere"],
     descending: bool,
 ) -> tuple[list[dict], int, int, int]:
-    loader = (
-        (
-            lambda offset: catalog_text_families_page(
-                query, page_filters, limit=PAGE_SIZE, offset=offset, sort_by=sort_by, descending=descending
-            )
+    if kind == "text":
+        entries, total = catalog_text_families_page(
+            query, page_filters, limit=PAGE_SIZE, offset=(page - 1) * PAGE_SIZE, sort_by=sort_by, descending=descending
         )
-        if kind == "text"
-        else (
-            lambda offset: catalog_page(
-                model, query, page_filters, limit=PAGE_SIZE, offset=offset, sort_by=sort_by, descending=descending
+        pages = max(1, ceil(total / PAGE_SIZE))
+        if page > pages:
+            page = pages
+            entries, _ = catalog_text_families_page(
+                query,
+                page_filters,
+                limit=PAGE_SIZE,
+                offset=(page - 1) * PAGE_SIZE,
+                sort_by=sort_by,
+                descending=descending,
             )
-        )
+        return entries, total, pages, page
+    effective_sort: Literal["name", "premiere"] = "premiere" if sort_by == "relevance" else sort_by
+    entries, total = catalog_page(
+        model,
+        query,
+        page_filters,
+        limit=PAGE_SIZE,
+        offset=(page - 1) * PAGE_SIZE,
+        sort_by=effective_sort,
+        descending=descending,
+        relevance=sort_by == "relevance",
     )
-    entries, total = loader((page - 1) * PAGE_SIZE)
     pages = max(1, ceil(total / PAGE_SIZE))
     if page > pages:
         page = pages
-        entries, _ = loader((page - 1) * PAGE_SIZE)
+        entries, _ = catalog_page(
+            model,
+            query,
+            page_filters,
+            limit=PAGE_SIZE,
+            offset=(page - 1) * PAGE_SIZE,
+            sort_by=effective_sort,
+            descending=descending,
+            relevance=sort_by == "relevance",
+        )
     return entries, total, pages, page
+
+
+def _catalog_sort_options(
+    kind: str, has_search: bool
+) -> dict[Literal["relevance", "name", "premiere"], tuple[str, bool]]:
+    """Offer Relevanz as default while searching, and remove it once search is cleared."""
+    base: dict[Literal["relevance", "name", "premiere"], tuple[str, bool]] = {**CATALOG_SORTS[kind]}
+    state_key = f"catalog_{kind}_had_search"
+    had_search = st.session_state.get(state_key, False)
+    st.session_state[state_key] = has_search
+    if not has_search:
+        if st.session_state.get("sort") == "relevance":
+            st.session_state.pop("sort", None)
+        if st.query_params.get("sort") == "relevance":
+            st.query_params.pop("sort", None)
+            st.query_params.pop("order", None)
+        return base
+    if kind == "text":
+        if not had_search and "sort" not in st.query_params:
+            st.session_state["sort"] = "relevance"
+            st.query_params.pop("order", None)
+        return {"relevance": ("Relevanz", True), **base}
+    return base
 
 
 def render_catalog(kind: str) -> None:
@@ -779,7 +570,7 @@ def render_catalog(kind: str) -> None:
         max_chars=150,
     ).strip()
     try:
-        parse_search(query)
+        parsed_query = parse_search(query)
     except SearchError as error:
         st.error(str(error))
         return
@@ -789,7 +580,7 @@ def render_catalog(kind: str) -> None:
     results = st.container()
     with results:
         heading = st.empty()
-        sort_by, descending = render_sort(CATALOG_SORTS[kind], shareable=True)
+        sort_by, descending = render_sort(_catalog_sort_options(kind, bool(query)), shareable=True)
     only_verified = kind == "organization" and verified_only()
     if only_verified:
         filters.append(verified_organization_filter())
@@ -800,7 +591,15 @@ def render_catalog(kind: str) -> None:
     if kind == "organization":
         with results:
             heading.header(f"Alle {title}" if unfiltered else "Treffer", anchor=False)
-            _theatre_results(query, filters, values, resets, only_verified, sort_by, descending)
+            _theatre_results(
+                query,
+                filters,
+                values,
+                resets,
+                only_verified,
+                "premiere" if sort_by == "relevance" else sort_by,
+                descending,
+            )
         return
     page_filters = list(filters)
     upcoming, upcoming_count = (
@@ -845,6 +644,6 @@ def render_catalog(kind: str) -> None:
                 )
                 return
             with st.container(gap="small"):
-                _render_entries(kind, entries)
+                _render_entries(kind, entries, highlight_terms=parsed_query.terms)
             if pages > 1:
                 st.pagination(pages, key=page_key, default=page)
