@@ -167,7 +167,12 @@ def _term_filter(model: SearchModel, term: str) -> ColumnElement[bool]:
         return col(Text.id).in_(
             select(Text.id)
             .where(matches[0])
-            .union(select(TextTitle.text_id).where(contains_search(col(TextTitle.title), term, fuzzy=True)))
+            .union(
+                select(TextTitle.text_id).where(contains_search(col(TextTitle.title), term, fuzzy=True)),
+                select(TextContribution.text_id)
+                .join(Person, col(Person.id) == col(TextContribution.person_id))
+                .where(contains_search(col(Person.name), term, fuzzy=True)),
+            )
         )
     if model is Organization:
         matches.extend(

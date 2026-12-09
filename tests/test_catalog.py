@@ -12,14 +12,26 @@ from streamlit.testing.v1 import AppTest
 
 from backend import library
 from backend.entity_management import (
+    build_text_lineage_index,
     catalog_page,
     catalog_suggestions,
     catalog_summary,
+    catalog_text_families_page,
     get_organization_profile,
     get_people_productions,
     json_field_filter,
 )
-from backend.models import Organization, Person, Production, ProductionMembership, Text, TextContribution, TextTitle
+from backend.models import (
+    LineageRelation,
+    Organization,
+    Person,
+    Production,
+    ProductionMembership,
+    Text,
+    TextContribution,
+    TextLineage,
+    TextTitle,
+)
 from backend.taxonomy import (
     backfill_source_tags,
     decide_suggestion,
@@ -576,7 +588,8 @@ def test_text_cast_filters_overlap_ranges_and_reset_url_bounds(catalog_db, bound
     app.query_params.update(bounds)
     app.run()
     assert not app.exception
-    names = {match for item in app.markdown for match in re.findall(r"^#### <a\b[^>]*>(.*?)</a>", item.value)}
+    html = "\n".join(item.proto.body for item in app.get("html"))
+    names = set(re.findall(r'<div class="text-card-head"><h4><a\b[^>]*>(.*?)</a></h4>', html))
     assert names == expected
     if not expected:
         assert any("Untergrenze" in item.value for item in app.error)
@@ -600,14 +613,71 @@ def test_text_catalog_combines_age_keywords_and_false_rights_with_author_cards(c
     app.run()
     assert not app.exception
     assert app.selectbox(key="has_role_book").value is False
-    body = "\n".join(item.value for item in app.markdown)
+    body = "\n".join(item.proto.body for item in app.get("html"))
     assert "Z Text</a>" in body and "Too old</a>" not in body and "No rights info</a>" not in body
-    assert "<strong><a " in body and "Z Person</a>" in body
-    assert ":gray-badge[3 Produktionen]" in body
+    assert 'class="text-card-authors"' in body and "Z Person</a>" in body
+    assert '>3</span><span class="text-card-stat-label">Produktionen gesamt</span>' in body
     assert "4-6 Rollen" in body and "Ab 12 Jahren" in body
     app.button(key="filter_text__reset").click().run()
     assert not app.exception
     assert not {"suggested_min_age_to", "keywords", "has_role_book"}.intersection(app.query_params)
+
+
+def test_text_catalog_groups_lineage_deduplicates_titles_and_searches_subcard_contributors(catalog_db):
+    with get_session() as session:
+        shakespeare = Person(name="William Shakespeare")
+        schlegel = Person(name="August Wilhelm Schlegel")
+        mueller = Person(name="Heiner Müller")
+        hamlet = Text(title="Hamlet", genre="play", languages=["en"])
+        tr_same = Text(title="Hamlet", genre="play", languages=["de"])
+        based = Text(title="Die Hamletmaschine", genre="play", languages=["de"])
+        standalone_zero = Text(title="Zero Play", genre="play", languages=["de"])
+        session.add_all([shakespeare, schlegel, mueller, hamlet, tr_same, based, standalone_zero])
+        session.flush()
+        session.add_all(
+            [
+                TextContribution(text_id=hamlet.id, person_id=shakespeare.id, role="author"),
+                TextContribution(text_id=tr_same.id, person_id=schlegel.id, role="translator"),
+                TextContribution(text_id=based.id, person_id=mueller.id, role="author"),
+                TextLineage(source_text_id=hamlet.id, derived_text_id=tr_same.id, relation=LineageRelation.TRANSLATION),
+                TextLineage(source_text_id=hamlet.id, derived_text_id=based.id, relation=LineageRelation.BASED_ON),
+                Production(name="Hamlet", text_id=hamlet.id),
+                Production(name="Hamlet Schlegel 1", text_id=tr_same.id),
+                Production(name="Hamlet Schlegel 2", text_id=tr_same.id),
+                Production(name="Hamletmaschine", text_id=based.id),
+            ]
+        )
+        session.commit()
+
+    index = build_text_lineage_index()
+    # Unfiltered default sort ranks Hamlet first by rolled-up family count (1 + 2 + 1 = 4)
+    cards, total = catalog_text_families_page(
+        "", [], limit=12, offset=0, sort_by="premiere", descending=True, lineage_index=index
+    )
+    assert total == 4  # Z Text, A Text, Hamlet, Zero Play (derived texts are grouped under Hamlet)
+    assert cards[0]["title"] == "Hamlet"
+    assert cards[0]["total_production_count"] == 4
+    assert len(cards[0]["translations"]) == 1 and len(cards[0]["other_linked"]) == 1
+
+    # Ascending sort puts 0-production roots before nonzero roots
+    asc_cards, asc_total = catalog_text_families_page(
+        "", [], limit=12, offset=0, sort_by="premiere", descending=False, lineage_index=index
+    )
+    assert asc_total == 4
+    assert asc_cards[-1]["title"] == "Hamlet"
+
+    # Searching a subcard's author surfaces the root card and flags only the matched subcard
+    app = AppTest.from_file(VIEWS / "catalog_texts.py")
+    app.query_params.update(q="Heiner Müller")
+    app.run()
+    assert not app.exception
+    html = "\n".join(item.proto.body for item in app.get("html"))
+    assert ">Hamlet</a></h4>" in html
+    assert '<span class="text-card-match">Treffer</span>' in html
+    assert ">Die Hamletmaschine</a>" in html
+    assert ">August Wilhelm Schlegel</a>" in html
+    # Same-title translation omits redundant "Hamlet" title in its row
+    assert html.count(">Hamlet</a>") == 1
 
 
 def test_catalog_chips_remove_only_their_filter_and_keep_url_sort(catalog_db):

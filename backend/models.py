@@ -844,6 +844,8 @@ class LineageRelation(StrEnum):
 class TextContribution(SQLModel, table=True):
     """A person's contribution to a text; source authors belong to source texts."""
 
+    __table_args__ = (Index("ix_textcontribution_person_text", "person_id", "text_id"),)
+
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     text_id: uuid.UUID = Field(foreign_key="text.id", index=True)
     person_id: uuid.UUID = Field(foreign_key="person.id", index=True)
@@ -883,6 +885,7 @@ class TextLineage(SQLModel, table=True):
 
     __table_args__ = (
         UniqueConstraint("source_text_id", "derived_text_id", "relation"),
+        Index("ix_textlineage_derived_text_id", "derived_text_id"),
         CheckConstraint("source_text_id != derived_text_id", name="ck_textlineage_not_self"),
         CheckConstraint("relation IN ('translation', 'adaptation', 'based_on')", name="ck_textlineage_relation"),
     )

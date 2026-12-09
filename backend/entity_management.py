@@ -1,15 +1,26 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from itertools import batched
 from typing import Any, Literal, TypeVar, cast
 from uuid import UUID
 
-from sqlalchemy import JSON, case, extract, literal, true
+from sqlalchemy import JSON, case, exists, extract, literal, true
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select as sa_select
-from sqlalchemy.orm import InstrumentedAttribute, Load, Mapped, Mapper, raiseload, selectinload, with_loader_criteria
+from sqlalchemy.orm import (
+    InstrumentedAttribute,
+    Load,
+    Mapped,
+    Mapper,
+    load_only,
+    raiseload,
+    selectinload,
+    with_loader_criteria,
+)
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import TableValuedAlias
 from sqlmodel import Session, SQLModel, col, func, select
@@ -30,6 +41,7 @@ from backend.user_management import get_session
 from .models import (
     EntitySource,
     EntityType,
+    LineageRelation,
     Organization,
     OrganizationMembership,
     OrganizationSeason,
@@ -46,6 +58,7 @@ from .models import (
     TagStatus,
     Text,
     TextContribution,
+    TextLineage,
     TextTitle,
 )
 
@@ -729,6 +742,445 @@ def catalog_page(
             (_text_snapshot(row) if isinstance(row, Text) else _public_snapshot(row)) | {"production_count": count}
             for row, count in rows
         ], total
+
+
+_LINEAGE_RANK = {
+    LineageRelation.TRANSLATION.value: 0,
+    LineageRelation.ADAPTATION.value: 1,
+    LineageRelation.BASED_ON.value: 2,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class TextLineageIndex:
+    """Cached lineage topology and production totals for fast text-family browsing."""
+
+    members_by_root: dict[UUID, tuple[tuple[UUID, str], ...]]
+    roots_by_member: dict[UUID, tuple[UUID, ...]]
+    direct_counts: dict[UUID, int]
+    family_counts: dict[UUID, int]
+    # Root IDs with total_productions > 0, ordered by (-count, str(id)).
+    nonzero_root_counts: tuple[tuple[UUID, int], ...]
+    # Roots with 0 direct productions but > 0 productions via linked texts.
+    family_only_nonzero_roots: frozenset[UUID]
+    derived_ids: frozenset[UUID]
+    root_total: int
+
+
+def _collect_root_members(root_id: UUID, children_of: dict[UUID, list[tuple[UUID, str]]]) -> dict[UUID, str]:
+    """BFS descendants of one root, keeping the tightest effective lineage relation per node."""
+    best_rel: dict[UUID, str] = {}
+    queue: deque[tuple[UUID, str | None]] = deque([(root_id, None)])
+    while queue:
+        node_id, path_rel = queue.popleft()
+        for child_id, edge_rel in children_of.get(node_id, ()):
+            if child_id == root_id:
+                continue
+            eff_rel = edge_rel if path_rel is None or _LINEAGE_RANK[edge_rel] >= _LINEAGE_RANK[path_rel] else path_rel
+            prev = best_rel.get(child_id)
+            if prev is None or _LINEAGE_RANK[eff_rel] < _LINEAGE_RANK[prev]:
+                best_rel[child_id] = eff_rel
+                queue.append((child_id, eff_rel))
+    return best_rel
+
+
+def _nonzero_root_ranking(
+    direct_counts: dict[UUID, int], family_counts: dict[UUID, int], derived_ids: set[UUID]
+) -> tuple[tuple[tuple[UUID, int], ...], frozenset[UUID]]:
+    nonzero_map = {
+        text_id: family_counts.get(text_id, count)
+        for text_id, count in direct_counts.items()
+        if count > 0 and text_id not in derived_ids
+    }
+    family_only_nonzero: set[UUID] = set()
+    for root_id, count in family_counts.items():
+        if count > 0:
+            nonzero_map[root_id] = count
+            if direct_counts.get(root_id, 0) == 0:
+                family_only_nonzero.add(root_id)
+    ranked = tuple(sorted(nonzero_map.items(), key=lambda item: (-item[1], str(item[0]))))
+    return ranked, frozenset(family_only_nonzero)
+
+
+def build_text_lineage_index(*, focused: bool = False) -> TextLineageIndex:
+    """Load lineage edges, per-text production counts, and root total in three index-backed queries."""
+    with get_session() as session:
+        edge_stmt = select(TextLineage.source_text_id, TextLineage.derived_text_id, TextLineage.relation)
+        if focused:
+            visible = select(Text.id).where(entity_filter(Text))
+            edge_stmt = edge_stmt.where(
+                col(TextLineage.source_text_id).in_(visible),
+                col(TextLineage.derived_text_id).in_(visible),
+            )
+        edges = list(session.exec(edge_stmt).all())
+
+        count_stmt = select(col(Production.text_id), func.count(col(Production.id))).where(
+            col(Production.text_id).is_not(None)
+        )
+        if focused:
+            count_stmt = count_stmt.where(production_filter())
+        direct_counts = {
+            text_id: count
+            for text_id, count in session.exec(count_stmt.group_by(col(Production.text_id)))
+            if text_id is not None
+        }
+
+        total_stmt = select(func.count(col(Text.id)))
+        if focused:
+            total_stmt = total_stmt.where(entity_filter(Text))
+        total_texts = session.exec(total_stmt).one()
+
+    children_of: dict[UUID, list[tuple[UUID, str]]] = {}
+    derived_ids: set[UUID] = set()
+    sources: set[UUID] = set()
+    for source_id, derived_id, relation in edges:
+        children_of.setdefault(source_id, []).append((derived_id, LineageRelation(relation).value))
+        derived_ids.add(derived_id)
+        sources.add(source_id)
+
+    members_by_root: dict[UUID, tuple[tuple[UUID, str], ...]] = {}
+    roots_by_member_acc: dict[UUID, list[UUID]] = {}
+    family_counts: dict[UUID, int] = {}
+    for root_id in sources - derived_ids:
+        best_rel = _collect_root_members(root_id, children_of)
+        if not best_rel:
+            continue
+        members_by_root[root_id] = tuple(best_rel.items())
+        for member_id in best_rel:
+            roots_by_member_acc.setdefault(member_id, []).append(root_id)
+        family_counts[root_id] = direct_counts.get(root_id, 0) + sum(
+            direct_counts.get(member_id, 0) for member_id in best_rel
+        )
+
+    nonzero_root_counts, family_only_nonzero = _nonzero_root_ranking(direct_counts, family_counts, derived_ids)
+    return TextLineageIndex(
+        members_by_root=members_by_root,
+        roots_by_member={member_id: tuple(roots) for member_id, roots in roots_by_member_acc.items()},
+        direct_counts=direct_counts,
+        family_counts=family_counts,
+        nonzero_root_counts=nonzero_root_counts,
+        family_only_nonzero_roots=family_only_nonzero,
+        derived_ids=frozenset(derived_ids),
+        root_total=max(0, total_texts - len(derived_ids)),
+    )
+
+
+def _fetch_titles(session: Session, text_ids: Sequence[UUID]) -> dict[UUID, str]:
+    titles: dict[UUID, str] = {}
+    for batch in batched(text_ids, 400, strict=False):
+        titles.update(session.exec(select(Text.id, Text.title).where(col(Text.id).in_(batch))).all())
+    return titles
+
+
+def _slice_ranked_roots(
+    session: Session,
+    ranked_counts: Sequence[tuple[UUID, int]],
+    *,
+    offset: int,
+    limit: int,
+    descending: bool,
+) -> list[UUID]:
+    """Return [offset:offset+limit] from count-sorted roots, fetching titles only for tie buckets."""
+    if not ranked_counts or offset >= len(ranked_counts) or limit <= 0:
+        return []
+    end = min(offset + limit, len(ranked_counts))
+    start_count = ranked_counts[offset][1]
+    end_count = ranked_counts[end - 1][1]
+
+    # Expand to full count buckets at the start and end boundaries for deterministic title tie-breaking.
+    bucket_start = offset
+    while bucket_start > 0 and ranked_counts[bucket_start - 1][1] == start_count:
+        bucket_start -= 1
+    bucket_end = end
+    while bucket_end < len(ranked_counts) and ranked_counts[bucket_end][1] == end_count:
+        bucket_end += 1
+
+    window = ranked_counts[bucket_start:bucket_end]
+    titles = _fetch_titles(session, [rid for rid, _ in window])
+    sorted_window = sorted(
+        ((rid, count, titles.get(rid, "")) for rid, count in window),
+        key=lambda item: (-item[1] if descending else item[1], item[2].casefold(), str(item[0])),
+    )
+    local_start = offset - bucket_start
+    return [rid for rid, _, _ in sorted_window[local_start : local_start + limit]]
+
+
+def _unfiltered_zero_prod_roots(
+    session: Session,
+    index: TextLineageIndex,
+    *,
+    offset: int,
+    limit: int,
+    focused: bool,
+) -> list[UUID]:
+    """Page through 0-production root texts using anti-joins on indexed foreign keys."""
+    if limit <= 0:
+        return []
+    is_derived = exists(select(1).where(col(TextLineage.derived_text_id) == col(Text.id)))
+    prod_where = [col(Production.text_id) == col(Text.id)]
+    if focused:
+        prod_where.append(production_filter())
+    has_direct_prod = exists(select(1).where(*prod_where))
+
+    stmt = select(Text.id).where(~is_derived, ~has_direct_prod)
+    if focused:
+        stmt = stmt.where(entity_filter(Text))
+    if index.family_only_nonzero_roots:
+        stmt = stmt.where(col(Text.id).not_in(index.family_only_nonzero_roots))
+    stmt = stmt.order_by(func.lower(col(Text.title)), col(Text.id)).limit(limit).offset(offset)
+    return list(session.exec(stmt).all())
+
+
+def _text_card_snapshot(text: Text) -> dict[str, Any]:
+    """Serialize only the fields rendered in the text catalog card."""
+    return {
+        "id": str(text.id),
+        "title": text.title,
+        "subtitle": text.subtitle,
+        "genre": text.genre,
+        "languages": list(text.languages or ()),
+        "total_cast_min": text.total_cast_min,
+        "total_cast_max": text.total_cast_max,
+        "suggested_min_age": text.suggested_min_age,
+        "contributions": [
+            {
+                "role": contribution.role,
+                "person": {"id": str(contribution.person.id), "name": contribution.person.name},
+            }
+            for contribution in text.contributions
+            if contribution.person is not None
+        ],
+    }
+
+
+def _unfiltered_text_family_roots(
+    session: Session,
+    index: TextLineageIndex,
+    *,
+    limit: int,
+    offset: int,
+    sort_by: Literal["name", "premiere"],
+    descending: bool,
+    focused: bool,
+) -> tuple[list[UUID], int]:
+    total = index.root_total
+    if total == 0 or offset >= total:
+        return [], total
+    if sort_by == "name":
+        is_derived = exists(select(1).where(col(TextLineage.derived_text_id) == col(Text.id)))
+        stmt = select(Text.id).where(~is_derived)
+        if focused:
+            stmt = stmt.where(entity_filter(Text))
+        order = (
+            (col(Text.title).desc(), col(Text.id).desc()) if descending else (col(Text.title).asc(), col(Text.id).asc())
+        )
+        return list(session.exec(stmt.order_by(*order).limit(limit).offset(offset)).all()), total
+    if descending:
+        nonzero_len = len(index.nonzero_root_counts)
+        if offset >= nonzero_len:
+            return (
+                _unfiltered_zero_prod_roots(session, index, offset=offset - nonzero_len, limit=limit, focused=focused),
+                total,
+            )
+        page_ids = _slice_ranked_roots(session, index.nonzero_root_counts, offset=offset, limit=limit, descending=True)
+        if len(page_ids) < limit:
+            page_ids.extend(
+                _unfiltered_zero_prod_roots(session, index, offset=0, limit=limit - len(page_ids), focused=focused)
+            )
+        return page_ids, total
+    zero_total = max(0, total - len(index.nonzero_root_counts))
+    asc_nonzero = list(reversed(index.nonzero_root_counts))
+    if offset >= zero_total:
+        return _slice_ranked_roots(
+            session, asc_nonzero, offset=offset - zero_total, limit=limit, descending=False
+        ), total
+    page_ids = _unfiltered_zero_prod_roots(session, index, offset=offset, limit=limit, focused=focused)
+    if len(page_ids) < limit:
+        page_ids.extend(
+            _slice_ranked_roots(session, asc_nonzero, offset=0, limit=limit - len(page_ids), descending=False)
+        )
+    return page_ids, total
+
+
+def _filtered_text_family_roots(
+    session: Session,
+    index: TextLineageIndex,
+    search: str,
+    filters: Sequence[ColumnElement[bool]],
+    *,
+    limit: int,
+    offset: int,
+    sort_by: Literal["name", "premiere"],
+    descending: bool,
+    focused: bool,
+) -> tuple[list[UUID], int, dict[UUID, set[UUID]]]:
+    configure_search(session, search)
+    matches = (
+        _matching_entities(Text, search, filters, production_context=True, focused=focused).order_by(None).subquery()
+    )
+    matched_ids = list(session.exec(select(matches.c.id)).all())
+    if not matched_ids:
+        return [], 0, {}
+
+    matched_by_root: dict[UUID, set[UUID]] = {}
+    for text_id in matched_ids:
+        for root_id in index.roots_by_member.get(text_id, (text_id,)):
+            matched_by_root.setdefault(root_id, set()).add(text_id)
+
+    total = len(matched_by_root)
+    if offset >= total:
+        return [], total, matched_by_root
+
+    if sort_by == "name":
+        root_ids = list(matched_by_root)
+        if len(root_ids) <= 2000:
+            order = (
+                (col(Text.title).desc(), col(Text.id).desc())
+                if descending
+                else (col(Text.title).asc(), col(Text.id).asc())
+            )
+            page_ids = list(
+                session.exec(
+                    select(Text.id).where(col(Text.id).in_(root_ids)).order_by(*order).limit(limit).offset(offset)
+                ).all()
+            )
+            return page_ids, total, matched_by_root
+        titles = _fetch_titles(session, root_ids)
+        ordered = sorted(root_ids, key=lambda rid: (titles.get(rid, "").casefold(), str(rid)), reverse=descending)
+        return ordered[offset : offset + limit], total, matched_by_root
+
+    ranked = sorted(
+        ((rid, index.family_counts.get(rid, index.direct_counts.get(rid, 0))) for rid in matched_by_root),
+        key=lambda item: (-item[1] if descending else item[1], str(item[0])),
+    )
+    return (
+        _slice_ranked_roots(session, ranked, offset=offset, limit=limit, descending=descending),
+        total,
+        matched_by_root,
+    )
+
+
+def _hydrate_text_family_cards(
+    session: Session,
+    index: TextLineageIndex,
+    page_root_ids: Sequence[UUID],
+    matched_by_root: dict[UUID, set[UUID]],
+) -> list[dict[str, Any]]:
+    needed_ids = set(page_root_ids)
+    for root_id in page_root_ids:
+        needed_ids.update(member_id for member_id, _ in index.members_by_root.get(root_id, ()))
+
+    text_cols = tuple(
+        cast(InstrumentedAttribute, attr)
+        for attr in (
+            Text.id,
+            Text.title,
+            Text.subtitle,
+            Text.genre,
+            Text.languages,
+            Text.total_cast_min,
+            Text.total_cast_max,
+            Text.suggested_min_age,
+        )
+    )
+    person_cols = (cast(InstrumentedAttribute, Person.id), cast(InstrumentedAttribute, Person.name))
+    hydrated: dict[UUID, Text] = {}
+    for batch in batched(needed_ids, 400, strict=False):
+        rows = session.exec(
+            select(Text)
+            .where(col(Text.id).in_(batch))
+            .options(
+                load_only(*text_cols),
+                selectinload(cast(InstrumentedAttribute, Text.contributions))
+                .selectinload(cast(InstrumentedAttribute, TextContribution.person))
+                .load_only(*person_cols),
+            )
+        ).all()
+        for row in rows:
+            hydrated[row.id] = row
+
+    cards: list[dict[str, Any]] = []
+    for root_id in page_root_ids:
+        root_text = hydrated.get(root_id)
+        if root_text is None:
+            continue
+        matched_set = matched_by_root.get(root_id, set())
+        buckets: dict[str, list[dict[str, Any]]] = {
+            LineageRelation.TRANSLATION.value: [],
+            LineageRelation.ADAPTATION.value: [],
+            LineageRelation.BASED_ON.value: [],
+        }
+        for member_id, rel in index.members_by_root.get(root_id, ()):
+            member_text = hydrated.get(member_id)
+            if member_text is not None:
+                buckets[rel].append(
+                    _text_card_snapshot(member_text)
+                    | {
+                        "production_count": index.direct_counts.get(member_id, 0),
+                        "relation": rel,
+                        "matched": member_id in matched_set,
+                    }
+                )
+        for bucket in buckets.values():
+            bucket.sort(
+                key=lambda item: (not item["matched"], -item["production_count"], item["title"].casefold(), item["id"])
+            )
+        direct = index.direct_counts.get(root_id, 0)
+        cards.append(
+            _text_card_snapshot(root_text)
+            | {
+                "production_count": direct,
+                "total_production_count": index.family_counts.get(root_id, direct),
+                "matched": root_id in matched_set,
+                "translations": buckets[LineageRelation.TRANSLATION.value],
+                "adaptations": buckets[LineageRelation.ADAPTATION.value],
+                "other_linked": buckets[LineageRelation.BASED_ON.value],
+            }
+        )
+    return cards
+
+
+def catalog_text_families_page(
+    search: str,
+    filters: Sequence[ColumnElement[bool]],
+    *,
+    limit: int,
+    offset: int = 0,
+    sort_by: Literal["name", "premiere"] = "premiere",
+    descending: bool = True,
+    focused: bool = False,
+    lineage_index: TextLineageIndex | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Fetch one page of root texts with grouped lineage and rolled-up production totals."""
+    if not 1 <= limit <= 100 or offset < 0:
+        raise ValueError("Invalid catalog page bounds")
+    if sort_by not in {"name", "premiere"}:
+        raise ValueError("Invalid catalog sort field")
+
+    index = lineage_index if lineage_index is not None else build_text_lineage_index(focused=focused)
+    has_criteria = bool(search.strip() or filters)
+
+    with get_session() as session:
+        if has_criteria:
+            page_root_ids, total, matched_by_root = _filtered_text_family_roots(
+                session,
+                index,
+                search,
+                filters,
+                limit=limit,
+                offset=offset,
+                sort_by=sort_by,
+                descending=descending,
+                focused=focused,
+            )
+        else:
+            page_root_ids, total = _unfiltered_text_family_roots(
+                session, index, limit=limit, offset=offset, sort_by=sort_by, descending=descending, focused=focused
+            )
+            matched_by_root = {}
+        if not page_root_ids:
+            return [], total
+        return _hydrate_text_family_cards(session, index, page_root_ids, matched_by_root), total
 
 
 def catalog_summary(

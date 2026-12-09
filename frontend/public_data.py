@@ -148,6 +148,56 @@ def _catalog_page(
     )
 
 
+@public_cache
+def _text_lineage_index() -> entity_management.TextLineageIndex:
+    """Cache the text lineage graph and production counts across catalog searches and pages."""
+    return entity_management.build_text_lineage_index(focused=focused())
+
+
+def catalog_text_families_page(
+    search: str,
+    filters: Sequence[ColumnElement[bool]],
+    *,
+    limit: int,
+    offset: int = 0,
+    sort_by: Literal["name", "premiere"] = "premiere",
+    descending: bool = True,
+) -> tuple[list[dict[str, Any]], int]:
+    """Cache paginated root-text cards with their lineage and rolled-up production totals."""
+    return _catalog_text_families_page(
+        search,
+        filter_key=_filter_key(filters),
+        _filters=filters,
+        limit=limit,
+        offset=offset,
+        sort_by=sort_by,
+        descending=descending,
+    )
+
+
+@public_cache
+def _catalog_text_families_page(
+    search: str,
+    *,
+    filter_key: FilterKey,
+    _filters: Sequence[ColumnElement[bool]],
+    limit: int,
+    offset: int,
+    sort_by: Literal["name", "premiere"],
+    descending: bool,
+) -> tuple[list[dict[str, Any]], int]:
+    return entity_management.catalog_text_families_page(
+        search,
+        _filters,
+        limit=limit,
+        offset=offset,
+        sort_by=sort_by,
+        descending=descending,
+        focused=focused(),
+        lineage_index=_text_lineage_index(),
+    )
+
+
 def catalog_suggestions(
     model: CatalogModel, search: str, filters: Sequence[ColumnElement[bool]]
 ) -> list[tuple[str, str]]:
