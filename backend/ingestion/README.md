@@ -22,6 +22,7 @@ their access terms.
 | Rowohlt | Publisher catalogue and metadata | `rowohlt download` → `rowohlt import` |
 | Deutscher Theaterverlag (DTVer) | Publisher catalogue | `dtver download` → `dtver import` |
 | BNN | Authorized article snapshots and critique records | `bnn download` → `bnn import` |
+| Theaterkompass | Organization and critique snapshots and import | `theaterkompass download` → `theaterkompass import` |
 | Karlsruhe theatre blogs | Article snapshots only; no catalogue importer | `blogspot download` |
 
 Commands are subcommands of `uv run python -m backend.ingestion.<module>`.
