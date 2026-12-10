@@ -524,3 +524,103 @@ def test_lineage_inbox_accepts_proposed_target(db):
     with Session(db) as session:
         assert session.exec(select(ReconciliationCase)).one().status == "approved"
         assert session.exec(select(TextLineage)).one().relation == "adaptation"
+
+
+def test_bulk_link_marks_selected_master_text_as_parent(db):
+    master = Text(title="Hamlet", languages=["en"])
+    derived_a = Text(title="Die Hamletmaschine", languages=["de"])
+    derived_b = Text(title="Hamlet (Fassung)", languages=["de"])
+    master_id, derived_a_id, derived_b_id = master.id, derived_a.id, derived_b.id
+    with Session(db) as session:
+        session.add_all([master, derived_a, derived_b])
+        session.commit()
+
+    app = AppTest.from_file(str(TEXT_APP)).run()
+    assert not app.exception
+    key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
+    app.session_state[key] = {
+        "edited_rows": {0: {"Auswahl": True}, 1: {"Auswahl": True}, 2: {"Auswahl": True}},
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    app.run()
+    assert not app.exception
+    next(widget for widget in app.selectbox if widget.label == "Vorlage / Ausgangswerk").select(str(master_id))
+    app.run()
+    next(button for button in app.button if button.label == "Vorlage verknüpfen").click()
+    app.run()
+    assert not app.exception
+    with Session(db) as session:
+        edges = session.exec(select(TextLineage)).all()
+        assert {(edge.source_text_id, edge.derived_text_id, edge.relation) for edge in edges} == {
+            (master_id, derived_a_id, "based_on"),
+            (master_id, derived_b_id, "based_on"),
+        }
+
+
+def test_bulk_link_searches_external_parent_and_rolls_back_cycles(db):
+    master = Text(title="Hamlet", languages=["en"])
+    derived_a = Text(title="Die Hamletmaschine", languages=["de"])
+    derived_b = Text(title="Ophelias Schattentheater", languages=["de"])
+    master_id, derived_a_id, derived_b_id = master.id, derived_a.id, derived_b.id
+    with Session(db) as session:
+        session.add_all([master, derived_a, derived_b])
+        session.commit()
+
+    app = AppTest.from_file(str(TEXT_APP)).run()
+    key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
+    titles = app.dataframe[0].value["title"].tolist()
+    app.session_state[key] = {
+        "edited_rows": {
+            titles.index("Die Hamletmaschine"): {"Auswahl": True},
+            titles.index("Ophelias Schattentheater"): {"Auswahl": True},
+        },
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    app.run()
+    next(
+        widget for widget in app.text_input if widget.label == "Vorlage in Datenbank suchen (leer = aus Auswahl wählen)"
+    ).set_value("Hamlet")
+    app.run()
+    next(widget for widget in app.selectbox if widget.label == "Vorlage / Ausgangswerk").select(str(master_id))
+    app.run()
+    next(button for button in app.button if button.label == "Vorlage verknüpfen").click()
+    app.run()
+    assert not app.exception
+    with Session(db) as session:
+        edges = session.exec(select(TextLineage)).all()
+        assert {(edge.source_text_id, edge.derived_text_id, edge.relation) for edge in edges} == {
+            (master_id, derived_a_id, "based_on"),
+            (master_id, derived_b_id, "based_on"),
+        }
+
+    # Attempting to link Hamlet + Ophelia under Hamletmaschine would create a cycle and must roll back atomically.
+    app = AppTest.from_file(str(TEXT_APP)).run()
+    key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
+    titles = app.dataframe[0].value["title"].tolist()
+    app.session_state[key] = {
+        "edited_rows": {
+            titles.index("Hamlet"): {"Auswahl": True},
+            titles.index("Ophelias Schattentheater"): {"Auswahl": True},
+        },
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+    app.run()
+    next(
+        widget for widget in app.text_input if widget.label == "Vorlage in Datenbank suchen (leer = aus Auswahl wählen)"
+    ).set_value("Hamletmaschine")
+    app.run()
+    next(widget for widget in app.selectbox if widget.label == "Vorlage / Ausgangswerk").select(str(derived_a_id))
+    app.run()
+    next(button for button in app.button if button.label == "Vorlage verknüpfen").click()
+    app.run()
+    assert not app.exception
+    assert app.error
+    with Session(db) as session:
+        edges = session.exec(select(TextLineage)).all()
+        assert {(edge.source_text_id, edge.derived_text_id, edge.relation) for edge in edges} == {
+            (master_id, derived_a_id, "based_on"),
+            (master_id, derived_b_id, "based_on"),
+        }

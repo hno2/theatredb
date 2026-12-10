@@ -3,6 +3,7 @@ from uuid import UUID
 import pandas as pd
 import streamlit as st
 from sqlalchemy import or_
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
 from backend.ai import parse_credits, propose_text_lineage, suggest_titles
@@ -20,7 +21,7 @@ from backend.models import (
     TextTitle,
     normalize_text_languages,
 )
-from backend.reconciliation import normalize
+from backend.reconciliation import normalize, stable_digest
 from backend.search_normalization import configure_search, manual_search
 from backend.texts import (
     add_lineage,
@@ -150,7 +151,11 @@ def _family(session: Session, text: Text) -> tuple[set[UUID], bool]:
 
 
 def _text_options(session: Session, query: str, excluded: set[UUID], suggested: str = "") -> dict[str, str]:
-    stmt = select(Text).where(col(Text.id).not_in(excluded))
+    stmt = select(Text)
+    filters = ()
+    if excluded:
+        stmt = stmt.where(col(Text.id).not_in(excluded))
+        filters = (col(Text.id).not_in(excluded),)
     if query:
         configure_search(session, query)
         match, rank = manual_search(
@@ -159,7 +164,7 @@ def _text_options(session: Session, query: str, excluded: set[UUID], suggested: 
             query,
             aliases=col(TextTitle.title),
             alias_id=col(TextTitle.text_id),
-            filters=(col(Text.id).not_in(excluded),),
+            filters=filters,
         )
         stmt = stmt.where(match).order_by(rank)
     rows = list(session.exec(stmt.order_by(col(Text.title), col(Text.id)).limit(50)))
@@ -167,7 +172,7 @@ def _text_options(session: Session, query: str, excluded: set[UUID], suggested: 
         suggested_row = session.get(Text, UUID(suggested))
         if suggested_row is not None:
             rows.append(suggested_row)
-    return text_labels(rows)
+    return labels_for_texts(session, rows)
 
 
 def _link(session: Session, text: Text) -> None:
@@ -359,6 +364,74 @@ def _lineage_proposal(session: Session, text: Text) -> None:
             st.error(f"KI-Vorschlag fehlgeschlagen: {exc}")
 
 
+def _bulk_link(rows: list[dict]) -> None:
+    selected_ids = [UUID(str(row["id"])) for row in rows]
+    key = "text_bulk_link_" + stable_digest(sorted(str(item) for item in selected_ids))
+    with st.expander("Vorlage zuweisen (abgeleitet von)", expanded=True, icon=":material/account_tree:"):
+        relation = st.segmented_control(
+            "Beziehung",
+            list(LineageRelation),
+            default=LineageRelation.BASED_ON,
+            format_func=lambda r: LINEAGE_LABELS[r],
+            key=f"{key}_relation",
+        )
+        query = st.text_input(
+            "Vorlage in Datenbank suchen (leer = aus Auswahl wählen)",
+            key=f"{key}_query",
+            type="search",
+            live="500ms",
+        ).strip()
+        with get_session() as session:
+            if query:
+                labels = _text_options(session, query, set())
+            else:
+                selected_texts = list(
+                    session.exec(
+                        select(Text).where(col(Text.id).in_(selected_ids)).order_by(col(Text.title), col(Text.id))
+                    )
+                )
+                labels = labels_for_texts(session, selected_texts)
+            chosen = st.selectbox(
+                "Vorlage / Ausgangswerk",
+                [None, *labels],
+                format_func=lambda i: labels[i] if i else "Bitte wählen",
+                key=f"{key}_source",
+            )
+            notes = st.text_input("Notiz zur Beziehung", key=f"{key}_notes")
+            source_id = UUID(chosen) if chosen else None
+            derived_ids = [item for item in selected_ids if item != source_id]
+            if chosen and relation:
+                scope = "übrige ausgewählte Texte" if source_id in selected_ids else "ausgewählte Texte"
+                st.caption(
+                    f"{len(derived_ids)} {scope} werden als „{LINEAGE_LABELS[relation]}“ "
+                    f"von {labels[chosen]} verknüpft."
+                )
+            if (
+                st.button(
+                    "Vorlage verknüpfen",
+                    key=f"{key}_save",
+                    type="primary",
+                    icon=":material/link:",
+                    disabled=not (source_id and relation and derived_ids),
+                )
+                and source_id
+                and relation
+                and chosen
+            ):
+                try:
+                    note = notes.strip() or None
+                    for derived_id in derived_ids:
+                        add_lineage(session, source_id, derived_id, relation, note)
+                    session.commit()
+                except (ValueError, SQLAlchemyError) as exc:
+                    session.rollback()
+                    st.error(str(exc))
+                else:
+                    st.session_state["table_epoch_text"] = st.session_state.get("table_epoch_text", 0) + 1
+                    st.session_state["_flash"] = f"{len(derived_ids)} Texte mit {labels[chosen]} verknüpft."
+                    st.rerun()
+
+
 def _selected(row: dict) -> None:
     with get_session() as session:
         text = session.get(Text, UUID(str(row["id"])))
@@ -388,6 +461,7 @@ def main() -> None:
         model_cls=Text,
         merge_kind="text",
         selected_callback=_selected,
+        bulk_callback=_bulk_link,
         field_overrides={
             "contributions": {"exclude": True},
             "productions": {"exclude": True},
