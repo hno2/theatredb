@@ -261,6 +261,7 @@ class StagedProduction(StagedDomainModel):
     schedule: StagedSchedule | None = None
     author: str | None = None
     text: StagedText | None = None
+    texts: list[StagedText] = Field(default_factory=list)
     memberships: list[StagedMembership] = Field(default_factory=list)
 
     @model_validator(mode="after")

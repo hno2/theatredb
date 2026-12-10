@@ -36,6 +36,7 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionText,
     ReconciliationCase,
     Source,
     SourceRecord,
@@ -1258,7 +1259,7 @@ def test_merge_duplicates_backfills_people_and_texts_by_title_and_authors(
             "hamlet",
             title_variant.strip().casefold(),
         }
-        assert len({production.text_id for production in session.exec(select(Production))}) == 2
+        assert len({row.text_id for row in session.exec(select(ProductionText))}) == 2
 
 
 def test_name_merge_skips_conflicting_person_fields(db, monkeypatch, tmp_path, item, caplog):
@@ -1613,7 +1614,7 @@ def test_reimport_after_people_and_text_merge_reuses_survivors(db, monkeypatch, 
     with Session(db) as session:
         assert len(session.exec(select(Person)).all()) == 2
         assert len(session.exec(select(Text)).all()) == 1
-        assert {production.text_id for production in session.exec(select(Production))} == {text_id}
+        assert {row.text_id for row in session.exec(select(ProductionText))} == {text_id}
         assert all(
             record.payload.get("merged_sources")
             for record in session.exec(select(SourceRecord).where(SourceRecord.entity_type == EntityType.PERSON))
@@ -1727,7 +1728,7 @@ def test_batches_are_visible_and_failed_production_batch_resumes(db, monkeypatch
         assert len(session.exec(select(ProductionMembership)).all()) == 10
         assert len(session.exec(select(TextContribution)).all()) == 5
         history = session.exec(select(SCD2History)).all()
-        assert len(history) == 40
+        assert len(history) == 45
         assert all(row.version == 1 and row.is_current for row in history)
 
 
@@ -1826,7 +1827,7 @@ def test_newer_export_adds_only_delta_preserving_missing_records_and_conflicts(d
         production = session.get(Production, uuid.UUID(result["production"][0]))
         assert production is not None and production.name == item["name"]
         assert len(production.memberships) == 4
-        assert production.text is not None and len(production.text.contributions) == 3
+        assert len(production.texts) == 1 and len(production.texts[0].contributions) == 3
         director = session.exec(select(SourceRecord).where(SourceRecord.external_id == "directors:9")).one()
         history = session.exec(
             select(SCD2History)
@@ -1947,7 +1948,7 @@ def test_explicit_migration_preserves_cases_and_reimports_idempotently(db, tmp_p
             assert stored is not None and stored.status == "approved"
             assert stored.context["migration"]["target_id"] == str(stored.target_id)
         production = session.exec(select(Production)).one()
-        assert production.organization_id and production.text_id
+        assert production.organization_id and len(production.texts) == 1
         assert len(production.memberships) == 3
         assert len(session.exec(select(Text)).one().contributions) == 2
     assert all(not ids for ids in migrate_pending_cases().values())

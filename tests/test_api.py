@@ -14,6 +14,7 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionText,
     Source,
     Text,
     TextTitle,
@@ -37,7 +38,6 @@ def api_db(monkeypatch, tmp_path):
     production = Production(
         name="Test Production",
         organization_id=theatre.id,
-        text_id=text.id,
         premiere="2020",
         performance_dates=["2026-05-01", "2026-05-02T19:30"],
     )
@@ -62,6 +62,7 @@ def api_db(monkeypatch, tmp_path):
                 TextTitle(text_id=text.id, title="Alternative"),
                 production,
                 Production(name="Other Production"),
+                ProductionText(production_id=production.id, text_id=text.id),
                 ProductionMembership(person_id=person.id, production_id=production.id, role_name="director"),
                 source,
                 EntitySource(source_id=source.id, entity_type=EntityType.PRODUCTION, entity_id=production.id),
@@ -114,7 +115,7 @@ def test_details_preserve_relationships_redaction_and_merged_ids(client, api_db)
     assert production["organization"]["name"] == "Test Theatre"
     assert "general_verified_by" not in production["organization"]
     assert production["memberships"][0]["person"]["name"] == "Test Director"
-    assert production["text"]["title"] == "Test Play"
+    assert production["texts"][0]["title"] == "Test Play"
     assert production["performance_dates"] == ["2026-05-01", "2026-05-02T19:30"]
     assert len(production["sources"]) == 1
     assert "general_verified_by" not in client.get("/api/organizations").json()["items"][0]

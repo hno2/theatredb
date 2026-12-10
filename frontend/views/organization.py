@@ -456,9 +456,11 @@ def _production_summary_html(production: dict) -> list[str]:
         details.append(f"Ab {production['suggested_min_age']} Jahren")
     if details:
         parts.append(f'<p class="production-card-meta">{escape(" · ".join(details))}</p>')
-    text = production.get("text") or {}
-    if text.get("title"):
-        parts.append(f'<p class="production-card-meta">Textgrundlage: {escape(text["title"])}</p>')
+    texts = production.get("texts") or ([production["text"]] if production.get("text") else [])
+    text_titles = [text["title"] for text in texts if text.get("title")]
+    if text_titles:
+        label = "Textgrundlagen" if len(text_titles) > 1 else "Textgrundlage"
+        parts.append(f'<p class="production-card-meta">{label}: {escape(", ".join(text_titles))}</p>')
     credits = dict.fromkeys(
         (role_label(membership.get("role_name")), membership["person"]["name"])
         for membership in production.get("memberships") or []
@@ -521,9 +523,10 @@ def filter_productions(
             or (forms and not set(forms).intersection(production.get("form_codes") or []))
         ):
             continue
+        texts = production.get("texts") or ([production["text"]] if production.get("text") else [])
         contributors = [
             *(production.get("memberships") or []),
-            *((production.get("text") or {}).get("contributions") or []),
+            *(contribution for text in texts for contribution in (text.get("contributions") or [])),
         ]
         if person and not any(
             person.casefold() in (contribution.get("person") or {}).get("name", "").casefold()

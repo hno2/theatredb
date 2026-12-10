@@ -20,6 +20,7 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionText,
     ReconciliationCase,
     Source,
     SourceRecord,
@@ -745,6 +746,32 @@ def accept_records(
     return result, changed
 
 
+def add_production_texts_batch(
+    session: Session, links: list[tuple[uuid.UUID, uuid.UUID]], *, actor_id: str = ACTOR
+) -> None:
+    """Link productions to texts with one query and bulk inserts."""
+    unique = list(dict.fromkeys(links))
+    if not unique:
+        return
+    prod_ids = {prod_id for prod_id, _ in unique}
+    existing = set(
+        session.exec(
+            select(ProductionText.production_id, ProductionText.text_id).where(
+                col(ProductionText.production_id).in_(prod_ids)
+            )
+        ).all()
+    )
+    created = [
+        ProductionText(production_id=prod_id, text_id=text_id)
+        for prod_id, text_id in unique
+        if (prod_id, text_id) not in existing
+    ]
+    if not created:
+        return
+    session.exec(insert(ProductionText), params=[row.model_dump() for row in created])
+    add_scd2_events(session, inserted=created, updated=[], actor_id=actor_id)
+
+
 def add_credits_batch(
     session: Session, kind: EntityType, credits: dict[uuid.UUID, list[dict]], *, actor_id: str
 ) -> None:
@@ -974,6 +1001,25 @@ def _map_approved_dependency(session: Session, source_id: uuid.UUID, case: Recon
     )
 
 
+def _resolve_case_dependencies(
+    session: Session, case: ReconciliationCase, context: dict, dependencies: dict, incoming: dict
+) -> list[uuid.UUID]:
+    linked_text_ids: list[uuid.UUID] = []
+    if case.entity_type == EntityType.PRODUCTION and incoming.get("text_id"):
+        linked_text_ids.append(resolve_id(session, EntityType.TEXT, uuid.UUID(str(incoming.pop("text_id")))))
+    for dep in context.get("dependencies", []):
+        related = dependencies[dep["case_id"]]
+        expected = {"organization_id": EntityType.ORGANIZATION, "text_id": EntityType.TEXT}.get(dep["field"])
+        if related is None or related.entity_type != expected or related.target_id is None:
+            raise ValueError(f"Invalid Theapolis dependency for case {case.id}")
+        resolved_dep = resolve_id(session, related.entity_type, related.target_id)
+        if dep["field"] == "text_id":
+            linked_text_ids.append(resolved_dep)
+        else:
+            incoming[dep["field"]] = str(resolved_dep)
+    return linked_text_ids
+
+
 def _migrate_case(session: Session, source_id: uuid.UUID, case: ReconciliationCase, prepared: dict) -> uuid.UUID | None:
     incoming = dict(case.incoming)
     context = dict(prepared[case.id][1])
@@ -989,12 +1035,7 @@ def _migrate_case(session: Session, source_id: uuid.UUID, case: ReconciliationCa
     for related in dependencies.values():
         if related is not None:
             _map_approved_dependency(session, source_id, related)
-    for dep in context.get("dependencies", []):
-        related = dependencies[dep["case_id"]]
-        expected = {"organization_id": EntityType.ORGANIZATION, "text_id": EntityType.TEXT}.get(dep["field"])
-        if related is None or related.entity_type != expected or related.target_id is None:
-            raise ValueError(f"Invalid Theapolis dependency for case {case.id}")
-        incoming[dep["field"]] = str(resolve_id(session, related.entity_type, related.target_id))
+    linked_text_ids = _resolve_case_dependencies(session, case, context, dependencies, incoming)
     credits = []
     for credit in context.get("credits", []):
         related = dependencies[credit["case_id"]]
@@ -1011,6 +1052,10 @@ def _migrate_case(session: Session, source_id: uuid.UUID, case: ReconciliationCa
         captured_at=case.captured_at,
         actor_id="theapolis-migration",
     )
+    if linked_text_ids:
+        add_production_texts_batch(
+            session, [(entity_id, text_id) for text_id in linked_text_ids], actor_id="theapolis-migration"
+        )
     add_credits(session, case.entity_type, entity_id, credits, actor_id="theapolis-migration")
     entity = session.get(ENTITY_MODELS[case.entity_type], entity_id)
     if entity is None:

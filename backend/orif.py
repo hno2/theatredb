@@ -172,9 +172,11 @@ def _premiere_event(
 
 
 def production_to_orif(production: dict, organization: dict | None = None) -> dict:
-    """Map a production dict (memberships with person, optional text with contributions) to ORIF."""
+    """Map a production dict (memberships with person, optional texts with contributions) to ORIF."""
     organization = organization or production.get("organization") or {}
-    text = production.get("text") or {}
+    texts = list(production.get("texts") or [])
+    if not texts and (legacy_text := production.get("text")):
+        texts = [legacy_text]
     creators, performers = _credits(production)
     tag_list = production.get("tags") or []
     tags = {tag.casefold() for tag in tag_list}
@@ -220,7 +222,7 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
     genres = sorted(
         tags & ORIF_GENRES
         | {TAG_TO_ORIF_GENRE[tag] for tag in tags & TAG_TO_ORIF_GENRE.keys()}
-        | ({TEXT_GENRE_TO_ORIF[text["genre"]]} if text.get("genre") in TEXT_GENRE_TO_ORIF else set())
+        | {TEXT_GENRE_TO_ORIF[t["genre"]] for t in texts if t.get("genre") in TEXT_GENRE_TO_ORIF}
     )
     age = production.get("suggested_min_age")
     youth_audience = YOUTH_AUDIENCE_TYPE if YOUTH_TAG.casefold() in tags else None
@@ -229,19 +231,23 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
         if age is not None or youth_audience
         else None
     )
+    works = [work for t in texts if (work := _work(t))]
+    in_language = list(
+        dict.fromkeys(language for t in texts for language in (t.get("languages") or []) if language != "mul")
+    )
     return _compact(
         {
-            "@type": "Play" if text.get("genre") == "play" else "CreativeWork",
+            "@type": "Play" if texts and all(t.get("genre") == "play" for t in texts) else "CreativeWork",
             "identifier": str(production["id"]),
             "name": production["name"],
             "description": production.get("description"),
-            "isBasedOn": [work] if (work := _work(text)) else None,
+            "isBasedOn": works or None,
             "genre": genres,
             "productionType": next(
                 (PRODUCTION_TYPE_TAGS[tag.casefold()] for tag in tag_list if tag.casefold() in PRODUCTION_TYPE_TAGS),
                 None,
             ),
-            "inLanguage": [language for language in text.get("languages") or [] if language != "mul"],
+            "inLanguage": in_language,
             "audience": audience,
             "creator": creators,
         }
@@ -296,23 +302,27 @@ def _member(agent: dict, role: str | None, character: str | None = None) -> dict
     )
 
 
-def _staged_text(works: list, languages: list[str]) -> dict | None:
-    # shortcut: staged productions hold one text; further isBasedOn/workPerformed works are dropped.
-    work = works[0] if works else None
-    if not isinstance(work, dict) or not _plain(work.get("name")):
-        return None
+def _staged_texts(works: list, languages: list[str]) -> list[dict]:
     language = languages[0].split("-")[0].lower() if len(languages) == 1 else None
-    return _compact(
-        {
-            "title": _plain(work["name"]),
-            "authors": _names(work.get("author")),
-            "translators": _names(work.get("translator")),
-            "composers": _names(work.get("composer")),
-            "lyricists": _names(work.get("lyricist")),
-            "genre": "play" if work.get("@type") == "Play" else None,
-            "language": language if language and len(language) == 2 else None,
-        }
-    )
+    valid_lang = language if language and len(language) == 2 else None
+    result = []
+    for work in works:
+        if not isinstance(work, dict) or not _plain(work.get("name")):
+            continue
+        result.append(
+            _compact(
+                {
+                    "title": _plain(work["name"]),
+                    "authors": _names(work.get("author")),
+                    "translators": _names(work.get("translator")),
+                    "composers": _names(work.get("composer")),
+                    "lyricists": _names(work.get("lyricist")),
+                    "genre": "play" if work.get("@type") == "Play" else None,
+                    "language": valid_lang,
+                }
+            )
+        )
+    return result
 
 
 def _staged_production(production: dict, organization_name: str | None = None) -> dict:
@@ -353,6 +363,9 @@ def _staged_production(production: dict, organization_name: str | None = None) -
         )
         if location and location.casefold() != (organization_name or "").casefold():
             performance_venues[_wall_time(event["startDate"])] = location
+    staged_texts = _staged_texts(
+        production.get("isBasedOn") or production.get("workPerformed") or [], production.get("inLanguage") or []
+    )
     return _compact(
         {
             "title": _plain(production.get("name")),
@@ -373,9 +386,8 @@ def _staged_production(production: dict, organization_name: str | None = None) -
                     else []
                 ),
             ],
-            "text": _staged_text(
-                production.get("isBasedOn") or production.get("workPerformed") or [], production.get("inLanguage") or []
-            ),
+            "text": staged_texts[0] if len(staged_texts) == 1 else None,
+            "texts": staged_texts if len(staged_texts) > 1 else None,
             # Performers repeat per event; keep each credit once, in source order.
             "memberships": list({repr(sorted(member.items())): member for member in people}.values()),
         }

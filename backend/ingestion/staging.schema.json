@@ -575,6 +575,13 @@
           ],
           "default": null
         },
+        "texts": {
+          "items": {
+            "$ref": "#/$defs/StagedText"
+          },
+          "title": "Texts",
+          "type": "array"
+        },
         "memberships": {
           "items": {
             "$ref": "#/$defs/StagedMembership"

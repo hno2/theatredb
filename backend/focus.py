@@ -10,6 +10,7 @@ from backend.models import (
     Production,
     ProductionMembership,
     ProductionTag,
+    ProductionText,
     TagStatus,
     Text,
     TextContribution,
@@ -36,15 +37,17 @@ def entity_filter(model: type) -> ColumnElement[bool]:
     if model is Organization:
         return col(Organization.id).in_(select(Production.organization_id).where(col(Production.id).in_(productions)))
     if model is Text:
-        return col(Text.id).in_(select(Production.text_id).where(col(Production.id).in_(productions)))
+        return col(Text.id).in_(
+            select(ProductionText.text_id).where(col(ProductionText.production_id).in_(productions))
+        )
     if model is Person:
         linked = (
             select(ProductionMembership.person_id)
             .where(col(ProductionMembership.production_id).in_(productions))
             .union(
                 select(TextContribution.person_id)
-                .join(Production, col(Production.text_id) == col(TextContribution.text_id))
-                .where(col(Production.id).in_(productions))
+                .join(ProductionText, col(ProductionText.text_id) == col(TextContribution.text_id))
+                .where(col(ProductionText.production_id).in_(productions))
             )
         )
         return col(Person.id).in_(linked)

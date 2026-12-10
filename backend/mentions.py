@@ -27,6 +27,7 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionText,
     ReconciliationCase,
     Text,
     TextContribution,
@@ -199,12 +200,34 @@ def _owner_productions(session: Session, owner: Identity) -> list[Production]:
             )
         )
     elif kind == EntityType.TEXT:
-        stmt = stmt.where(Production.text_id == identity)
+        stmt = stmt.where(
+            col(Production.id).in_(select(ProductionText.production_id).where(ProductionText.text_id == identity))
+        )
     elif kind == EntityType.ORGANIZATION:
         stmt = stmt.where(Production.organization_id == identity)
     else:
         stmt = stmt.where(Production.id == identity)
     return list(session.exec(stmt).all())
+
+
+def _production_links(
+    session: Session, production_ids: list[uuid.UUID]
+) -> tuple[dict[uuid.UUID, list[ProductionMembership]], dict[uuid.UUID, list[uuid.UUID]]]:
+    credits: dict[uuid.UUID, list[ProductionMembership]] = {}
+    production_texts: dict[uuid.UUID, list[uuid.UUID]] = {}
+    if not production_ids:
+        return credits, production_texts
+    for membership in session.exec(
+        select(ProductionMembership).where(col(ProductionMembership.production_id).in_(production_ids))
+    ):
+        credits.setdefault(membership.production_id, []).append(membership)
+    for prod_id, text_id in session.exec(
+        select(ProductionText.production_id, ProductionText.text_id).where(
+            col(ProductionText.production_id).in_(production_ids)
+        )
+    ):
+        production_texts.setdefault(prod_id, []).append(text_id)
+    return credits, production_texts
 
 
 def graph_evidence(session: Session, owner: Identity, targets: set[Identity]) -> dict[Identity, list[Evidence]]:
@@ -219,20 +242,14 @@ def graph_evidence(session: Session, owner: Identity, targets: set[Identity]) ->
                 values.append(evidence)
 
     productions = _owner_productions(session, owner)
-    credits: dict[uuid.UUID, list[ProductionMembership]] = {}
-    if productions:
-        for membership in session.exec(
-            select(ProductionMembership).where(
-                col(ProductionMembership.production_id).in_([row.id for row in productions])
-            )
-        ):
-            credits.setdefault(membership.production_id, []).append(membership)
+    credits, production_texts = _production_links(session, [row.id for row in productions])
     for production in productions:
         year = production.premiere.year if production.premiere else None
         owner_roles = [row.role_name for row in credits.get(production.id, []) if row.person_id == identity]
         path = f"Production:{production.id}"
         for role in owner_roles or [None]:
-            add(EntityType.TEXT, production.text_id, Evidence(path, role, year))
+            for text_id in production_texts.get(production.id, ()):
+                add(EntityType.TEXT, text_id, Evidence(path, role, year))
             add(EntityType.ORGANIZATION, production.organization_id, Evidence(path, role, year))
         for membership in credits.get(production.id, []):
             add(

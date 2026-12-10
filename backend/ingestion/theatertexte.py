@@ -383,7 +383,7 @@ def _performance_proposals(
         context: dict = {"performance_history": line, "evidence_url": work.text.url}
         incoming = {"name": work.text.title, "premiere": performance["premiere"], "url": work.text.url}
         if isinstance(text, Text):
-            incoming["text_id"] = str(text.id)
+            context["text_ids"] = [str(text.id)]
         else:
             context["dependencies"] = [{"case_id": str(text.id), "field": "text_id"}]
         matches = organizations.get(normalize(performance["organization"]), [])

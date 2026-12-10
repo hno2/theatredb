@@ -14,6 +14,7 @@ from backend.models import (
     Organization,
     PlaylistItem,
     Production,
+    ProductionText,
     Text,
     TextLineage,
 )
@@ -99,12 +100,23 @@ def test_rating_out_of_range_is_rejected(session):
 def test_production_visit_counts_for_text_but_is_not_a_reading(session):
     user = _user(session)
     text = Text(title="Faust")
-    production = Production(name="Faust I", text=text)
-    session.add_all([text, production])
+    translation = Text(title="Faust II")
+    production = Production(name="Faust I")
+    session.add_all(
+        [
+            text,
+            translation,
+            production,
+            TextLineage(source_text_id=text.id, derived_text_id=translation.id, relation=LineageRelation.ADAPTATION),
+            ProductionText(production_id=production.id, text_id=text.id),
+            ProductionText(production_id=production.id, text_id=translation.id),
+        ]
+    )
     session.commit()
     library.add_visit(session, user, "production", production.id, "watched", None, today=TODAY)
     state = library.status(session, user, "text", text.id)
     assert state["production_watches"] == 1
+    assert len(library.stagings(session, text.id, today=TODAY)) == 1
     assert not state["reads"]
     assert state["rating"] is None
 
@@ -174,20 +186,30 @@ def test_stagings_cover_family_and_label_premieres(session):
     theatre = Organization(name="Schauspiel", address_locality="Köln", latitude=0, longitude=0)
     session.add_all([original, translation, based_on, theatre])
     session.flush()
+    soon = Production(name="Soon", organization_id=theatre.id, premiere="2027-01-10", tags=["Oper"])
+    recent = Production(name="Recent", premiere="2026-10-01")
+    year = Production(name="Year", premiere="2026")
+    old = Production(name="Old", premiere="2019-03-01")
+    undated = Production(name="Undated")
+    other = Production(name="Other work", premiere="2027-01-01")
     session.add_all(
         [
             TextLineage(
                 source_text_id=original.id, derived_text_id=translation.id, relation=LineageRelation.TRANSLATION
             ),
             TextLineage(source_text_id=original.id, derived_text_id=based_on.id, relation=LineageRelation.BASED_ON),
-            Production(
-                name="Soon", text_id=translation.id, organization_id=theatre.id, premiere="2027-01-10", tags=["Oper"]
-            ),
-            Production(name="Recent", text_id=original.id, premiere="2026-10-01"),
-            Production(name="Year", text_id=original.id, premiere="2026"),
-            Production(name="Old", text_id=original.id, premiere="2019-03-01"),
-            Production(name="Undated", text_id=original.id),
-            Production(name="Other work", text_id=based_on.id, premiere="2027-01-01"),
+            soon,
+            recent,
+            year,
+            old,
+            undated,
+            other,
+            ProductionText(production_id=soon.id, text_id=translation.id),
+            ProductionText(production_id=recent.id, text_id=original.id),
+            ProductionText(production_id=year.id, text_id=original.id),
+            ProductionText(production_id=old.id, text_id=original.id),
+            ProductionText(production_id=undated.id, text_id=original.id),
+            ProductionText(production_id=other.id, text_id=based_on.id),
         ]
     )
     session.commit()

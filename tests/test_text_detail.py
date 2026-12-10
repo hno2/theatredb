@@ -3,7 +3,7 @@ from unittest.mock import Mock, call
 from sqlalchemy import event
 from sqlmodel import Session, SQLModel, create_engine
 
-from backend.models import LineageRelation, Person, Production, Text, TextContribution, TextLineage
+from backend.models import LineageRelation, Person, Production, ProductionText, Text, TextContribution, TextLineage
 from backend.texts import credit_line
 from frontend.management import texts
 
@@ -36,13 +36,21 @@ def test_family_scopes_reads_and_keeps_visible_lineage(monkeypatch):
         session.add_all(
             TextLineage(source_text_id=start.id, derived_text_id=end.id, relation=kind) for start, end, kind in links
         )
+        root_staging = Production(name="Root staging")
+        adaptation_staging = Production(name="Adaptation staging")
+        source_staging = Production(name="Source staging")
+        unrelated_staging = Production(name="Unrelated staging")
         session.add_all(
             [
                 TextContribution(text_id=original.id, person_id=author.id, role="author"),
-                Production(name="Root staging", text_id=root.id),
-                Production(name="Adaptation staging", text_id=adaptation.id),
-                Production(name="Source staging", text_id=source.id),
-                Production(name="Unrelated staging", text_id=unrelated.id),
+                root_staging,
+                adaptation_staging,
+                source_staging,
+                unrelated_staging,
+                ProductionText(production_id=root_staging.id, text_id=root.id),
+                ProductionText(production_id=adaptation_staging.id, text_id=adaptation.id),
+                ProductionText(production_id=source_staging.id, text_id=source.id),
+                ProductionText(production_id=unrelated_staging.id, text_id=unrelated.id),
             ]
         )
         session.commit()
@@ -74,6 +82,6 @@ def test_family_scopes_reads_and_keeps_visible_lineage(monkeypatch):
     ]
     assert ui.caption.call_args_list == [call("Produktionen: Root staging"), call("Produktionen: Adaptation staging")]
     assert all("WHERE" in statement and unrelated.id.hex not in parameters for statement, parameters in queries)
-    production_queries = [statement for statement, _ in queries if "FROM production" in statement]
+    production_queries = [statement for statement, _ in queries if "FROM productiontext" in statement]
     assert len(production_queries) == 1
-    assert "SELECT production.text_id, production.name" in production_queries[0]
+    assert "SELECT productiontext.text_id, production.name" in production_queries[0]

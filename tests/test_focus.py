@@ -16,7 +16,15 @@ from backend.entity_management import (
     get_people_productions,
 )
 from backend.focus import entity_filter, production_filter
-from backend.models import Organization, Person, Production, ProductionMembership, Text, TextContribution
+from backend.models import (
+    Organization,
+    Person,
+    Production,
+    ProductionMembership,
+    ProductionText,
+    Text,
+    TextContribution,
+)
 from backend.taxonomy import set_production_tags, sync_vocabulary
 from frontend.auth import Principal
 from frontend.views import mentions as mention_view
@@ -36,12 +44,10 @@ def focus_db(monkeypatch, tmp_path):
     author = Person(name="Author")
     text = Text(title="Spoken text")
     opera_text = Text(title="Opera text")
-    play = Production(name="Play", organization_id=theatre.id, text_id=text.id, tags=["Schauspiel"])
+    play = Production(name="Play", organization_id=theatre.id, tags=["Schauspiel"])
     youth = Production(name="Youth", organization_id=theatre.id, tags=["Jugendtheater"])
     performance = Production(name="Performance", organization_id=theatre.id, tags=["Performance"])
-    opera = Production(
-        name="Young opera", organization_id=opera_theatre.id, text_id=opera_text.id, tags=["Oper", "Jugendtheater"]
-    )
+    opera = Production(name="Young opera", organization_id=opera_theatre.id, tags=["Oper", "Jugendtheater"])
     mixed = Production(name="Mixed opera", organization_id=theatre.id, tags=["Oper", "Schauspiel"])
     unknown = Production(name="Unknown", organization_id=theatre.id)
     with Session(engine, expire_on_commit=False) as session:
@@ -62,6 +68,8 @@ def focus_db(monkeypatch, tmp_path):
                 opera,
                 mixed,
                 unknown,
+                ProductionText(production_id=play.id, text_id=text.id),
+                ProductionText(production_id=opera.id, text_id=opera_text.id),
                 ProductionMembership(person_id=actor.id, production_id=play.id),
                 ProductionMembership(person_id=actor.id, production_id=opera.id),
                 ProductionMembership(person_id=singer.id, production_id=opera.id),

@@ -39,6 +39,7 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionText,
     ReconciliationCase,
     Source,
     SourceRecord,
@@ -179,8 +180,8 @@ def search_people_for_merge(
             select(ProductionMembership.person_id, ProductionMembership.production_id)
             .join(page, page.c.id == col(ProductionMembership.person_id))
             .union(
-                select(TextContribution.person_id, Production.id)
-                .join(Production, col(Production.text_id) == col(TextContribution.text_id))
+                select(TextContribution.person_id, ProductionText.production_id)
+                .join(ProductionText, col(ProductionText.text_id) == col(TextContribution.text_id))
                 .join(page, page.c.id == col(TextContribution.person_id))
             )
             .subquery()
@@ -580,7 +581,7 @@ def split_all_credit_cases(*, actor_id: str) -> int:
 def validate_payload(kind: EntityType, payload: dict, *, complete: bool = False) -> dict:
     """Validate entity fields and return their JSON-compatible representation."""
     model = ENTITY_MODELS[kind]
-    protected = QUALITY_FIELDS if kind == EntityType.ORGANIZATION else set()
+    protected = QUALITY_FIELDS.intersection(model.model_fields)
     unknown = set(payload) - (set(model.model_fields) - {"id"} - protected)
     if unknown:
         raise ValueError(f"Unknown or protected fields: {', '.join(sorted(unknown))}")
@@ -973,6 +974,10 @@ def _dependencies(session: Session, case: ReconciliationCase) -> tuple[dict, lis
             continue
         if dep.get("field"):
             field = dep["field"]
+            if case.entity_type == EntityType.PRODUCTION and field == "text_id":
+                if related.entity_type != EntityType.TEXT:
+                    raise ValueError("Dependency type does not match the target field")
+                continue
             mapper = sa_inspect(ENTITY_MODELS[case.entity_type], raiseerr=True)
             foreign_key = next(iter(mapper.columns[field].foreign_keys), None)
             if foreign_key is None or foreign_key.column.table.name != ENTITY_MODELS[related.entity_type].__tablename__:
@@ -1108,7 +1113,7 @@ def _review_incoming(case: ReconciliationCase, incoming: dict, duplicate: Entity
     if duplicate:
         incoming = entity_snapshot(duplicate)
         incoming.pop("id")
-    elif case.entity_type == EntityType.ORGANIZATION:
+    else:
         incoming = {field: value for field, value in incoming.items() if field not in QUALITY_FIELDS}
     if case.operation in {"link_text", "text_lineage"}:
         incoming = {key: value for key, value in incoming.items() if key in Text.model_fields and key != "id"}
@@ -1193,7 +1198,7 @@ def _preview(session: Session, case: ReconciliationCase, target_id: uuid.UUID | 
     fields = []
     date_fields = getattr(ENTITY_MODELS[case.entity_type], "date_fields", ())
     for field, value in incoming.items():
-        if case.entity_type == EntityType.ORGANIZATION and field in QUALITY_FIELDS:
+        if field in QUALITY_FIELDS:
             continue
         if field.endswith("_precision") and field.removesuffix("_precision") in date_fields:
             continue
@@ -1329,7 +1334,12 @@ def _review_sources(
 
     incoming = list(case.context.get("publisher_observations", []))
     if case.source_id and not any(row.get("source_id") == str(case.source_id) for row in incoming):
-        incoming.append({"source_id": str(case.source_id), "external_url": case.context.get("external_url")})
+        incoming.append(
+            {
+                "source_id": str(case.source_id),
+                "external_url": case.context.get("external_url") or case.context.get("evidence_url"),
+            }
+        )
     if credit_target is not None:
         kind = EntityType.TEXT if isinstance(credit_target, Text) else EntityType.PRODUCTION
         incoming.extend(
@@ -1918,6 +1928,19 @@ def _prepare_link_merge(writes: EntityWriter, kind: EntityType, target_id: uuid.
         _prepare_text_merge(writes, target_id, duplicate_id)
     elif kind == EntityType.PRODUCTION:
         prepare_production_merge(writes.session, target_id, duplicate_id)
+        _deduplicate_production_texts(writes, target_id, duplicate_id)
+
+
+def _deduplicate_production_texts(writes: EntityWriter, target_id: uuid.UUID, duplicate_id: uuid.UUID) -> None:
+    """Drop colliding ProductionText rows before FK reassignment when merging productions."""
+    existing = set(
+        writes.session.exec(select(ProductionText.text_id).where(ProductionText.production_id == target_id)).all()
+    )
+    for row in writes.session.exec(select(ProductionText).where(ProductionText.production_id == duplicate_id)).all():
+        if row.text_id in existing:
+            writes.record(row, "delete")
+            writes.session.delete(row)
+    writes.session.flush()
 
 
 def _prepare_text_merge(writes: EntityWriter, target_id: uuid.UUID, duplicate_id: uuid.UUID) -> None:
@@ -1926,8 +1949,9 @@ def _prepare_text_merge(writes: EntityWriter, target_id: uuid.UUID, duplicate_id
     for model, fields in (
         (TextTitle, ("text_id", "normalized")),
         (TextLineage, ("source_text_id", "derived_text_id", "relation")),
+        (ProductionText, ("production_id", "text_id")),
     ):
-        seen: dict[tuple, TextTitle | TextLineage] = {}
+        seen: dict[tuple, TextTitle | TextLineage | ProductionText] = {}
         rows = list(session.exec(select(model)).all())
         rows.sort(key=lambda row: duplicate_id in [getattr(row, field) for field in fields])
         for row in rows:
@@ -1991,7 +2015,7 @@ def merge_entity_fields(kind: EntityType, states: list[dict]) -> tuple[dict, lis
         if (
             field == "id"
             or field in {f"{name}_precision" for name in model.date_fields}
-            or (kind == EntityType.ORGANIZATION and field in QUALITY_FIELDS)
+            or field in QUALITY_FIELDS
         ):
             continue
         values = _merge_options(kind, states, field, is_date=field in model.date_fields)
@@ -2145,7 +2169,7 @@ def _apply_entity_merge(
             col(ReconciliationCase.duplicate_id).in_(review_ids),
         )
     ).all()
-    excluded = {"id"} | (QUALITY_FIELDS if kind == EntityType.ORGANIZATION else set())
+    excluded = {"id"} | QUALITY_FIELDS
     writes.update(target, {field: result[field] for field in result.keys() - excluded})
     for duplicate in preview["records"][1:]:
         duplicate_id = duplicate["record"]["id"]
@@ -2561,6 +2585,28 @@ def apply_credit(
     return True
 
 
+def _apply_production_texts(writes: EntityWriter, case: ReconciliationCase, entity: Production) -> None:
+    session = writes.session
+    text_ids: list[uuid.UUID] = [
+        resolve_id(session, EntityType.TEXT, uuid.UUID(str(text_id))) for text_id in case.context.get("text_ids", [])
+    ]
+    for dep in case.context.get("dependencies", []):
+        if dep.get("field") == "text_id":
+            related = session.get(ReconciliationCase, uuid.UUID(dep["case_id"]))
+            if related is None or related.target_id is None:
+                raise ValueError("Approved text case is required")
+            text_ids.append(resolve_id(session, EntityType.TEXT, related.target_id))
+    if not text_ids:
+        return
+    existing = set(session.exec(select(ProductionText.text_id).where(ProductionText.production_id == entity.id)).all())
+    for text_id in dict.fromkeys(text_ids):
+        if text_id not in existing:
+            link = ProductionText(production_id=entity.id, text_id=text_id)
+            session.add(link)
+            writes.record(link, "insert")
+            existing.add(text_id)
+
+
 def _apply_credits(writes: EntityWriter, case: ReconciliationCase, entity: Entity) -> None:
     session = writes.session
     if not isinstance(entity, (Production, Text)):
@@ -2573,6 +2619,8 @@ def _apply_credits(writes: EntityWriter, case: ReconciliationCase, entity: Entit
             raise ValueError("Approved person case is required")
         person_id = resolve_id(session, EntityType.PERSON, person_case.target_id)
         apply_credit(writes, entity, person_id, credit.get("role"), credit.get("character"))
+    if isinstance(entity, Production):
+        _apply_production_texts(writes, case, entity)
 
 
 def _selected_changes(entity: Entity, options: dict, selected: list[str]) -> dict:

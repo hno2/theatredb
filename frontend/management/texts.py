@@ -12,6 +12,7 @@ from backend.models import (
     LineageRelation,
     Person,
     Production,
+    ProductionText,
     ReconciliationCase,
     Text,
     TextContribution,
@@ -25,6 +26,7 @@ from backend.texts import (
     add_lineage,
     add_title,
     labels_for_texts,
+    production_text_ids,
     save_text_credit,
     text_family_view,
 )
@@ -272,7 +274,12 @@ def _credit(session: Session, text: Text, family_ids: set[UUID]) -> None:  # ruf
                 format_func=lambda value: source_labels[value] if value else "Keine Vorlage verknüpfen",
                 key=f"credit_source_{text.id}",
             )
-        productions = session.exec(select(Production).where(col(Production.text_id).in_(family_ids))).all()
+        productions = session.exec(
+            select(Production)
+            .join(ProductionText, col(ProductionText.production_id) == col(Production.id))
+            .where(col(ProductionText.text_id).in_(family_ids))
+            .distinct()
+        ).all()
         choices = {str(production.id): production for production in productions}
         production_labels = {key: production.name for key, production in choices.items()}
         production_id = st.selectbox(
@@ -310,7 +317,7 @@ def _credit(session: Session, text: Text, family_ids: set[UUID]) -> None:  # ruf
                 st.warning("Vorlage nicht verknüpft: Bitte ein Werk auswählen.")
             if not production_id and parsed["adapters"]:
                 st.warning("Fassung nicht gespeichert: Bitte eine Produktion auswählen.")
-            if production is not None and not relink and production.text_id != result.id:
+            if production is not None and not relink and result.id not in production_text_ids(session, production.id):
                 st.warning("Produktion behält ihren bisherigen Text. Zum Umhängen die Bestätigung wählen.")
             session.commit()
             st.success(f"Credit aufgelöst: {result.title} ({', '.join(result.languages) or 'Sprache unbekannt'}).")

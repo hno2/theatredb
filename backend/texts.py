@@ -21,6 +21,7 @@ from backend.models import (
     LineageRelation,
     Person,
     Production,
+    ProductionText,
     ReconciliationCase,
     Text,
     TextContribution,
@@ -224,10 +225,11 @@ def text_family_view(session: Session, text_id: uuid.UUID) -> TextFamilyView:
     labels = _format_labels([texts[item] for item in visible_ids], roots, credits)
     productions: dict[uuid.UUID, list[str]] = {}
     for production_text_id, name in session.exec(
-        select(Production.text_id, Production.name).where(col(Production.text_id).in_(member_ids))
+        select(ProductionText.text_id, Production.name)
+        .join(Production, col(Production.id) == col(ProductionText.production_id))
+        .where(col(ProductionText.text_id).in_(member_ids))
     ):
-        if production_text_id is not None:
-            productions.setdefault(production_text_id, []).append(name)
+        productions.setdefault(production_text_id, []).append(name)
     children: dict[uuid.UUID, list[tuple[uuid.UUID, LineageRelation]]] = {}
     for source, derived, relation in family_edges:
         children.setdefault(source, []).append((derived, relation))
@@ -394,11 +396,12 @@ def _names(session: Session, texts: Iterable[Text], role: str) -> set[str]:
 class CreditPeople:
     """Lazy name lookup for one import or resolution, not a session-wide cache."""
 
-    def __init__(self, session: Session, *, review_nonexact: bool = False) -> None:
+    def __init__(self, session: Session, *, review_nonexact: bool = False, review_similar_titles: bool = True) -> None:
         """Bind the lookup to the caller's session."""
         self._session = session
         self._ids_by_name: dict[str, list[uuid.UUID]] | None = None
         self.review_nonexact = review_nonexact
+        self.review_similar_titles = review_similar_titles
         self.review_cases: list[ReconciliationCase] = []
         self._author_texts: dict[frozenset[uuid.UUID], list[Text]] | None = None
         self._title_keys: dict[uuid.UUID, set[str]] | None = None
@@ -620,7 +623,7 @@ def _match_text(
         return _choose_family_text(session, next(iter(families.values())), matches, payload, people)
     if uncertain:
         return _link_case(session, payload, uncertain, "Title matches, but the complete author set is not identical.")
-    if people.review_nonexact and not matches and source is None:
+    if people.review_nonexact and people.review_similar_titles and not matches and source is None:
         return _similar_title_case(session, payload, author_names, people)
     return None
 
@@ -918,6 +921,40 @@ def resolve_staged_text(
     return result
 
 
+def production_text_ids(session: Session, production_id: uuid.UUID) -> list[uuid.UUID]:
+    """Return text IDs linked to a production."""
+    return list(session.exec(select(ProductionText.text_id).where(ProductionText.production_id == production_id)).all())
+
+
+def link_production_text(
+    session: Session,
+    production_id: uuid.UUID,
+    text_id: uuid.UUID,
+    *,
+    replace_ids: Iterable[uuid.UUID] | None = None,
+    replace_all: bool = False,
+    actor_id: str | None = None,
+) -> bool:
+    """Link text_id to production_id, optionally replacing previous links; return whether links changed."""
+    existing = list(session.exec(select(ProductionText).where(ProductionText.production_id == production_id)).all())
+    changed = False
+    to_remove = set(replace_ids) if replace_ids is not None else set()
+    for row in existing:
+        if row.text_id != text_id and (replace_all or row.text_id in to_remove):
+            if actor_id is not None:
+                audit_event(session, row, "delete", actor_id)
+            session.delete(row)
+            changed = True
+    if not any(row.text_id == text_id for row in existing):
+        link = ProductionText(production_id=production_id, text_id=text_id)
+        session.add(link)
+        session.flush()
+        if actor_id is not None:
+            audit_event(session, link, "insert", actor_id)
+        changed = True
+    return changed
+
+
 def _save_credit_review_case(
     session: Session,
     result: ReconciliationCase,
@@ -941,7 +978,7 @@ def _save_credit_review_case(
             production_ids.append(str(context["production_id"]))
         context["production_ids"] = list(dict.fromkeys([*production_ids, production_id]))
         text_ids = dict(context.get("production_text_ids", {}))
-        text_ids.setdefault(production_id, str(production.text_id) if production.text_id else None)
+        text_ids.setdefault(production_id, sorted(str(tid) for tid in production_text_ids(session, production.id)))
         context["production_text_ids"] = text_ids
         adapters = dict(context.get("production_adapter_names", {}))
         adapters[production_id] = list(dict.fromkeys([*adapters.get(production_id, []), *parsed["adapters"]]))
@@ -972,6 +1009,8 @@ def _apply_text_credit(
     production_id: str | None,
     relink: bool,
     actor_id: str | None,
+    *,
+    replaced_text_id: uuid.UUID | None = None,
 ) -> Text:
     if source_id:
         roots = family_roots(session, result.id)
@@ -985,8 +1024,13 @@ def _apply_text_credit(
         people = CreditPeople(session)
         people.add_credits(production, parsed["adapters"], "adapter", actor_id)
         if relink:
-            production.text_id = result.id
-            session.add(production)
+            link_production_text(
+                session,
+                production.id,
+                result.id,
+                replace_ids={replaced_text_id} if replaced_text_id is not None else None,
+                actor_id=actor_id,
+            )
     return result
 
 
@@ -1022,7 +1066,9 @@ def save_text_credit(
         return _save_credit_review_case(
             session, result, text.id, credit, parsed, language, source_id, production_id, relink
         )
-    return _apply_text_credit(session, result, parsed, source_id, production_id, relink, actor_id)
+    return _apply_text_credit(
+        session, result, parsed, source_id, production_id, relink, actor_id, replaced_text_id=text.id
+    )
 
 
 TEXT_METADATA_FIELDS = (
@@ -1213,16 +1259,24 @@ def _apply_text_link(session: Session, case: ReconciliationCase, text: Text, act
         if production is None:
             raise ValueError("Production no longer exists")
         expected = case.context.get("production_text_ids", {}).get(str(production.id))
-        allowed = {None, text.id} if expected is None else {uuid.UUID(expected), text.id}
-        if production.text_id not in allowed:
+        expected_set = (
+            set()
+            if expected is None
+            else ({uuid.UUID(expected)} if isinstance(expected, str) else {uuid.UUID(item) for item in expected})
+        )
+        current_set = set(production_text_ids(session, production.id))
+        if current_set - {text.id} != expected_set - {text.id}:
             raise ValueError("Production text changed since proposal")
         credit_inputs = [
             entry for entry in case.context.get("credit_inputs", []) if entry.get("production_id") == str(production.id)
         ]
         if not credit_inputs or credit_inputs[-1].get("relink"):
-            production.text_id = text.id
-            session.add(production)
-            audit_event(session, production, "update", actor_id)
+            replaced = (
+                {uuid.UUID(credit_inputs[-1]["text_id"])}
+                if credit_inputs and credit_inputs[-1].get("text_id")
+                else None
+            )
+            link_production_text(session, production.id, text.id, replace_ids=replaced, actor_id=actor_id)
         people.add_credits(production, adapters.get(str(production.id), []), "adapter", actor_id)
     _apply_reviewed_sources(session, case, text)
     _apply_publisher_observations(session, case, text)

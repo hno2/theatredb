@@ -716,7 +716,7 @@ def test_cast_groups_people_by_task_and_omits_shared_characters(monkeypatch, cha
         {"person": {"id": "simon", "name": "Simon Klug"}, "role_name": "Musik"},
         {"person": {"id": "annabel", "name": "Annabel Lauter"}, "role_name": "Musik"},
     ]
-    production._render_cast([*memberships, memberships[0]], {})
+    production._render_cast([*memberships, memberships[0]], [])
     html = markdown.call_args.args[0]
     assert html.count("<p>") == 2
     assert html.count("<strong>Schauspiel</strong>:") == 1
@@ -734,11 +734,36 @@ def test_production_graph_includes_text_contributor_names(monkeypatch) -> None:
     with Session(engine) as session:
         author = Person(name="Autorin")
         text = Text(title="Vorlage", contributions=[TextContribution(person=author, role="author")])
-        entry = Production(name="Produktion", text=text)
+        entry = Production(name="Produktion", texts=[text])
         session.add(entry)
         session.commit()
         entry_id = str(entry.id)
     monkeypatch.setattr(entity_management, "get_session", lambda: Session(engine))
     graph = entity_management.get_entity_graph(Production, entry_id)
-    assert graph["text"]["contributions"][0]["person"]["name"] == "Autorin"
+    assert graph["texts"][0]["contributions"][0]["person"]["name"] == "Autorin"
+    engine.dispose()
+
+
+def test_production_with_multiple_texts_renders_all_credits(monkeypatch) -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        first_author, second_author = Person(name="Autor Eins"), Person(name="Autor Zwei")
+        first = Text(title="Erster Text", contributions=[TextContribution(person=first_author, role="author")])
+        second = Text(title="Zweiter Text", contributions=[TextContribution(person=second_author, role="author")])
+        entry = Production(name="Doppelabend", texts=[first, second])
+        session.add(entry)
+        session.commit()
+        entry_id = str(entry.id)
+    monkeypatch.setattr(entity_management, "get_session", lambda: Session(engine))
+    graph = entity_management.get_entity_graph(Production, entry_id)
+    assert {text["title"] for text in graph["texts"]} == {"Erster Text", "Zweiter Text"}
+    captions: list[str] = []
+    monkeypatch.setattr(production.st, "caption", lambda text, **_: captions.append(text))
+    monkeypatch.setattr(production, "render_entity_title", lambda *_, **__: None)
+    monkeypatch.setattr(production, "_render_taxonomy", lambda *_: None)
+    production._render_heading(graph, {}, [])
+    joined = "\n".join(captions)
+    assert "Erster Text" in joined and "Autor Eins" in joined
+    assert "Zweiter Text" in joined and "Autor Zwei" in joined
     engine.dispose()

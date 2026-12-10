@@ -51,6 +51,7 @@ from .models import (
     Production,
     ProductionMembership,
     ProductionTag,
+    ProductionText,
     SeasonPerson,
     SeasonProduction,
     Source,
@@ -431,8 +432,8 @@ def get_people_productions(person_ids: list[str], *, focused: bool = False) -> l
         matching = select(ProductionMembership.production_id).where(col(ProductionMembership.person_id).in_(ids))
         if focused:
             matching = matching.union(
-                select(Production.id)
-                .join(TextContribution, col(TextContribution.text_id) == col(Production.text_id))
+                select(ProductionText.production_id)
+                .join(TextContribution, col(TextContribution.text_id) == col(ProductionText.text_id))
                 .where(col(TextContribution.person_id).in_(ids))
             )
         stmt = (
@@ -443,7 +444,7 @@ def get_people_productions(person_ids: list[str], *, focused: bool = False) -> l
                 selectinload(cast(InstrumentedAttribute, Production.memberships)).selectinload(
                     cast(InstrumentedAttribute, ProductionMembership.person)
                 ),
-                selectinload(cast(InstrumentedAttribute, Production.text))
+                selectinload(cast(InstrumentedAttribute, Production.texts))
                 .selectinload(cast(InstrumentedAttribute, Text.contributions))
                 .selectinload(cast(InstrumentedAttribute, TextContribution.person)),
             )
@@ -462,7 +463,7 @@ def get_people_productions(person_ids: list[str], *, focused: bool = False) -> l
                     {**_snapshot(membership), "person": _snapshot(membership.person)}
                     for membership in production.memberships
                 ],
-                "text": _text_snapshot(production.text) if production.text else None,
+                "texts": [_text_snapshot(text) for text in production.texts],
             }
             for production in productions
         ]
@@ -506,7 +507,7 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False, foc
                 productions.selectinload(cast(InstrumentedAttribute, Production.memberships)).joinedload(
                     cast(InstrumentedAttribute, ProductionMembership.person)
                 ),
-                productions.joinedload(cast(InstrumentedAttribute, Production.text))
+                productions.selectinload(cast(InstrumentedAttribute, Production.texts))
                 .selectinload(cast(InstrumentedAttribute, Text.contributions))
                 .joinedload(cast(InstrumentedAttribute, TextContribution.person)),
                 selectinload(cast(InstrumentedAttribute, Organization.memberships)).joinedload(
@@ -561,7 +562,7 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False, foc
                     {**_snapshot(membership), "person": _snapshot(membership.person)}
                     for membership in production.memberships
                 ],
-                "text": _text_snapshot(production.text) if production.text else None,
+                "texts": [_text_snapshot(text) for text in production.texts],
             }
             for production in organization.productions
         ]
@@ -599,9 +600,9 @@ def _catalog_count_columns(
             select(ProductionMembership.person_id, ProductionMembership.production_id)
             .where(col(ProductionMembership.production_id).in_(eligible))
             .union(
-                select(TextContribution.person_id, Production.id)
-                .join(Production, col(Production.text_id) == col(TextContribution.text_id))
-                .where(col(Production.id).in_(eligible))
+                select(TextContribution.person_id, ProductionText.production_id)
+                .join(ProductionText, col(ProductionText.text_id) == col(TextContribution.text_id))
+                .where(col(ProductionText.production_id).in_(eligible))
             )
             .subquery()
         )
@@ -612,8 +613,14 @@ def _catalog_count_columns(
             func.count(col(ProductionMembership.production_id).distinct()),
             true(),
         )
-    owner = col(Production.organization_id) if model is Organization else col(Production.text_id)
-    return owner, func.count(col(Production.id)), production_filter() if focused else true()
+    if model is Text:
+        scope = (
+            col(ProductionText.production_id).in_(select(Production.id).where(production_filter()))
+            if focused
+            else true()
+        )
+        return col(ProductionText.text_id), func.count(col(ProductionText.production_id).distinct()), scope
+    return col(Production.organization_id), func.count(col(Production.id)), production_filter() if focused else true()
 
 
 def catalog_theatre_locations(
@@ -815,14 +822,14 @@ def build_text_lineage_index(*, focused: bool = False) -> TextLineageIndex:
             )
         edges = list(session.exec(edge_stmt).all())
 
-        count_stmt = select(col(Production.text_id), func.count(col(Production.id))).where(
-            col(Production.text_id).is_not(None)
-        )
+        count_stmt = select(col(ProductionText.text_id), func.count(col(ProductionText.production_id).distinct()))
         if focused:
-            count_stmt = count_stmt.where(production_filter())
+            count_stmt = count_stmt.where(
+                col(ProductionText.production_id).in_(select(Production.id).where(production_filter()))
+            )
         direct_counts = {
             text_id: count
-            for text_id, count in session.exec(count_stmt.group_by(col(Production.text_id)))
+            for text_id, count in session.exec(count_stmt.group_by(col(ProductionText.text_id)))
             if text_id is not None
         }
 
@@ -918,9 +925,9 @@ def _unfiltered_zero_prod_roots(
     if limit <= 0:
         return []
     is_derived = exists(select(1).where(col(TextLineage.derived_text_id) == col(Text.id)))
-    prod_where = [col(Production.text_id) == col(Text.id)]
+    prod_where = [col(ProductionText.text_id) == col(Text.id)]
     if focused:
-        prod_where.append(production_filter())
+        prod_where.append(col(ProductionText.production_id).in_(select(Production.id).where(production_filter())))
     has_direct_prod = exists(select(1).where(*prod_where))
 
     stmt = select(Text.id).where(~is_derived, ~has_direct_prod)
@@ -1378,8 +1385,13 @@ def create_entity[ModelT: SQLModel](
         The created (or existing) entity instance.
     """
     with get_session() as session:
-        if model_cls is Organization and QUALITY_FIELDS.intersection(payload):
-            raise ValueError("Organization assessments must use apply_quality_action")
+        if QUALITY_FIELDS.intersection(payload):
+            message = (
+                "Organization assessments must use apply_quality_action"
+                if model_cls is Organization
+                else "Data quality fields must use a quality action"
+            )
+            raise ValueError(message)
         if model_cls is OrganizationSeasonCheck:
             raise ValueError("Season checks must use apply_quality_action")
         if get_if_exists:
@@ -1469,8 +1481,13 @@ def update_entity[ModelT: SQLModel](
 def _update_entity[ModelT: SQLModel](
     session: Session, model_cls: type[ModelT], entity_id: str, payload: dict[str, Any], actor_id: str | None
 ) -> ModelT:
-    if model_cls is Organization and QUALITY_FIELDS.intersection(payload):
-        raise ValueError("Organization assessments must use apply_quality_action")
+    if QUALITY_FIELDS.intersection(payload):
+        message = (
+            "Organization assessments must use apply_quality_action"
+            if model_cls is Organization
+            else "Data quality fields must use a quality action"
+        )
+        raise ValueError(message)
     if model_cls is OrganizationSeasonCheck:
         raise ValueError("Season checks must use apply_quality_action")
     entity = session.get(model_cls, UUID(entity_id))
@@ -1524,6 +1541,22 @@ def update_entities(
                 patch[field] = list(dict.fromkeys([*(value for value in current if value not in removed), *added]))
             _update_entity(session, model_cls, entity_id, patch, actor_id)
         session.commit()
+
+
+def _delete_production_text_links(session: Session, entity: SQLModel, actor_id: str | None) -> None:
+    if not isinstance(entity, Production | Text):
+        return
+    link_col = ProductionText.production_id if isinstance(entity, Production) else ProductionText.text_id
+    for link in session.exec(select(ProductionText).where(link_col == entity.id)).all():
+        add_scd2_event(
+            session,
+            entity_name="productiontext",
+            entity_id=str(link.id),
+            operation="delete",
+            snapshot=_snapshot(link),
+            actor_id=actor_id,
+        )
+        session.delete(link)
 
 
 def delete_entity[ModelT: SQLModel](
@@ -1580,6 +1613,8 @@ def delete_entity[ModelT: SQLModel](
                     actor_id=actor_id,
                 )
                 session.delete(check)
+
+        _delete_production_text_links(session, entity, actor_id)
 
         add_scd2_event(
             session,

@@ -36,6 +36,7 @@ from backend.ingestion.theapolis_import import (
     ImportRecord,
     accept_records,
     add_credits_batch,
+    add_production_texts_batch,
     merge_scoped_entities,
     migrate_pending_cases,
     normalize_character,
@@ -1454,7 +1455,6 @@ def _import_productions(
             _import_record(
                 {
                     **{field: value for field, value in payload.items() if field != "_theapolis_detail"},
-                    "text_id": str(text_id),
                     **({"organization_id": str(org_ids[org_id])} if org_id else {}),
                 },
                 external_id=production_id,
@@ -1464,11 +1464,10 @@ def _import_productions(
                     **({"theapolis_detail": payload["_theapolis_detail"]} if "_theapolis_detail" in payload else {}),
                 },
             )
-            for (production_id, org_id, source_url, payload, _), text_id, members in zip(
-                batch, text_ids, credits, strict=True
-            )
+            for (production_id, org_id, source_url, payload, _), members in zip(batch, credits, strict=True)
         ],
     )
+    add_production_texts_batch(session, list(zip(production_ids, text_ids, strict=True)), actor_id=ACTOR)
     for kind, identities, changes, members_by_entity in (
         (EntityType.TEXT, text_ids, text_changes, [[credit for _, credit in group] for group in authors]),
         (EntityType.PRODUCTION, production_ids, production_changes, credits),

@@ -16,6 +16,7 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionText,
     ReconciliationCase,
     Text,
     TextContribution,
@@ -35,10 +36,8 @@ def graph(monkeypatch, tmp_path):
         theatre = Organization(name="Theater Beispiel", address_locality="Wien")
         session.add_all([person, first, second, theatre])
         session.commit()
-        production = Production(
-            name="Hamlet", text_id=first.id, organization_id=theatre.id, premiere=dt.datetime(2020, 1, 1)
-        )
-        session.add(production)
+        production = Production(name="Hamlet", organization_id=theatre.id, premiere=dt.datetime(2020, 1, 1))
+        session.add_all([production, ProductionText(production_id=production.id, text_id=first.id)])
         session.commit()
         credit = ProductionMembership(production_id=production.id, person_id=person.id, role_name="director")
         session.add(credit)
@@ -259,13 +258,12 @@ def test_approved_mentions_survive_renamed_merged_targets_and_skip_deletion(grap
         survivor.title = "Ein umbenanntes Werk"
         for title in session.exec(select(TextTitle).where(TextTitle.title == "Hamlet")):
             session.delete(title)
-        staging = session.get(Production, production.id)
-        assert staging is not None
-        staging.text_id = second.id
+        for link in session.exec(select(ProductionText).where(ProductionText.production_id == production.id)):
+            link.text_id = second.id
+            session.add(link)
         session.add_all(
             [
                 survivor,
-                staging,
                 EntityRedirect(
                     entity_type=EntityType.TEXT,
                     old_id=first.id,
@@ -280,10 +278,8 @@ def test_approved_mentions_survive_renamed_merged_targets_and_skip_deletion(grap
     assert 'data-mention="0"' in html
     assert previews[0]["id"] == str(second.id) and previews[0]["name"] == "Ein umbenanntes Werk"
     with Session(engine) as session:
-        staging = session.get(Production, production.id)
-        assert staging is not None
-        staging.text_id = None
-        session.add(staging)
+        for link in session.exec(select(ProductionText).where(ProductionText.production_id == production.id)):
+            session.delete(link)
         for title in session.exec(select(TextTitle).where(TextTitle.text_id == second.id)):
             session.delete(title)
         session.delete(session.get(Text, second.id))

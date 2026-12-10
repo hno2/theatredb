@@ -11,7 +11,13 @@ from sqlalchemy.orm import Mapped
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
-from backend.models import Person, Production, ProductionMembership, TextContribution, normalize_person_name
+from backend.models import (
+    Person,
+    ProductionMembership,
+    ProductionText,
+    TextContribution,
+    normalize_person_name,
+)
 from backend.search_normalization import fold_search
 
 _PARSER = Parser()
@@ -93,8 +99,8 @@ def person_production_ids(session: Session, person_id: uuid.UUID) -> set[uuid.UU
     )
     texts = set(
         session.exec(
-            select(Production.id)
-            .join(TextContribution, col(TextContribution.text_id) == col(Production.text_id))
+            select(ProductionText.production_id)
+            .join(TextContribution, col(TextContribution.text_id) == col(ProductionText.text_id))
             .where(TextContribution.person_id == person_id)
         )
     )
@@ -114,8 +120,8 @@ def _initial_person_pairs(
     credits = chain(
         session.exec(select(ProductionMembership.production_id, ProductionMembership.person_id)),
         session.exec(
-            select(Production.id, TextContribution.person_id).join(
-                TextContribution, col(TextContribution.text_id) == col(Production.text_id)
+            select(ProductionText.production_id, TextContribution.person_id).join(
+                TextContribution, col(TextContribution.text_id) == col(ProductionText.text_id)
             )
         ),
     )

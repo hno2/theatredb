@@ -72,7 +72,7 @@ def test_production_table_resolves_foreign_keys_to_names(db) -> None:
     production = Production(
         name="Example Production",
         organization=organization,
-        text=text,
+        texts=[text],
     )
     organization_id = organization.id
     text_id = text.id
@@ -85,15 +85,12 @@ def test_production_table_resolves_foreign_keys_to_names(db) -> None:
     assert not app.exception
     table = app.dataframe[0].value
     assert "organization" in table.columns
-    assert "text" in table.columns
     assert ["Example Theatre"] in table["organization"].values
-    assert ["Example Play"] in table["text"].values
     assert str(organization_id) not in str(table)
     assert str(text_id) not in str(table)
-    assert list(app.dataframe[0].proto.column_order[:4]) == ["name", "premiere", "organization", "text"]
+    assert list(app.dataframe[0].proto.column_order[:3]) == ["name", "premiere", "organization"]
     config = json.loads(app.dataframe[0].proto.columns)
     assert config["organization"]["type_config"]["type"] == "list"
-    assert config["text"]["type_config"]["type"] == "list"
 
 
 def test_search_covers_productions_beyond_first_page(db) -> None:
@@ -879,7 +876,12 @@ def test_production_tabs_and_multiple_selection_roundtrip(db) -> None:
     app = AppTest.from_file(str(PRODUCTION_APP)).run()
     _select_productions(app, [0])
     assert not app.exception
-    assert [tab.label for tab in app.tabs] == ["Edit", "Profil & Inhalt", "Cast & Crew :grey-badge[0]"]
+    assert [tab.label for tab in app.tabs] == [
+        "Edit",
+        "Profil & Inhalt",
+        "Texte :grey-badge[0]",
+        "Cast & Crew :grey-badge[0]",
+    ]
     _select_productions(app, [0, 1])
     assert not app.exception
     assert app.query_params["production"] == ids

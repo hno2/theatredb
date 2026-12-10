@@ -20,6 +20,7 @@ from backend.models import (
     Playlist,
     PlaylistItem,
     Production,
+    ProductionText,
     Text,
     User,
 )
@@ -169,12 +170,12 @@ def status(session: Session, user_id: uuid.UUID, kind: str, target_id: uuid.UUID
     production_visits = 0
     if kind == "text":
         production_visits = session.exec(
-            select(func.count(col(LibraryVisit.id)))
+            select(func.count(col(LibraryVisit.id).distinct()))
             .join(LibraryEntry, col(LibraryEntry.id) == LibraryVisit.entry_id)
-            .join(Production, col(Production.id) == LibraryEntry.production_id)
+            .join(ProductionText, col(ProductionText.production_id) == LibraryEntry.production_id)
             .where(
                 LibraryEntry.user_id == user_id,
-                col(Production.text_id).in_([text.id for text in work_family(session, target_id)]),
+                col(ProductionText.text_id).in_([text.id for text in work_family(session, target_id)]),
             )
         ).one()
     lists = (
@@ -305,7 +306,9 @@ def stagings(
     stmt = (
         select(Production, Organization)
         .outerjoin(Organization, col(Organization.id) == Production.organization_id)
-        .where(col(Production.text_id).in_(family))
+        .where(
+            col(Production.id).in_(select(ProductionText.production_id).where(col(ProductionText.text_id).in_(family)))
+        )
     )
     if focused:
         from backend.focus import production_filter  # ruff: ignore[import-outside-top-level]

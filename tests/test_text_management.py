@@ -14,6 +14,7 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionText,
     ReconciliationCase,
     Text,
     TextContribution,
@@ -84,12 +85,14 @@ def test_cleanup_review_selects_previews_and_saves(db):
     with Session(db) as session:
         session.add_all([root, version, author, translator])
         session.flush()
+        stage = Production(name="Stage")
         session.add_all(
             [
                 TextContribution(text_id=root.id, person_id=author.id, role="author"),
                 TextContribution(text_id=version.id, person_id=author.id, role="author"),
                 TextContribution(text_id=version.id, person_id=translator.id, role="translator"),
-                Production(name="Stage", text_id=version.id),
+                stage,
+                ProductionText(production_id=stage.id, text_id=version.id),
             ]
         )
         session.commit()
@@ -119,7 +122,7 @@ def test_cleanup_review_selects_previews_and_saves(db):
     assert not app.exception
     with Session(db) as session:
         assert session.exec(select(TextLineage)).one().relation == "translation"
-        assert session.exec(select(Production)).one().text_id == version_id
+        assert session.exec(select(ProductionText)).one().text_id == version_id
         credits = session.exec(select(TextContribution).where(TextContribution.text_id == version_id)).all()
         assert [credit.role for credit in credits] == ["translator"]
 
@@ -150,12 +153,14 @@ def test_selected_text_shows_family_and_productions(db):
     with Session(db) as session:
         session.add_all([root, translation])
         session.flush()
+        stage_version = Production(name="Stage version")
         session.add_all(
             [
                 TextLineage(
                     source_text_id=root.id, derived_text_id=translation.id, relation=LineageRelation.TRANSLATION
                 ),
-                Production(name="Stage version", text_id=translation.id),
+                stage_version,
+                ProductionText(production_id=stage_version.id, text_id=translation.id),
             ]
         )
         session.commit()
@@ -250,8 +255,8 @@ def test_switching_productions_preserves_each_text_choice(db):
         translation = Text(title="Translation", languages=["de"])
         session.add_all(
             [
-                Production(name="First", text=original),
-                Production(name="Second", text=translation),
+                Production(name="First", texts=[original]),
+                Production(name="Second", texts=[translation]),
             ]
         )
         session.commit()
@@ -259,20 +264,24 @@ def test_switching_productions_preserves_each_text_choice(db):
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     names = app.dataframe[0].value["name"].tolist()
     app.session_state[key] = {"selection": {"rows": [names.index("First")], "columns": []}}
+    app.query_params["tab"] = "Texte"
     app.run()
-    assert next(widget for widget in app.multiselect if widget.label == "Text").value == ["Original — en"]
+    assert not app.exception
+    assert any("Original — en" in item.value for item in app.markdown)
     app.session_state[key] = {"selection": {"rows": [names.index("Second")], "columns": []}}
+    app.query_params["tab"] = "Texte"
     app.run()
-    assert next(widget for widget in app.multiselect if widget.label == "Text").value == ["Translation — de"]
+    assert not app.exception
+    assert any("Translation — de" in item.value for item in app.markdown)
 
 
 def test_credit_preview_resolves_translation_and_production_fassung(db):
     text = Text(title="Example")
     text_id = text.id
-    production = Production(name="Stage", text_id=text_id)
+    production = Production(name="Stage")
     production_id = production.id
     with Session(db) as session:
-        session.add_all([text, production])
+        session.add_all([text, production, ProductionText(production_id=production_id, text_id=text_id)])
         session.commit()
     app = AppTest.from_file(str(TEXT_APP)).run()
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
@@ -297,8 +306,9 @@ def test_credit_preview_resolves_translation_and_production_fassung(db):
         assert session.exec(select(TextLineage)).one().relation == "translation"
         membership = session.exec(select(ProductionMembership)).one()
         assert (people[membership.person_id], membership.role_name) == ("Carol", "adapter")
-        saved = session.get(Production, production_id)
-        assert saved is not None and saved.text_id == text_id
+        assert session.exec(
+            select(ProductionText.text_id).where(ProductionText.production_id == production_id)
+        ).all() == [text_id]
 
 
 def test_ai_preview_is_opt_in_and_does_not_repeat_requests(db, monkeypatch):
@@ -338,10 +348,10 @@ def test_ai_preview_is_opt_in_and_does_not_repeat_requests(db, monkeypatch):
 @pytest.mark.parametrize(("credit", "adapters"), [("von Alice / Fassung von Carol", ["Carol"]), ("von Alice", [])])
 def test_ambiguous_credit_preserves_production_and_original_input(db, credit, adapters):
     first, second = Text(title="Example"), Text(title="Example")
-    production = Production(name="Stage", text_id=first.id)
+    production = Production(name="Stage")
     first_id, second_id, production_id = first.id, second.id, production.id
     with Session(db) as session:
-        session.add_all([first, second, production])
+        session.add_all([first, second, production, ProductionText(production_id=production_id, text_id=first_id)])
         session.commit()
     app = AppTest.from_file(str(TEXT_APP)).run()
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
@@ -362,15 +372,16 @@ def test_ambiguous_credit_preserves_production_and_original_input(db, credit, ad
         case = session.exec(select(ReconciliationCase)).one()
         assert case.context["production_ids"] == [str(production_id)]
         assert case.context["production_adapter_names"] == {str(production_id): adapters}
-        assert case.context["production_text_ids"] == {str(production_id): str(first_id)}
+        assert case.context["production_text_ids"] == {str(production_id): [str(first_id)]}
         entry = case.context["credit_inputs"][0]
         assert entry["credit"] == credit and entry["parsed"]["authors"] == ["Alice"]
         assert entry["production_id"] == str(production_id)
         assert not session.exec(select(ProductionMembership)).all()
         resolved = resolve_text_case(session, case.id, target_id=second_id, actor_id="test")
         session.commit()
-        saved = session.get(Production, production_id)
-        assert saved is not None and saved.text_id == first_id
+        assert session.exec(
+            select(ProductionText.text_id).where(ProductionText.production_id == production_id)
+        ).all() == [first_id]
         memberships = session.exec(select(ProductionMembership)).all()
         people = {person.id: person.name for person in session.exec(select(Person)).all()}
         assert {people[item.person_id] for item in memberships} == set(adapters)

@@ -46,6 +46,7 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionText,
     ReconciliationCase,
     SeasonProduction,
     Source,
@@ -70,7 +71,7 @@ from backend.reconciliation import (
 )
 from backend.seasons import create_season, save_production
 from backend.taxonomy import VOCABULARY
-from backend.texts import CreditPeople, family_roots, resolve_staged_text
+from backend.texts import CreditPeople, family_roots, link_production_text, resolve_staged_text
 from backend.user_management import get_session
 from backend.writes import EntityWriter, SourceObservation, record_source
 
@@ -288,6 +289,7 @@ def prepare_record(record: dict) -> dict:
         **({"split_author_evidence": split_author_evidence} if split_author_evidence else {}),
         "authors": list(dict.fromkeys(c["name"] for c in credits if c["role"] == "author")),
         "text": _author_text(record.get("text")),
+        "texts": [parsed for raw in record.get("texts") or [] if (parsed := _author_text(raw))],
         "translators": list(dict.fromkeys(c["name"] for c in credits if c["role"] == "translator")),
         "schedule": record.get("schedule"),
         "season_entries": record.get("season_entries", []),
@@ -538,15 +540,47 @@ def _text_label(title: str, authors: list[str]) -> str:
     return f"{title} ({', '.join(authors)})" if authors else title
 
 
-def _text_row(session: Session, production: Production | None, item: dict) -> dict:
-    text_data = item.get("text") or {}
-    incoming_title = text_data.get("title") or item["incoming"]["name"]
-    incoming_authors = list(
-        dict.fromkeys(normalize_person_name(name) for name in (text_data.get("authors") or item["authors"]))
+def _production_texts(session: Session, production: Production | None) -> list[Text]:
+    if production is None:
+        return []
+    return list(
+        session.exec(
+            select(Text)
+            .join(ProductionText, col(ProductionText.text_id) == col(Text.id))
+            .where(ProductionText.production_id == production.id)
+            .order_by(col(Text.title), col(Text.id))
+        ).all()
     )
-    incoming = _text_label(incoming_title, incoming_authors)
-    text = session.get(Text, production.text_id) if production and production.text_id else None
-    if text is None:
+
+
+def _item_texts(item: dict) -> list[dict]:
+    if texts := item.get("texts"):
+        return [dict(entry) for entry in texts]
+    if text := item.get("text"):
+        return [dict(text)]
+    return []
+
+
+def _text_row(session: Session, production: Production | None, item: dict) -> dict:
+    staged_texts = _item_texts(item)
+    incoming_authors: list[str] = []
+    if len(staged_texts) > 1:
+        incoming = "; ".join(
+            _text_label(
+                entry.get("title") or item["incoming"]["name"],
+                list(dict.fromkeys(normalize_person_name(name) for name in (entry.get("authors") or []))),
+            )
+            for entry in staged_texts
+        )
+    else:
+        text_data = staged_texts[0] if staged_texts else {}
+        incoming_title = text_data.get("title") or item["incoming"]["name"]
+        incoming_authors = list(
+            dict.fromkeys(normalize_person_name(name) for name in (text_data.get("authors") or item["authors"]))
+        )
+        incoming = _text_label(incoming_title, incoming_authors)
+    existing_texts = _production_texts(session, production)
+    if not existing_texts:
         return {
             "field": "text",
             "label": "Werk / Autor:in",
@@ -555,9 +589,31 @@ def _text_row(session: Session, production: Production | None, item: dict) -> di
             "result": incoming,
             "status": "new",
         }
+    if len(staged_texts) > 1:
+        existing_labels = [
+            _text_label(text.title, [person.name for person in _text_authors(session, text.id)])
+            for text in existing_texts
+        ]
+        existing = "; ".join(existing_labels)
+        existing_titles = {normalize(text.title) for text in existing_texts}
+        incoming_titles = {normalize(entry.get("title") or item["incoming"]["name"]) for entry in staged_texts}
+        status = "same" if incoming_titles <= existing_titles else "extended"
+        result = existing if status == "same" else "; ".join(dict.fromkeys([*existing_labels, incoming]))
+        return {
+            "field": "text",
+            "label": "Werk / Autor:in",
+            "existing": existing,
+            "incoming": incoming,
+            "result": result,
+            "status": status,
+        }
+    text = existing_texts[0]
     author_people = _text_authors(session, text.id)
     authors = [person.name for person in author_people]
-    existing = _text_label(text.title, authors)
+    existing = "; ".join(
+        _text_label(item_text.title, [person.name for person in _text_authors(session, item_text.id)])
+        for item_text in existing_texts
+    )
     canonical_authors = []
     for name in incoming_authors:
         matches = [person for person in author_people if person_matches(person, name, allow_initials=True)]
@@ -694,16 +750,15 @@ def _resolve_person(
     return person, changed
 
 
-def _apply_text(session: Session, production: Production, item: dict, *, replace: bool = False) -> bool:
-    current = session.get(Text, production.text_id) if production.text_id else None
-    text_data = dict(item.get("text") or {})
-    text_data["authors"] = text_data.get("authors") or item["authors"]
-    text_data["translators"] = list(dict.fromkeys([*text_data.get("translators", []), *item.get("translators", [])]))
-    if current and not replace and not item.get("text") and not text_data["translators"]:
-        return False
-    text_data.setdefault("title", current.title if current and not replace else item["incoming"]["name"])
-    if current and not replace and current.languages:
-        text_data.setdefault("language", current.languages[0])
+def _apply_one_text(
+    session: Session,
+    production: Production,
+    text_data: dict,
+    *,
+    current: Text | None,
+    replace: bool,
+    replace_all: bool,
+) -> bool:
     resolved = resolve_staged_text(session, text_data)
     if isinstance(resolved, ReconciliationCase):
         context = resolved.context or {}
@@ -723,16 +778,54 @@ def _apply_text(session: Session, production: Production, item: dict, *, replace
     if (
         current
         and not replace
-        and not text_data["translators"]
+        and not text_data.get("translators")
         and resolved.id != current.id
         and resolved.id in {root.id for root in family_roots(session, current.id)}
     ):
         return False
-    if production.text_id == resolved.id:
+    return link_production_text(
+        session,
+        production.id,
+        resolved.id,
+        replace_ids={current.id} if current and not replace_all else None,
+        replace_all=replace_all,
+    )
+
+
+def _apply_text(session: Session, production: Production, item: dict, *, replace: bool = False) -> bool:
+    existing_texts = _production_texts(session, production)
+    staged_texts = item.get("texts") or []
+    if len(staged_texts) > 1:
+        changed = False
+        for index, raw in enumerate(staged_texts):
+            text_data = dict(raw)
+            text_data.setdefault("title", item["incoming"]["name"])
+            changed |= _apply_one_text(
+                session,
+                production,
+                text_data,
+                current=None,
+                replace=replace,
+                replace_all=replace and index == 0,
+            )
+        return changed
+    current = existing_texts[0] if existing_texts else None
+    text_data = dict(staged_texts[0] if staged_texts else (item.get("text") or {}))
+    text_data["authors"] = text_data.get("authors") or item["authors"]
+    text_data["translators"] = list(dict.fromkeys([*text_data.get("translators", []), *item.get("translators", [])]))
+    if current and not replace and not item.get("text") and not staged_texts and not text_data["translators"]:
         return False
-    production.text_id = resolved.id
-    session.add(production)
-    return True
+    text_data.setdefault("title", current.title if current and not replace else item["incoming"]["name"])
+    if current and not replace and current.languages:
+        text_data.setdefault("language", current.languages[0])
+    return _apply_one_text(
+        session,
+        production,
+        text_data,
+        current=current,
+        replace=replace,
+        replace_all=replace,
+    )
 
 
 def _apply_programme(
@@ -940,6 +1033,7 @@ def apply_production(
                     else {}
                 ),
                 "text": item.get("text"),
+                **({"texts": item["texts"]} if item.get("texts") else {}),
                 "schedule": item.get("schedule"),
                 "season_entries": item.get("season_entries", []),
             },
@@ -1012,6 +1106,7 @@ def _queue(
             **({"split_author_evidence": item["split_author_evidence"]} if item.get("split_author_evidence") else {}),
             "authors": item["authors"],
             "text": item.get("text"),
+            **({"texts": item["texts"]} if item.get("texts") else {}),
             "translators": item.get("translators", []),
             "external_url": item["record_key"],
             "record_key": item["record_key"],
@@ -1310,6 +1405,7 @@ def _item(case: ReconciliationCase) -> dict:
         ),
         "authors": list(dict.fromkeys(normalize_person_name(name) for name in case.context["authors"])),
         "text": case.context.get("text"),
+        "texts": list(case.context.get("texts") or []),
         "translators": list(dict.fromkeys(normalize_person_name(name) for name in case.context.get("translators", []))),
         "record_key": case.record_key,
         "schedule": case.context.get("schedule"),

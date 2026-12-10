@@ -642,7 +642,7 @@ def test_profile_batches_productions_and_credits_without_recursive_queries(monke
                 organization=theatre,
                 description=f"Beschreibung {index}",
                 suggested_min_age=index % 2,
-                text=Text(title=f"Text {index}", contributions=[TextContribution(person=author, role="author")]),
+                texts=[Text(title=f"Text {index}", contributions=[TextContribution(person=author, role="author")])],
                 memberships=[ProductionMembership(person=person, role_name="director")],
             )
             session.add(entry)
@@ -659,7 +659,7 @@ def test_profile_batches_productions_and_credits_without_recursive_queries(monke
     try:
         data = entity_management.get_organization_profile(theatre_id)
         # Taxonomy and season entries are loaded in batches alongside the base profile.
-        assert len(statements) <= 12, statements
+        assert len(statements) <= 13, statements
         assert len(data["productions"]) == count
         assert data["venues"] == {"Studio": 100}
         assert len(data["sources"]) == 1
@@ -667,7 +667,7 @@ def test_profile_batches_productions_and_credits_without_recursive_queries(monke
         for production in data["productions"]:
             assert production["description"].startswith("Beschreibung")
             assert production["memberships"][0]["person"]["name"].startswith("Person ")
-            assert production["text"]["contributions"][0]["person"]["name"] == "Autorin"
+            assert production["texts"][0]["contributions"][0]["person"]["name"] == "Autorin"
             assert "organization" not in production
             assert "production_memberships" not in production["memberships"][0]["person"]
         assert len(organization.filter_productions(data["productions"], "", "Autorin", [], ())) == count

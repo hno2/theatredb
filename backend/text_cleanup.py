@@ -13,6 +13,7 @@ from backend.models import (
     LineageRelation,
     Person,
     Production,
+    ProductionText,
     ReconciliationCase,
     Source,
     SourceRecord,
@@ -106,10 +107,12 @@ def cleanup_snapshot(session: Session, root_id: uuid.UUID, text_ids: list[uuid.U
             )
     productions: dict[uuid.UUID, list[str]] = {item: [] for item in ids}
     for text_id, name in session.exec(
-        select(Production.text_id, Production.name).where(col(Production.text_id).in_(ids)).order_by(Production.name)
+        select(ProductionText.text_id, Production.name)
+        .join(Production, col(Production.id) == col(ProductionText.production_id))
+        .where(col(ProductionText.text_id).in_(ids))
+        .order_by(Production.name)
     ):
-        if text_id is not None:
-            productions[text_id].append(name)
+        productions[text_id].append(name)
     families, _ = _family_components(session, ids)
     root_family = families[root_id]
     direct_edges: dict[uuid.UUID, list[TextLineage]] = {item: [] for item in text_ids}

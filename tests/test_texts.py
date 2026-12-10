@@ -13,6 +13,7 @@ from backend.models import (
     LineageRelation,
     Person,
     Production,
+    ProductionText,
     ReconciliationCase,
     Source,
     SourceRecord,
@@ -214,7 +215,7 @@ def test_cleanup_links_versions_and_corrects_only_reviewed_credits(session):
     copied = TextContribution(text_id=version.id, person_id=author.id, role="author")
     mislabeled = TextContribution(text_id=version.id, person_id=translator.id, role="author")
     uncertain = TextContribution(text_id=version.id, person_id=other.id, role="author")
-    production = Production(name="Stage", text_id=version.id)
+    production = Production(name="Stage")
     record = SourceRecord(
         source_id=source.id,
         entity_type=EntityType.TEXT,
@@ -222,7 +223,17 @@ def test_cleanup_links_versions_and_corrects_only_reviewed_credits(session):
         record_key="1",
         payload={"authors": ["Shakespeare"], "translators": ["Translator"]},
     )
-    session.add_all([root_credit, copied, mislabeled, uncertain, production, record])
+    session.add_all(
+        [
+            root_credit,
+            copied,
+            mislabeled,
+            uncertain,
+            production,
+            ProductionText(production_id=production.id, text_id=version.id),
+            record,
+        ]
+    )
     session.commit()
     snapshot = cleanup_snapshot(session, root.id, [version.id])
     row = snapshot["rows"][0]
@@ -244,7 +255,9 @@ def test_cleanup_links_versions_and_corrects_only_reviewed_credits(session):
     assert session.get(TextContribution, mislabeled.id).role == "translator"
     assert session.get(TextContribution, uncertain.id).role == "author"
     assert session.get(TextContribution, root_credit.id).role == "author"
-    assert session.get(Production, production.id).text_id == version.id
+    assert session.exec(select(ProductionText.text_id).where(ProductionText.production_id == production.id)).all() == [
+        version.id
+    ]
     assert session.get(SourceRecord, record.id).entity_id == version.id
     assert session.exec(select(TextLineage)).one().relation == LineageRelation.TRANSLATION
 
@@ -356,7 +369,7 @@ def test_family_view_loads_lineage_and_production_data(session):
     source, original, translation, child = [
         Text(title=title) for title in ("Source", "Original", "Translation", "Child")
     ]
-    session.add_all([source, original, translation, child, Production(name="Stage", text=translation)])
+    session.add_all([source, original, translation, child, Production(name="Stage", texts=[translation])])
     session.flush()
     add_lineage(session, source.id, original.id, LineageRelation.BASED_ON)
     add_lineage(session, original.id, translation.id, LineageRelation.TRANSLATION)
@@ -466,7 +479,11 @@ def test_authors_disambiguate_families_or_open_one_review_case(session):
     case.context = {**case.context, "production_id": str(production.id)}
     resolve_text_case(session, case.id, target_id=second.id, actor_id="test")
     session.commit()
-    assert production.text_id == second.id and case.status == "approved"
+    assert (
+        session.exec(select(ProductionText.text_id).where(ProductionText.production_id == production.id)).all()
+        == [second.id]
+        and case.status == "approved"
+    )
     assert resolve_text(session, "Same", []).id == second.id
 
 
@@ -696,7 +713,9 @@ def test_ambiguous_source_review_creates_derived_text_not_source_link(session):
     case.context = {**case.context, "production_id": str(production.id)}
     resolved = resolve_text_case(session, case.id, target_id=sources[1].id, actor_id="test")
     assert resolved.title == "Musical"
-    assert production.text_id == resolved.id
+    assert session.exec(select(ProductionText.text_id).where(ProductionText.production_id == production.id)).all() == [
+        resolved.id
+    ]
     edge = session.exec(select(TextLineage)).one()
     assert (edge.source_text_id, edge.derived_text_id) == (sources[1].id, resolved.id)
 

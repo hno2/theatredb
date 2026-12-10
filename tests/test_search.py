@@ -11,7 +11,7 @@ from sqlmodel import Session, SQLModel, col, create_engine
 from streamlit.testing.v1 import AppTest
 
 from backend.entity_management import catalog_page, entity_page
-from backend.models import Organization, Person, Production, ProductionMembership, Text, TextTitle
+from backend.models import Organization, Person, Production, ProductionMembership, ProductionText, Text, TextTitle
 from backend.reconciliation import discover_duplicates, search_entities
 from backend.search import SearchError, catalog_search_params, parse_search
 from backend.search_normalization import fold_search
@@ -53,7 +53,7 @@ def search_db(request, monkeypatch):
         other = Organization(name="Andere Bühne", address_locality="Berlin")
         work = Text(title="Hamlet", genre="play", languages=["de"])
         author = Person(name="Bertolt Brecht")
-        first = Production(name="Hamlet", organization_id=theatre.id, text_id=work.id)
+        first = Production(name="Hamlet", organization_id=theatre.id)
         second = Production(name="Hamlet", organization_id=other.id)
         third = Production(name="100%_Real", organization_id=theatre.id)
         session.add_all(
@@ -65,6 +65,7 @@ def search_db(request, monkeypatch):
                 first,
                 second,
                 third,
+                ProductionText(production_id=first.id, text_id=work.id),
                 ProductionMembership(production_id=first.id, person_id=author.id),
                 TextTitle(text_id=work.id, title="Prinz von Dänemark"),
             ]

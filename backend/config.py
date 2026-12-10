@@ -13,6 +13,7 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionText,
     Text,
     TextContribution,
     TextLineage,
@@ -256,6 +257,7 @@ FORM_FIELD_KINDS: dict[object, str] = {
 }
 LINK_IDENTITY_FIELDS: dict[type, tuple[str, ...]] = {
     ProductionMembership: ("production_id", "person_id", "role_name", "character_name"),
+    ProductionText: ("production_id", "text_id"),
     TextContribution: ("text_id", "person_id", "role"),
     OrganizationMembership: (
         "organization_id",

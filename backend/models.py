@@ -716,6 +716,25 @@ class SeasonProduction(SQLModel, table=True):
     )
 
 
+class ProductionText(SQLModel, table=True):
+    """Links a production to a text it is derived from."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    production_id: uuid.UUID = Field(
+        sa_column=Column(
+            Uuid(as_uuid=True), ForeignKey("production.id", ondelete="CASCADE"), nullable=False, index=True
+        )
+    )
+    text_id: uuid.UUID = Field(
+        sa_column=Column(Uuid(as_uuid=True), ForeignKey("text.id", ondelete="CASCADE"), nullable=False, index=True)
+    )
+
+    __table_args__ = (
+        UniqueConstraint("production_id", "text_id"),
+        Index("ix_productiontext_text_production", "text_id", "production_id"),
+    )
+
+
 class Text(SourceMixin, DomainModel, table=True):
     """Represents a text, such as a play, that can be used in productions."""
 
@@ -757,7 +776,7 @@ class Text(SourceMixin, DomainModel, table=True):
     description: str | None = None
     description_en: str | None = None
     contributions: list[TextContribution] = Relationship(back_populates="text")
-    productions: list[Production] = Relationship(back_populates="text")
+    productions: list[Production] = Relationship(back_populates="texts", link_model=ProductionText)
     titles: list[TextTitle] = Relationship(back_populates="text")
     # lineage edges where this text is the source / the derivative
     lineages_as_source: list[TextLineage] = Relationship(
@@ -911,8 +930,7 @@ class Production(SourceMixin, DomainModel, table=True):
     memberships: list[ProductionMembership] = Relationship(back_populates="production")
     duration: int | None = None
     suggested_min_age: int | None = None
-    text_id: uuid.UUID | None = Field(default=None, foreign_key="text.id", index=True)
-    text: Text | None = Relationship(back_populates="productions")
+    texts: list[Text] = Relationship(back_populates="productions", link_model=ProductionText)
     url: str | None = None
     tags: list[str] = Field(default_factory=list, sa_column=Column(JSON))
     critics: list[str] = Field(default_factory=list, sa_column=Column(JSON))

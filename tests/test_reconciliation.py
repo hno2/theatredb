@@ -28,6 +28,7 @@ from backend.models import (
     Production,
     ProductionMembership,
     ProductionTag,
+    ProductionText,
     ReconciliationCase,
     Source,
     SourceRecord,
@@ -432,9 +433,10 @@ def test_person_merge_also_merges_matching_author_texts(db, source, merge_path, 
         Text(id=uuid.UUID(int=1), title="helges leben"),
         Text(id=uuid.UUID(int=2), title=title, languages=["de"]),
     )
-    production = save(db, Production(name="Staging", text_id=second.id))[0]
+    production = save(db, Production(name="Staging"))[0]
     save(
         db,
+        ProductionText(production_id=production.id, text_id=second.id),
         TextContribution(text_id=first.id, person_id=author.id, role="author"),
         TextContribution(text_id=second.id, person_id=typo.id, role="Autor"),
         TextContribution(text_id=first.id, person_id=coauthor.id, role="author"),
@@ -462,8 +464,9 @@ def test_person_merge_also_merges_matching_author_texts(db, source, merge_path, 
         survivor = session.exec(select(Text)).one()
         assert survivor.title == title and survivor.languages == ["de"]
         assert resolve_id(session, "text", second.id) == survivor.id
-        staging = session.get(Production, production.id)
-        assert staging is not None and staging.text_id == survivor.id
+        assert session.exec(
+            select(ProductionText.text_id).where(ProductionText.production_id == production.id)
+        ).all() == [survivor.id]
         assert session.exec(select(SourceRecord)).one().entity_id == survivor.id
         assert {(row.person_id, canonical_role(row.role)) for row in session.exec(select(TextContribution))} == {
             (author.id, "author"),
@@ -485,6 +488,7 @@ def test_person_merge_also_merges_matching_author_texts(db, source, merge_path, 
             "texttitle": TextTitle,
             "textcontribution": TextContribution,
             "production": Production,
+            "productiontext": ProductionText,
         }
         for history in session.exec(select(SCD2History).where(SCD2History.is_current)):
             row = session.get(models[history.entity_name], uuid.UUID(history.entity_id))
@@ -568,18 +572,19 @@ def test_text_merge_rewires_productions_and_both_lineage_directions(db) -> None:
     left, right, third, parent = save(
         db, Text(title="Work"), Text(title="Work"), Text(title="Derived"), Text(title="Source")
     )
-    prod = save(db, Production(name="Staging", text_id=right.id))[0]
+    prod = save(db, Production(name="Staging"))[0]
     save(
         db,
+        ProductionText(production_id=prod.id, text_id=right.id),
         TextLineage(source_text_id=right.id, derived_text_id=third.id, relation="adaptation"),
         TextLineage(source_text_id=parent.id, derived_text_id=right.id, relation="translation"),
         TextLineage(source_text_id=left.id, derived_text_id=right.id, relation="adaptation"),
     )
     approve(queue_duplicate("text", left.id, right.id, reason="Manual"))
     with Session(db) as session:
-        current = session.get(Production, prod.id)
-        assert current is not None
-        assert current.text_id == left.id
+        assert session.exec(select(ProductionText.text_id).where(ProductionText.production_id == prod.id)).all() == [
+            left.id
+        ]
         lineages = session.exec(select(TextLineage)).all()
         assert len(lineages) == 2
         assert all(right.id not in {r.source_text_id, r.derived_text_id} for r in lineages)
@@ -844,9 +849,7 @@ def test_bulk_text_cli_is_read_only_until_apply_and_keeps_authors_and_titles(
         SourceRecord(source_id=source.id, entity_type=EntityType.TEXT, entity_id=second.id, record_key="work:second"),
     )
     with Session(db) as session:
-        staged = session.get(Production, production.id)
-        assert staged is not None
-        staged.text_id = second.id
+        session.add(ProductionText(production_id=production.id, text_id=second.id))
         session.commit()
     statements = []
 
@@ -865,9 +868,9 @@ def test_bulk_text_cli_is_read_only_until_apply_and_keeps_authors_and_titles(
     assert db_main(["normalize-texts", "--apply"]) == 0
     assert {**json.loads(capsys.readouterr().out), "applied": False} == report
     with Session(db) as session:
-        staged = session.get(Production, production.id)
-        assert staged is not None
-        target_id = staged.text_id
+        target_id = session.exec(
+            select(ProductionText.text_id).where(ProductionText.production_id == production.id)
+        ).one()
         assert session.get(Text, unrelated.id) is not None
         assert session.get(Text, anonymous.id) is not None
         assert session.exec(select(SourceRecord)).one().entity_id == target_id
@@ -1050,11 +1053,13 @@ def test_org_and_production_merges_rewire_graph(db) -> None:
     )
     prod_left, prod_right = save(
         db,
-        Production(name="Show", organization_id=right.id, text_id=text.id),
-        Production(name="Show", organization_id=right.id, text_id=text.id),
+        Production(name="Show", organization_id=right.id),
+        Production(name="Show", organization_id=right.id),
     )
     save(
         db,
+        ProductionText(production_id=prod_left.id, text_id=text.id),
+        ProductionText(production_id=prod_right.id, text_id=text.id),
         OrganizationMembership(organization_id=right.id, person_id=person.id, role="actor"),
         ProductionMembership(
             production_id=prod_right.id, person_id=person.id, role_name="actor", character_name="King"
@@ -1718,9 +1723,10 @@ def test_people_merge_table_includes_text_credits_without_duplicate_productions(
         Text(title="Text"),
         Organization(name="Theater"),
     )
-    show = save(db, Production(name="Hamlet", organization_id=theatre.id, text_id=text.id))[0]
+    show = save(db, Production(name="Hamlet", organization_id=theatre.id))[0]
     save(
         db,
+        ProductionText(production_id=show.id, text_id=text.id),
         TextContribution(person_id=person.id, text_id=text.id, role="author"),
         TextContribution(person_id=person.id, text_id=text.id, role="adapter"),
         TextContribution(person_id=author.id, text_id=text.id, role="author"),
@@ -1732,9 +1738,10 @@ def test_people_merge_table_includes_text_credits_without_duplicate_productions(
 @pytest.mark.parametrize("limit", [32768, None])
 def test_people_merge_table_limits_queries_and_parameters_for_large_pages(db, limit) -> None:
     first, last, text = save(db, Person(name="First"), Person(name="ZLast"), Text(title="Text"))
-    show = save(db, Production(name="Hamlet", text_id=text.id))[0]
+    show = save(db, Production(name="Hamlet"))[0]
     save(
         db,
+        ProductionText(production_id=show.id, text_id=text.id),
         ProductionMembership(person_id=first.id, production_id=show.id),
         TextContribution(person_id=last.id, text_id=text.id, role="author"),
     )
@@ -2259,8 +2266,9 @@ def test_text_merge_rewires_productions_contributions_lineages_and_sources(db, s
         Person(name="Author"),
         Text(title="Other"),
         Text(title="Source"),
-        Production(name="Show", text_id=texts[1].id),
+        Production(name="Show"),
     )
+    save(db, ProductionText(production_id=production.id, text_id=texts[1].id))
     for text in texts[1:]:
         save(
             db,
@@ -2276,8 +2284,9 @@ def test_text_merge_rewires_productions_contributions_lineages_and_sources(db, s
     preview = preview_entity_merge("text", ids, target_id=texts[0].id)
     merge_entities("text", ids, target_id=texts[0].id, revision=preview["revision"], actor_id="test")
     with Session(db) as session:
-        stored_production = session.get(Production, production.id)
-        assert stored_production is not None and stored_production.text_id == texts[0].id
+        assert session.exec(
+            select(ProductionText.text_id).where(ProductionText.production_id == production.id)
+        ).all() == [texts[0].id]
         assert session.exec(select(TextContribution)).one().text_id == texts[0].id
         lineages = session.exec(select(TextLineage)).all()
         assert len(lineages) == 2
@@ -2375,9 +2384,10 @@ def test_text_review_links_source_productions_instead_of_theapolis_homepage(db) 
         ),
     )
     for path in ["32697-alles", "91945-alles-3", "87921-alles-4", "123-alles"]:
-        (production,) = save(db, Production(name="Alles", text_id=left.id))
+        (production,) = save(db, Production(name="Alles"))
         save(
             db,
+            ProductionText(production_id=production.id, text_id=left.id),
             SourceRecord(
                 source_id=source.id,
                 entity_type=EntityType.PRODUCTION,
@@ -2441,8 +2451,30 @@ def test_text_table_merge_rejects_stale_reference_atomically(db) -> None:
     texts = save(db, Text(title="Same"), Text(title="Same"))
     ids = [text.id for text in texts]
     preview = preview_entity_merge("text", ids)
-    save(db, Production(name="Concurrent", text_id=texts[1].id))
+    (concurrent,) = save(db, Production(name="Concurrent"))
+    save(db, ProductionText(production_id=concurrent.id, text_id=texts[1].id))
     with pytest.raises(ValueError, match="Data changed"):
         merge_entities("text", ids, target_id=preview["target_id"], revision=preview["revision"], actor_id="test")
     assert count(db, Text) == 2
     assert count(db, SCD2History) == 0
+
+
+def test_merges_deduplicate_shared_production_texts(db) -> None:
+    first, second, third = save(db, Text(title="Same"), Text(title="Same"), Text(title="Other"))
+    prod_a, prod_b = save(db, Production(name="Show"), Production(name="Show"))
+    save(
+        db,
+        ProductionText(production_id=prod_a.id, text_id=first.id),
+        ProductionText(production_id=prod_a.id, text_id=second.id),
+        ProductionText(production_id=prod_b.id, text_id=first.id),
+        ProductionText(production_id=prod_b.id, text_id=third.id),
+    )
+    text_preview = preview_entity_merge("text", [first.id, second.id], target_id=first.id)
+    merge_entities(
+        "text", [first.id, second.id], target_id=first.id, revision=text_preview["revision"], actor_id="test"
+    )
+    approve(queue_duplicate("production", prod_a.id, prod_b.id, reason="Manual"))
+    with Session(db) as session:
+        links = session.exec(select(ProductionText).where(ProductionText.production_id == prod_a.id)).all()
+        assert {link.text_id for link in links} == {first.id, third.id}
+        assert len(links) == 2

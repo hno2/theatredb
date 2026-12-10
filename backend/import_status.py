@@ -22,6 +22,7 @@ from backend.models import (
     Organization,
     Production,
     ProductionMembership,
+    ProductionText,
     ReconciliationCase,
     Source,
     SourceRecord,
@@ -104,7 +105,7 @@ def _production_stats(
         "premiere": col(Production.premiere).is_not(None),
         "director": has_role("director"),
         "cast": has_role("actor"),
-        "text": col(Production.text_id).is_not(None),
+        "text": select(ProductionText.id).where(ProductionText.production_id == Production.id).exists(),
     }
     for org_id, total, approved, *fields in session.exec(
         select(

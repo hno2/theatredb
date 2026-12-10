@@ -11,7 +11,16 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col, select
 from sqlmodel.sql.expression import SelectOfScalar
 
-from backend.models import Organization, Person, Production, ProductionMembership, Text, TextContribution, TextTitle
+from backend.models import (
+    Organization,
+    Person,
+    Production,
+    ProductionMembership,
+    ProductionText,
+    Text,
+    TextContribution,
+    TextTitle,
+)
 from backend.search_normalization import configure_search, contains_search, fold_search  # ruff: ignore[unused-import]
 from backend.taxonomy import VOCABULARY, facet_filters
 
@@ -154,7 +163,9 @@ def _production_filter(model: SearchModel, productions: SelectOfScalar) -> Colum
     if model is Organization:
         return col(Organization.id).in_(select(Production.organization_id).where(col(Production.id).in_(productions)))
     if model is Text:
-        return col(Text.id).in_(select(Production.text_id).where(col(Production.id).in_(productions)))
+        return col(Text.id).in_(
+            select(ProductionText.text_id).where(col(ProductionText.production_id).in_(productions))
+        )
     return col(Person.id).in_(
         select(ProductionMembership.person_id).where(col(ProductionMembership.production_id).in_(productions))
     )
@@ -231,9 +242,15 @@ def _text_filter(model: SearchModel, key: str, value: str) -> ColumnElement[bool
     if model is Text:
         return col(Text.id).in_(texts)
     if model is Production:
-        return col(Production.text_id).in_(texts)
+        return col(Production.id).in_(
+            select(ProductionText.production_id).where(col(ProductionText.text_id).in_(texts))
+        )
     if model is Organization:
-        return col(Organization.id).in_(select(Production.organization_id).where(col(Production.text_id).in_(texts)))
+        return col(Organization.id).in_(
+            select(Production.organization_id)
+            .join(ProductionText, col(ProductionText.production_id) == col(Production.id))
+            .where(col(ProductionText.text_id).in_(texts))
+        )
     return col(Person.id).in_(select(TextContribution.person_id).where(col(TextContribution.text_id).in_(texts)))
 
 

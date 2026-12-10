@@ -235,3 +235,34 @@ def test_staging_accepts_legacy_field_names_and_rejects_conflicts() -> None:
     )
     with pytest.raises(ValidationError):
         validate_records([{**record, "suggested_min_age": 6}])
+
+
+def test_orif_roundtrips_multiple_texts_per_production() -> None:
+    double_bill = {
+        **TOSCA,
+        "name": "Doppelabend",
+        "texts": [
+            {
+                "title": "Erstes Stück",
+                "genre": "play",
+                "languages": ["de"],
+                "contributions": [{"role": "author", "person": {"id": "p1", "name": "Autor Eins"}}],
+            },
+            {
+                "title": "Zweites Stück",
+                "genre": "play",
+                "languages": ["fr"],
+                "contributions": [{"role": "author", "person": {"id": "p2", "name": "Autor Zwei"}}],
+            },
+        ],
+    }
+    double_bill.pop("text", None)
+    document = orif_document(THEATRE, [double_bill])
+    exported = document["productions"][0]
+    assert exported["@type"] == "Play"
+    assert [work["name"] for work in exported["isBasedOn"]] == ["Erstes Stück", "Zweites Stück"]
+    assert exported["inLanguage"] == ["de", "fr"]
+    [staged] = validate_records(document)
+    assert staged["text"] is None
+    assert [t["title"] for t in staged["texts"]] == ["Erstes Stück", "Zweites Stück"]
+    assert [t["authors"] for t in staged["texts"]] == [["Autor Eins"], ["Autor Zwei"]]

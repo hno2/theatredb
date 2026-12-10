@@ -22,6 +22,7 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionText,
     ReconciliationCase,
     SeasonProduction,
     Source,
@@ -103,7 +104,23 @@ def test_json_uploads_reuse_greedy_text_titles_with_same_author(db, theatre, tit
         )
     assert len(rows(db, Text)) == 1
     assert len(rows(db, Production)) == 2
-    assert len({row.text_id for row in rows(db, Production)}) == 1
+    assert len({row.text_id for row in rows(db, ProductionText)}) == 1
+
+
+def test_staged_upload_links_multiple_texts_to_one_production(db, theatre) -> None:
+    record = {
+        "title": "Doppelabend",
+        "url": "https://theatre.example/double",
+        "texts": [
+            {"title": "Erstes Stück", "authors": ["Autor Eins"]},
+            {"title": "Zweites Stück", "authors": ["Autor Zwei"]},
+        ],
+    }
+    assert upload(theatre, record)["created"] == ["Doppelabend"]
+    production = rows(db, Production)[0]
+    linked_ids = {row.text_id for row in rows(db, ProductionText, ProductionText.production_id == production.id)}
+    assert {row.title for row in rows(db, Text) if row.id in linked_ids} == {"Erstes Stück", "Zweites Stück"}
+    assert upload(theatre, record)["unchanged"] == ["Doppelabend"]
 
 
 def test_performance_dates_survive_uploads_and_review(db, theatre) -> None:
@@ -359,9 +376,10 @@ def existing_hamlet(db, theatre) -> Production:
     director, author = save(db, Person(name="Director One"), Person(name="William Shakespeare"))
     text = save(db, Text(title="Hamlet"))[0]
     save(db, TextContribution(text_id=text.id, person_id=author.id, role="author"))
-    production = save(db, Production(name="Hamlet", organization_id=theatre.id, tags=["classic"], text_id=text.id))[0]
+    production = save(db, Production(name="Hamlet", organization_id=theatre.id, tags=["classic"]))[0]
     save(
         db,
+        ProductionText(production_id=production.id, text_id=text.id),
         ProductionMembership(production_id=production.id, person_id=director.id, role_name="director"),
         EntitySource(source_id=other.id, entity_type="production", entity_id=production.id, external_url="https://x"),
     )
@@ -455,7 +473,7 @@ def test_application_audits_final_graph_once_and_skips_unchanged_reimport(db, th
     }
     upload(theatre, record)
     production = rows(db, Production)[0]
-    assert production.text_id is not None
+    assert len(rows(db, ProductionText, ProductionText.production_id == production.id)) == 1
     history = rows(db, SCD2History, SCD2History.entity_id == str(production.id))
     assert len(history) == 1
     assert history[0].operation == ("update" if existing else "insert")
@@ -595,7 +613,7 @@ def test_ambiguous_staged_text_waits_for_link_review_with_production_context(db,
 
     assert upload(theatre, HAMLET)["created"] == ["Hamlet"]
     production = rows(db, Production)[0]
-    assert production.text_id is None
+    assert not rows(db, ProductionText, ProductionText.production_id == production.id)
     case = next(row for row in rows(db, ReconciliationCase) if row.operation == "link_text")
     assert case.context["production_id"] == str(production.id)
     assert case.incoming["title"] == "Hamlet"
@@ -622,8 +640,8 @@ def test_author_only_upload_keeps_specific_translation_with_different_production
         )
         assert isinstance(translated, Text)
         translated_id = translated.id
-        production = Production(name="Theatre display title", organization_id=theatre.id, text_id=translated_id)
-        session.add(production)
+        production = Production(name="Theatre display title", organization_id=theatre.id)
+        session.add_all([production, ProductionText(production_id=production.id, text_id=translated_id)])
         session.commit()
         production_id = production.id
     metadata: dict = {
@@ -636,7 +654,9 @@ def test_author_only_upload_keeps_specific_translation_with_different_production
 
     assert upload(theatre, metadata)["merged"] == ["Theatre display title"]
     assert upload(theatre, metadata)["unchanged"] == ["Theatre display title"]
-    assert rows(db, Production, Production.id == production_id)[0].text_id == translated_id
+    assert [row.text_id for row in rows(db, ProductionText, ProductionText.production_id == production_id)] == [
+        translated_id
+    ]
     assert len(rows(db, Text)) == 2
     assert not rows(db, ReconciliationCase)
 
@@ -645,8 +665,8 @@ def test_translator_refinement_without_text_metadata_uses_current_text_title(db,
     with Session(db) as session:
         text = resolve_staged_text(session, {"title": "Play text title", "authors": ["Original Author"]})
         assert isinstance(text, Text)
-        production = Production(name="Theatre display title", organization_id=theatre.id, text_id=text.id)
-        session.add(production)
+        production = Production(name="Theatre display title", organization_id=theatre.id)
+        session.add_all([production, ProductionText(production_id=production.id, text_id=text.id)])
         session.commit()
         production_id = production.id
     metadata = {
@@ -657,11 +677,13 @@ def test_translator_refinement_without_text_metadata_uses_current_text_title(db,
     }
 
     assert upload(theatre, metadata)["merged"] == ["Theatre display title"]
-    translated_id = rows(db, Production, Production.id == production_id)[0].text_id
+    translated_id = rows(db, ProductionText, ProductionText.production_id == production_id)[0].text_id
     assert rows(db, Text, Text.id == translated_id)[0].title == "Play text title"
     assert len(rows(db, Text)) == 2
     assert upload(theatre, metadata)["unchanged"] == ["Theatre display title"]
-    assert rows(db, Production, Production.id == production_id)[0].text_id == translated_id
+    assert [row.text_id for row in rows(db, ProductionText, ProductionText.production_id == production_id)] == [
+        translated_id
+    ]
     assert not rows(db, ReconciliationCase)
 
 

@@ -92,6 +92,7 @@ def test_published_schema_matches_models_and_current_domain_fields(record: dict)
         "title",
         "author",
         "text",
+        "texts",
         "memberships",
         "premiere_year",
         "schedule",

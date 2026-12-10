@@ -38,7 +38,7 @@ pages.
 - Production:
   - `@type` is `Play` for play texts and `CreativeWork` otherwise.
   - `identifier` is the UUID.
-  - The text becomes `isBasedOn`. Opera and musical texts become a
+  - Linked texts become `isBasedOn`. Opera and musical texts become a
     `MusicComposition` with composers and lyricists; text authors are exported
     as lyricists. Other texts become a `Play` or `CreativeWork` with authors and
     translators.
@@ -84,7 +84,8 @@ converted to staged records before validation:
   removing existing ones.
 - Performers from all events and creators become memberships. Organization
   agents are skipped.
-- The first `isBasedOn` or `workPerformed` work becomes `text`.
+- `isBasedOn` or `workPerformed` works become `text` (single) or `texts`
+  (multiple).
 - `genre` and `productionType` become tags; a `GuestPerformance` event adds the
   `Gastspiel` tag.
 

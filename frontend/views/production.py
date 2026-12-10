@@ -52,12 +52,22 @@ def _role_order(role: str) -> tuple[int, str]:
     return {"Text": 0, "Regie": 1, "Schauspiel": 2}.get(role, 3), role.casefold()
 
 
-def _render_cast(memberships: list[dict], text: dict) -> None:
+def _production_texts(data: dict) -> list[dict]:
+    texts = list(data.get("texts") or [])
+    if not texts and (legacy := data.get("text")):
+        texts = [legacy]
+    return texts
+
+
+def _render_cast(memberships: list[dict], texts: list[dict]) -> None:
     people: dict[str, str] = {}
     roles: dict[str, dict[str, dict[str, None]]] = {}
     cast_ids = {credit["person"]["id"] for credit in memberships}
     text_credits = [
-        credit for credit in _named_credits(text.get("contributions") or []) if credit["person"]["id"] in cast_ids
+        credit
+        for text in texts
+        for credit in _named_credits(text.get("contributions") or [])
+        if credit["person"]["id"] in cast_ids
     ]
     for credits, fallback in [(memberships, "Mitwirkung"), (text_credits, "Mitwirkung am Text")]:
         for credit in credits:
@@ -162,12 +172,18 @@ def _render_related_card(title: str, rows: list[dict], context: str | None, foot
             _render_history(title, [(_premiere_year(entry), entry["name"]) for entry in [*rows, current]])
 
 
-def _related_texts(text: dict) -> list[tuple[int | None, str]]:
+def _related_texts(texts: list[dict]) -> list[tuple[int | None, str]]:
+    own_ids = {text["id"] for text in texts if text.get("id")}
     related = {}
-    for direction, endpoint in (("source", "derived_text"), ("derived", "source_text")):
-        for lineage in text.get(f"lineages_as_{direction}") or []:
-            if lineage["relation"] in {"translation", "adaptation"} and (entry := lineage.get(endpoint)):
-                related[entry["id"]] = entry
+    for text in texts:
+        for direction, endpoint in (("source", "derived_text"), ("derived", "source_text")):
+            for lineage in text.get(f"lineages_as_{direction}") or []:
+                if (
+                    lineage["relation"] in {"translation", "adaptation"}
+                    and (entry := lineage.get(endpoint))
+                    and entry["id"] not in own_ids
+                ):
+                    related[entry["id"]] = entry
     rows = []
     for entry in related.values():
         interval = domain_date_interval(entry, "published")
@@ -194,7 +210,7 @@ def _render_related_text_card(rows: list[tuple[int | None, str]]) -> None:
 
 def _render_connections(data: dict) -> None:
     organization = data.get("organization") or {}
-    text = data.get("text") or {}
+    texts = _production_texts(data)
     director_ids = _director_ids(data)
     directed = (
         [entry for entry in get_people_productions(sorted(director_ids)) if _director_ids(entry) & director_ids]
@@ -210,7 +226,7 @@ def _render_connections(data: dict) -> None:
             and person.get("name")
         )
     )
-    same_text = text.get("productions") or []
+    same_text = [entry for text in texts for entry in (text.get("productions") or [])]
     groups = [
         ("Gleiche Textgrundlage", same_text, "city", ""),
         (
@@ -226,7 +242,7 @@ def _render_connections(data: dict) -> None:
         for title, entries, context_field, footer in groups
         if (rows := _related_productions(entries, data["id"]))
     ]
-    related_texts = _related_texts(text)
+    related_texts = _related_texts(texts)
     if not cards and not related_texts:
         return
     st.header("Weitere Produktionen und Texte" if related_texts else "Weitere Produktionen")
@@ -276,8 +292,9 @@ def _render_heading(data: dict, organization: dict, memberships: list[dict]) -> 
         )
         st.markdown(f"<p>{back}</p>", unsafe_allow_html=True)
     render_entity_title(data["name"], "production", data.get("id"))
-    if text := data.get("text"):
-        _render_text_credit(text, data["name"], {credit["person"]["id"] for credit in memberships})
+    cast_ids = {credit["person"]["id"] for credit in memberships}
+    for text in _production_texts(data):
+        _render_text_credit(text, data["name"], cast_ids)
     premiere = premiere_label(data)
     facts = [
         f"Premiere: {premiere}" if premiere != "Nicht hinterlegt" else "",
@@ -325,7 +342,7 @@ def _render_overview(data: dict, memberships: list[dict]) -> None:
             st.subheader("Beschreibung")
             render_description(description, "production", data.get("id"))
     with cast:
-        _render_cast(memberships, data.get("text") or {})
+        _render_cast(memberships, _production_texts(data))
 
 
 def render_production(data: dict) -> None:

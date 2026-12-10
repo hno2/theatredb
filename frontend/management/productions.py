@@ -3,7 +3,7 @@ from uuid import UUID
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend.models import Organization, Person, Production, ProductionMembership, TagStatus, Text
+from backend.models import Organization, Person, Production, ProductionMembership, ProductionText, TagStatus, Text
 from backend.taxonomy import (
     FACETS,
     LAYER_LABELS,
@@ -149,19 +149,28 @@ def main() -> None:
                 "fk_display": "name",
                 "label": "Venue",
             },
-            "text_id": {
-                "kind": "fk_select",
-                "fk_model": Text,
-                "fk_display": "title",
-                "fk_labels": text_labels,
-                "label": "Text",
-                "new_payload_field": "title",
-                "related_people_role": "author",
-                "related_people_label": "Authors (new or existing)",
-            },
+            "texts": {"exclude": True},
             "memberships": {"exclude": True},
         },
         inline_relations=[
+            {
+                "model": ProductionText,
+                "fk_field": "production_id",
+                "title": "Texte",
+                "open": {"page": "management/texts.py", "field": "text_id", "label": "Text öffnen"},
+                "field_overrides": {
+                    "text_id": {
+                        "kind": "fk_select",
+                        "fk_model": Text,
+                        "fk_display": "title",
+                        "fk_labels": text_labels,
+                        "label": "Text",
+                        "new_payload_field": "title",
+                        "related_people_role": "author",
+                        "related_people_label": "Authors (new or existing)",
+                    }
+                },
+            },
             {
                 "model": ProductionMembership,
                 "fk_field": "production_id",
@@ -184,7 +193,7 @@ def main() -> None:
                     },
                     "role_name": {"label": "Role (e.g. director, actor)"},
                 },
-            }
+            },
         ],
     )
 

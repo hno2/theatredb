@@ -29,6 +29,7 @@ from backend.models import (
     Person,
     Production,
     ProductionMembership,
+    ProductionText,
     Source,
     Text,
     TextContribution,
@@ -87,13 +88,12 @@ def catalog_db(monkeypatch, tmp_path):
     theatre = Organization(name="Z Bühne", address_locality="Wien", address_country="Österreich", tags=["Oper"])
     person = Person(name="Z Person")
     text = Text(title="Z Text", genre="play")
-    past = Production(name="Hamlet", premiere="2011-06-01", organization_id=theatre.id, text_id=text.id, tags=["Drama"])
-    next_up = Production(name="Hamlet morgen", premiere="2026-11-21", organization_id=theatre.id, text_id=text.id)
+    past = Production(name="Hamlet", premiere="2011-06-01", organization_id=theatre.id, tags=["Drama"])
+    next_up = Production(name="Hamlet morgen", premiere="2026-11-21", organization_id=theatre.id)
     later = Production(
         name="Hamlet später",
         premiere="2026-11-30",
         organization_id=theatre.id,
-        text_id=text.id,
         tags=["Schauspiel", "Drama", "Bühne"],
     )
     with Session(engine) as session:
@@ -109,6 +109,9 @@ def catalog_db(monkeypatch, tmp_path):
                 past,
                 next_up,
                 later,
+                ProductionText(production_id=past.id, text_id=text.id),
+                ProductionText(production_id=next_up.id, text_id=text.id),
+                ProductionText(production_id=later.id, text_id=text.id),
                 Production(name="Ungefähr", premiere="2027"),
                 Production(name="Ohne Datum"),
                 ProductionMembership(person_id=person.id, production_id=past.id, role_name="director"),
@@ -342,7 +345,8 @@ def test_text_detail_shows_cast_rights_authors_and_unique_theatre_locations(cata
         text.school_amateur_note = "Beim Verlag anfragen."
         text.translations_note_en = "Translation available."
         session.add_all([text, theatre, TextContribution(text_id=text.id, person_id=person.id, role="author")])
-        session.add(Production(name="Undated", text_id=text.id))
+        undated = Production(name="Undated")
+        session.add_all([undated, ProductionText(production_id=undated.id, text_id=text.id)])
         session.commit()
         text_id = str(text.id)
 
@@ -639,6 +643,10 @@ def test_text_catalog_groups_lineage_deduplicates_titles_and_searches_subcard_co
         standalone_zero = Text(title="Zero Play", genre="play", languages=["de"])
         session.add_all([shakespeare, schlegel, mueller, hamlet, tr_same, based, standalone_zero])
         session.flush()
+        p_hamlet = Production(name="Hamlet")
+        p_schlegel_1 = Production(name="Hamlet Schlegel 1")
+        p_schlegel_2 = Production(name="Hamlet Schlegel 2")
+        p_based = Production(name="Hamletmaschine")
         session.add_all(
             [
                 TextContribution(text_id=hamlet.id, person_id=shakespeare.id, role="author"),
@@ -646,10 +654,14 @@ def test_text_catalog_groups_lineage_deduplicates_titles_and_searches_subcard_co
                 TextContribution(text_id=based.id, person_id=mueller.id, role="author"),
                 TextLineage(source_text_id=hamlet.id, derived_text_id=tr_same.id, relation=LineageRelation.TRANSLATION),
                 TextLineage(source_text_id=hamlet.id, derived_text_id=based.id, relation=LineageRelation.BASED_ON),
-                Production(name="Hamlet", text_id=hamlet.id),
-                Production(name="Hamlet Schlegel 1", text_id=tr_same.id),
-                Production(name="Hamlet Schlegel 2", text_id=tr_same.id),
-                Production(name="Hamletmaschine", text_id=based.id),
+                p_hamlet,
+                p_schlegel_1,
+                p_schlegel_2,
+                p_based,
+                ProductionText(production_id=p_hamlet.id, text_id=hamlet.id),
+                ProductionText(production_id=p_schlegel_1.id, text_id=tr_same.id),
+                ProductionText(production_id=p_schlegel_2.id, text_id=tr_same.id),
+                ProductionText(production_id=p_based.id, text_id=based.id),
             ]
         )
         session.commit()
@@ -694,13 +706,17 @@ def test_text_detail_renders_shared_lineage_card_and_sources(catalog_db):
         source = Source(name="Theatertexte", base_url="https://theatertexte.de")
         session.add_all([shakespeare, schlegel, hamlet, tr_same, source])
         session.flush()
+        p_hamlet = Production(name="Hamlet")
+        p_schlegel = Production(name="Hamlet Schlegel")
         session.add_all(
             [
                 TextContribution(text_id=hamlet.id, person_id=shakespeare.id, role="author"),
                 TextContribution(text_id=tr_same.id, person_id=schlegel.id, role="translator"),
                 TextLineage(source_text_id=hamlet.id, derived_text_id=tr_same.id, relation=LineageRelation.TRANSLATION),
-                Production(name="Hamlet", text_id=hamlet.id),
-                Production(name="Hamlet Schlegel", text_id=tr_same.id),
+                p_hamlet,
+                p_schlegel,
+                ProductionText(production_id=p_hamlet.id, text_id=hamlet.id),
+                ProductionText(production_id=p_schlegel.id, text_id=tr_same.id),
                 EntitySource(
                     entity_type=EntityType.TEXT,
                     entity_id=hamlet.id,
@@ -743,6 +759,8 @@ def test_text_search_defaults_to_relevance_prioritizes_main_title_and_highlights
         mueller = Person(name="Heiner Müller")
         session.add_all([hamlet, alpha_prefix, subcard_parent, subcard_child, mueller])
         session.flush()
+        alphas = [Production(name=f"Alpha {i}") for i in range(10)]
+        p_hamlet = Production(name="Hamlet")
         session.add_all(
             [
                 TextContribution(text_id=subcard_child.id, person_id=mueller.id, role="author"),
@@ -752,8 +770,10 @@ def test_text_search_defaults_to_relevance_prioritizes_main_title_and_highlights
                     relation=LineageRelation.BASED_ON,
                 ),
                 # Give Alpha Werk far more productions so production-count sort would put it first.
-                *(Production(name=f"Alpha {i}", text_id=subcard_parent.id) for i in range(10)),
-                Production(name="Hamlet", text_id=hamlet.id),
+                *alphas,
+                p_hamlet,
+                *(ProductionText(production_id=p.id, text_id=subcard_parent.id) for p in alphas),
+                ProductionText(production_id=p_hamlet.id, text_id=hamlet.id),
             ]
         )
         session.commit()
@@ -1273,8 +1293,10 @@ def test_published_card_type_overrides_source_and_is_visible(catalog_db):
         production_id = str(production.id)
         organization_id = str(production.organization_id)
         person_id = str(person.id)
-        assert production.text_id is not None
-        stagings = library.stagings(session, production.text_id)
+        linked_text = session.exec(
+            select(ProductionText.text_id).where(ProductionText.production_id == production.id)
+        ).one()
+        stagings = library.stagings(session, linked_text)
     rows, _ = catalog_page(Production, "", [], limit=12)
     row = next(row for row in rows if row["id"] == production_id)
     assert "Oper & Operette" in row["card_tags"]
