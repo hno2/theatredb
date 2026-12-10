@@ -40,6 +40,22 @@ def test_alembic_cli_discovers_pyproject(monkeypatch) -> None:
     assert Path(ScriptDirectory.from_config(config).dir) == PROJECT_ROOT / "backend" / "migrations"
 
 
+def test_migrate_reports_upgrade_versions(monkeypatch, capsys) -> None:
+    engine = create_engine("sqlite://")
+    config = user_management.alembic_config()
+    scripts = ScriptDirectory.from_config(config)
+    head = scripts.get_current_head()
+    previous = scripts.get_revision(head).down_revision
+    with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+        connection.exec_driver_sql("INSERT INTO alembic_version VALUES (?)", (previous,))
+    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+    monkeypatch.setattr(user_management, "init_db", Mock())
+
+    assert db.main(["migrate"]) == 0
+    assert capsys.readouterr().out == f"Upgraded database from {previous} to {head}.\n"
+
+
 def test_performance_dates_migration_round_trip_sqlite() -> None:
     with create_engine("sqlite://", poolclass=NullPool).begin() as connection:
         config = user_management.alembic_config(connection)
