@@ -9,7 +9,7 @@ from frontend.management.uifactory import render_sqlmodel_crud
 
 
 def _selected(row: dict) -> None:
-    render_authority_panel(EntityType.ORGANIZATION, row)
+    render_authority_panel(EntityType.ORGANIZATION, row, expanded=False)
 
 
 def main() -> None:

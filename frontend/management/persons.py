@@ -22,7 +22,7 @@ def main() -> None:
                 "option_labels": GENDER_LABELS,
             },
         },
-        selected_callback=lambda row: render_authority_panel(EntityType.PERSON, row),
+        selected_callback=lambda row: render_authority_panel(EntityType.PERSON, row, expanded=False),
         inline_relations=[
             {
                 "model": ProductionMembership,

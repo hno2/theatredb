@@ -11,7 +11,7 @@ from backend.language_detection import LanguageSuggestion
 logger = logging.getLogger(__name__)
 
 
-@st.cache_data(max_entries=512, show_spinner="Sprache wird erkannt …")
+@st.cache_data(max_entries=512, show_spinner=False)
 def _request_suggestions(title: str, url: str, token: str) -> list[LanguageSuggestion]:
     response = httpx2.post(
         f"{url.rstrip('/')}/internal/language",

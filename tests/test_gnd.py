@@ -260,6 +260,29 @@ def test_panel_looks_up_both_and_fills_from_both_after_one_click(tmp_path, monke
     engine.dispose()
 
 
+def test_collapsed_panel_does_not_lookup_authorities(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'gnd-lazy.db'}")
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+    calls = []
+    monkeypatch.setattr(gnd, "search", lambda query, kind: calls.append(("gnd", query)))
+    monkeypatch.setattr(wikidata, "search", lambda query, kind: calls.append(("wikidata", query)))
+    with Session(engine) as db:
+        person = Person(name="Unqueried")
+        db.add(person)
+        db.commit()
+        person_id = str(person.id)
+
+    app = AppTest.from_string(
+        "from backend.models import EntityType\n"
+        "from frontend.management.authority import render_authority_panel\n"
+        f"render_authority_panel(EntityType.PERSON, {{'id': '{person_id}'}}, expanded=False)\n"
+    ).run()
+    assert not app.exception
+    assert not calls
+    engine.dispose()
+
+
 @pytest.mark.parametrize(
     ("kind", "model", "field"),
     [

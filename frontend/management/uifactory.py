@@ -982,6 +982,21 @@ def _render_extra_tabs(
                 callback(row)
 
 
+def _relation_counts(parent_id: UUID, relations: list[dict]) -> list[int]:
+    if not relations:
+        return []
+    counts = [
+        select(func.count())
+        .select_from(relation["model"])
+        .where(getattr(relation["model"], relation["fk_field"]) == parent_id)
+        .scalar_subquery()
+        for relation in relations
+    ]
+    with get_session() as session:
+        result = session.exec(select(*counts)).one()
+    return [result] if len(relations) == 1 else list(cast(tuple[int, ...], result))
+
+
 def _render_selected_tabs(
     model_cls: type[SQLModel],
     fields: list[_FieldUI],
@@ -997,14 +1012,9 @@ def _render_selected_tabs(
     labels = [edit_tab_label]
     for label, _, counter in leading_tabs:
         labels.append(f"{label} :grey-badge[{counter(UUID(parent_id))}]" if counter else label)
-    with get_session() as session:
-        for relation in relations:
-            count = session.exec(
-                select(func.count())
-                .select_from(relation["model"])
-                .where(getattr(relation["model"], relation["fk_field"]) == UUID(parent_id))
-            ).one()
-            labels.append(f"{relation['title']} :grey-badge[{count}]")
+    relation_counts = _relation_counts(UUID(parent_id), relations)
+    for relation, count in zip(relations, relation_counts, strict=True):
+        labels.append(f"{relation['title']} :grey-badge[{count}]")
     for label, _, counter in trailing_tabs:
         labels.append(f"{label} :grey-badge[{counter(UUID(parent_id))}]" if counter else label)
     key = f"detail_tabs_{model_cls.__name__}_{parent_id}"
@@ -1360,24 +1370,33 @@ def _render_form_fields(
                 left, right = st.columns([2, 1], vertical_alignment="bottom")
                 with left:
                     values[field.name] = _render_field(field, defaults, form_key=form_key, errors=errors)
-                with right:
-                    items = suggestions(title) if title else []
-                    with st.container(horizontal=True, gap="xxsmall"):
+                with right, st.container(horizontal=True, gap="xxsmall"):
+                    refresh = st.form_submit_button(
+                        ":material/refresh:",
+                        help="Sprachvorschläge aktualisieren",
+                        type="tertiary",
+                        key=f"{form_key}_language_refresh",
+                    )
+                    suggestions_key = f"{form_key}_language_suggestions"
+                    title_key = f"{suggestions_key}_title"
+                    if refresh and title:
+                        with st.spinner("Sprache wird erkannt …", show_time=True):
+                            st.session_state[suggestions_key] = suggestions(title)
+                        st.session_state[title_key] = title
+                    items = (
+                        st.session_state.get(suggestions_key, [])
+                        if st.session_state.get(title_key) == title
+                        else []
+                    )
+                    for item in items:
                         st.form_submit_button(
-                            ":material/refresh:",
-                            help="Sprachvorschläge aktualisieren",
+                            f"{item.language} · {item.score:.0%}",
+                            help=item.label,
                             type="tertiary",
-                            key=f"{form_key}_language_refresh",
+                            key=f"{form_key}_language_{item.label}",
+                            on_click=_choose_language,
+                            args=(form_key, title, item.language),
                         )
-                        for item in items:
-                            st.form_submit_button(
-                                f"{item.language} · {item.score:.0%}",
-                                help=item.label,
-                                type="tertiary",
-                                key=f"{form_key}_language_{item.label}",
-                                on_click=_choose_language,
-                                args=(form_key, title, item.language),
-                            )
                 continue
         values[field.name] = _render_field(field, defaults, form_key=form_key, errors=errors)
     return values

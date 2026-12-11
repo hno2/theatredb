@@ -95,8 +95,10 @@ _render_edit_form(Text, fields, {"id": "123", "title": "Die Räuber", "languages
 """
     ui = AppTest.from_string(script).run()
     assert not ui.exception
-    assert calls == ["Die Räuber"]
+    assert not calls
     ui.text_input(key="edit_text_123_field_subtitle").input("Unsaved")
+    ui.button(key="edit_text_123_language_refresh").click().run()
+    assert calls == ["Die Räuber"]
     next(button for button in ui.button if button.label == "de · 80%").click().run()
     assert not ui.exception
     assert ui.multiselect(key="edit_text_123_field_languages").value == ["de"]
@@ -118,12 +120,13 @@ fields = [_FieldUI("title", "Titel", "text", False), _FieldUI("languages", "Spra
 _render_edit_form(Text, fields, {"id": "123", "title": "Old", "languages": []}, None)
 """
     ui = AppTest.from_string(script).run()
+    ui.button(key="edit_text_123_language_refresh").click().run()
+    assert any(button.label == "de · 80%" for button in ui.button)
     ui.text_input(key="edit_text_123_field_title").input("New")
     next(button for button in ui.button if button.label == "de · 80%").click().run()
     assert not ui.exception
     assert not ui.multiselect(key="edit_text_123_field_languages").value
     ui.multiselect(key="edit_text_123_field_languages").select("fr")
-    next(button for button in ui.button if button.label == "de · 80%").click().run()
     assert ui.multiselect(key="edit_text_123_field_languages").value == ["fr"]
 
 

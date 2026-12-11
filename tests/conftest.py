@@ -17,7 +17,7 @@ def _offline(*_args: object, **_kwargs: object) -> NoReturn:
 
 @pytest.fixture(autouse=True)
 def _no_authority_network(monkeypatch):
-    """Management pages look up GND/Wikidata on selection; tests must never reach them."""
+    """Opened management panels can look up GND/Wikidata; tests must never reach them by accident."""
     monkeypatch.setattr(gnd, "urlopen", _offline)
     monkeypatch.setattr(wikidata, "urlopen", _offline)
     for cached in (

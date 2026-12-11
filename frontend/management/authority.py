@@ -261,9 +261,17 @@ def _show(reports: dict) -> None:
         st.json(reports)
 
 
-def render_authority_panel(kind: EntityType, row: dict) -> None:
+def render_authority_panel(kind: EntityType, row: dict, *, expanded: bool = True) -> None:
     """GND and Wikidata candidates side by side; one confirm click links and fills from both."""
-    with st.expander("Normdaten (GND · Wikidata)", expanded=True), get_session() as session:
+    panel = st.expander(
+        "Normdaten (GND · Wikidata)",
+        expanded=expanded,
+        key=f"authority_panel_{kind}_{row['id']}",
+        on_change="rerun",
+    )
+    if not panel.open:
+        return
+    with panel, get_session() as session:
         entity = session.get(MODELS[kind], UUID(str(row["id"])))
         if entity is None:
             return
