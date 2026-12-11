@@ -7,6 +7,7 @@ from uuid import UUID
 import streamlit as st
 from sqlmodel import Session
 
+from backend import wikidata
 from backend.authority_match import (
     GND,
     MODELS,
@@ -26,6 +27,33 @@ from frontend.management.uifactory import refresh_edit_form
 
 _PROVIDERS = {provider.name: provider for provider in PROVIDERS}
 _DAY = 24 * 3600
+_LANGUAGE_NAMES = {
+    "ar": "Arabic",
+    "bn": "Bengali",
+    "cs": "Czech",
+    "da": "Danish",
+    "de": "German",
+    "el": "Greek",
+    "en": "English",
+    "es": "Spanish",
+    "fa": "Persian",
+    "fi": "Finnish",
+    "fr": "French",
+    "he": "Hebrew",
+    "hu": "Hungarian",
+    "hy": "Armenian",
+    "id": "Indonesian",
+    "it": "Italian",
+    "ja": "Japanese",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "sv": "Swedish",
+    "tr": "Turkish",
+    "uk": "Ukrainian",
+    "zh": "Chinese",
+}
 
 
 @st.cache_data(ttl=_DAY, show_spinner="Normdaten werden gesucht …")
@@ -36,6 +64,11 @@ def _search(provider: str, query: str, kind: EntityType) -> list[dict]:
 @st.cache_data(ttl=_DAY, show_spinner="Normdatensatz wird geladen …")
 def _fetch(provider: str, external_id: str) -> dict:
     return _PROVIDERS[provider].fetch(external_id)
+
+
+@st.cache_data(ttl=_DAY, show_spinner=False)
+def _wikipedia_pages(qid: str) -> dict[str, dict[str, str]]:
+    return wikidata.fetch_wikipedia_pages(qid)
 
 
 @st.cache_data(ttl=_DAY, show_spinner=False)
@@ -87,6 +120,47 @@ def _choose(provider: Provider, hits: list[dict], proposal: Proposal | None, key
     return st.selectbox(provider.name, [*hits, None], format_func=describe, key=f"{key}_hit")
 
 
+def _show_wikipedia_pages(qid: str, key: str) -> None:
+    try:
+        pages = _wikipedia_pages(qid)
+    except (ValueError, wikidata.WikidataError) as exc:
+        st.warning(f"Wikipedia-Seiten nicht ladbar: {exc}")
+        return
+    if not pages:
+        st.caption("Keine verknüpften Wikipedia-Seiten.")
+        return
+
+    st.caption("Wikipedia-Seiten dieses Wikidata-Eintrags")
+    preferred = [language for language in ("de", "en") if language in pages]
+    if preferred:
+        columns = st.columns(len(preferred))
+        for column, language in zip(columns, preferred, strict=True):
+            column.link_button(
+                f"{_LANGUAGE_NAMES[language]}: {pages[language]['title']}",
+                pages[language]["url"],
+                icon=":material/open_in_new:",
+            )
+
+    other_languages = sorted(set(pages) - set(preferred))
+    if other_languages:
+        language = st.selectbox(
+            "Weitere Wikipedia-Sprache",
+            other_languages,
+            format_func=lambda code: f"{_LANGUAGE_NAMES.get(code, code)}: {pages[code]['title']}",
+            key=f"{key}_wikipedia_language",
+        )
+        st.link_button(
+            f"{_LANGUAGE_NAMES.get(language, language)}: {pages[language]['title']}",
+            pages[language]["url"],
+            icon=":material/open_in_new:",
+        )
+
+
+def _show_provider_links(provider: Provider, hit: dict, key: str) -> None:
+    if provider is WIKIDATA:
+        _show_wikipedia_pages(hit["id"], key)
+
+
 def _column(
     session: Session, provider: Provider, kind: EntityType, entity: Person | Text | Organization, hint: str | None
 ) -> dict | None:
@@ -111,6 +185,7 @@ def _column(
         return None
     st.markdown(" · ".join(filter(None, [f"**{hit['label']}**", hit["description"]])))
     st.link_button("Eintrag öffnen", hit["url"], icon=":material/open_in_new:")
+    _show_provider_links(provider, hit, key)
     if linked:
         st.caption("Bereits verknüpft; füllt weiterhin nur leere Felder.")
     elif proposal and proposal.external_id == hit["id"]:

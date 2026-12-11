@@ -10,7 +10,7 @@ from collections.abc import Collection
 from operator import itemgetter
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from sqlmodel import Session, col, select
@@ -164,6 +164,41 @@ def fetch_entity(qid: str) -> dict:
     if entity is None:
         raise WikidataError(f"Wikidata item not found: {qid}")
     return entity
+
+
+def fetch_wikipedia_pages(qid: str) -> dict[str, dict[str, str]]:
+    """Return Wikipedia sitelinks keyed by language code for one validated item."""
+    qid = validate_qid(qid)
+    response = _request_json({"action": "wbgetentities", "ids": qid, "props": "sitelinks/urls"})
+    entity = response.get("entities", {}).get(qid)
+    if not isinstance(entity, dict) or entity.get("id") != qid or "missing" in entity:
+        raise WikidataError(f"Wikidata item not found: {qid}")
+
+    sitelinks = entity.get("sitelinks", {})
+    if not isinstance(sitelinks, dict):
+        return {}
+    pages = {}
+    for site, link in sitelinks.items():
+        if not isinstance(site, str) or not site.endswith("wiki") or not isinstance(link, dict):
+            continue
+        language = site[:-4]
+        title, url = link.get("title"), link.get("url")
+        try:
+            parsed_url = urlsplit(url) if isinstance(url, str) else None
+        except ValueError:
+            continue
+        host = parsed_url.hostname if parsed_url else None
+        if (
+            language
+            and isinstance(title, str)
+            and isinstance(url, str)
+            and parsed_url
+            and parsed_url.scheme == "https"
+            and host
+            and host.endswith(".wikipedia.org")
+        ):
+            pages[language] = {"title": title, "url": url}
+    return pages
 
 
 def search(query: str, kind: EntityType, limit: int = 10) -> list[dict]:

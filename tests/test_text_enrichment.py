@@ -78,6 +78,37 @@ def test_search_returns_unapproved_dictionaries_and_checks_qids(monkeypatch, ses
         wikidata.fetch_entity("https://example.invalid/Q1")
 
 
+def test_fetch_wikipedia_pages_returns_only_valid_wikipedia_sitelinks(monkeypatch):
+    requests = []
+    monkeypatch.setattr(
+        wikidata,
+        "_request_json",
+        lambda params: (
+            requests.append(params)
+            or {
+                "entities": {
+                    "Q41567": {
+                        "id": "Q41567",
+                        "sitelinks": {
+                            "dewiki": {"title": "Hamlet", "url": "https://de.wikipedia.org/wiki/Hamlet"},
+                            "enwiki": {"title": "Hamlet", "url": "https://en.wikipedia.org/wiki/Hamlet"},
+                            "frwiki": {"title": "Hamlet", "url": "http://fr.wikipedia.org/wiki/Hamlet"},
+                            "commonswiki": {"title": "Hamlet", "url": "https://commons.wikimedia.org/wiki/Hamlet"},
+                            "itwiki": {"title": "Hamlet", "url": "https://it.wikipedia.org.example.org/wiki/Hamlet"},
+                        },
+                    }
+                }
+            }
+        ),
+    )
+
+    assert wikidata.fetch_wikipedia_pages("Q41567") == {
+        "de": {"title": "Hamlet", "url": "https://de.wikipedia.org/wiki/Hamlet"},
+        "en": {"title": "Hamlet", "url": "https://en.wikipedia.org/wiki/Hamlet"},
+    }
+    assert requests == [{"action": "wbgetentities", "ids": "Q41567", "props": "sitelinks/urls"}]
+
+
 def test_wikidata_timeout_and_http_error_are_explicit(monkeypatch):
     requests = []
     response = io.BytesIO()

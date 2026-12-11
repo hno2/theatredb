@@ -219,6 +219,7 @@ def test_panel_looks_up_both_and_fills_from_both_after_one_click(tmp_path, monke
     monkeypatch.setattr(gnd, "search", lambda query, kind: [_hit("118540238")])
     wikidata_hit = {"id": "Q5879", "label": "Goethe", "description": "", "url": "", "record": GOETHE_WIKIDATA}
     monkeypatch.setattr(wikidata, "search", lambda query, kind: [wikidata_hit])
+    monkeypatch.setattr(wikidata, "fetch_wikipedia_pages", lambda qid: {})
     monkeypatch.setattr(gnd, "fetch_record", RECORDS.__getitem__)
     monkeypatch.setattr(wikidata, "fetch_entity", lambda qid: GOETHE_WIKIDATA)
     with Session(engine) as db:
@@ -256,6 +257,54 @@ def test_panel_looks_up_both_and_fills_from_both_after_one_click(tmp_path, monke
             "118540238",
             "Q5879",
         )
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("kind", "model", "field"),
+    [
+        (EntityType.PERSON, Person, "name"),
+        (EntityType.TEXT, Text, "title"),
+        (EntityType.ORGANIZATION, Organization, "name"),
+    ],
+)
+def test_wikipedia_links_appear_on_each_entity_edit_screen(tmp_path, monkeypatch, kind, model, field):
+    engine = create_engine(f"sqlite:///{tmp_path / f'{kind}.db'}")
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+    monkeypatch.setattr(gnd, "search", lambda query, entity_kind: [])
+    qid = f"Q{700000 + list(EntityType).index(kind)}"
+    record = {"id": qid, "labels": {"de": {"value": "Test"}}, "descriptions": {}, "claims": {}}
+    monkeypatch.setattr(
+        wikidata,
+        "search",
+        lambda query, entity_kind: [
+            {"id": qid, "label": "Test", "description": "", "url": f"https://www.wikidata.org/wiki/{qid}", "record": record}
+        ],
+    )
+    requested = []
+    monkeypatch.setattr(
+        wikidata,
+        "fetch_wikipedia_pages",
+        lambda selected_qid: (
+            requested.append(selected_qid)
+            or {"de": {"title": "Test", "url": "https://de.wikipedia.org/wiki/Test"}}
+        ),
+    )
+    with Session(engine) as db:
+        entity = model(**{field: "Test"})
+        db.add(entity)
+        db.commit()
+        entity_id = str(entity.id)
+
+    app = AppTest.from_string(
+        "from backend.models import EntityType\n"
+        "from frontend.management.authority import render_authority_panel\n"
+        f"render_authority_panel(EntityType.{kind.name}, {{'id': '{entity_id}'}})\n"
+    ).run()
+    assert not app.exception
+    assert requested == [qid]
+    assert any(button.label == "German: Test" for button in app.link_button)
     engine.dispose()
 
 
