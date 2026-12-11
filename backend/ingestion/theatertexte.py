@@ -9,6 +9,7 @@ import gettext
 import json
 import logging
 import re
+import uuid
 from functools import cache
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
@@ -19,17 +20,23 @@ from markdownify import markdownify
 from pydantic import BaseModel, ConfigDict, Field
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 from selectolax.lexbor import LexborNode
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 from tqdm import tqdm
 
 from backend.crawling.http import REDIRECTS, Fetcher, location, parallel
 from backend.date_precision import parse_date
-from backend.ingestion.publishers import PublisherText, ingest_text_metadata, save_publisher_observation
+from backend.ingestion.publishers import (
+    PublisherText,
+    _source_record,
+    ingest_text_metadata,
+    publisher_name,
+    save_publisher_observation,
+)
 from backend.ingestion.scraper_utils import known_person_type
 from backend.ingestion.snapshots import digest, write_json
 from backend.ingestion.staging import HttpURL, NonEmptyText
-from backend.models import EntityType, Organization, ReconciliationCase, Source, Text
-from backend.reconciliation import normalize, propose_record
+from backend.models import EntityType, Organization, ReconciliationCase, Source, SourceRecord, Text
+from backend.reconciliation import normalize, propose_record, queue_duplicate, resolve_id
 from backend.theatertexte_mapping import organization_case, organization_key, organization_mappings
 
 SITE = "https://www.theatertexte.de"
@@ -828,12 +835,101 @@ def _performance_proposals(
     return count
 
 
+def _rowohlt_links(session: Session, works: list[Work]) -> tuple[list[SourceRecord | None], dict[int, set[uuid.UUID]]]:
+    sources = session.exec(select(Source).where(col(Source.name).in_(["Rowohlt", "Rowohlt Theater Verlag"]))).all()
+    links: list[SourceRecord | None] = []
+    blocked: dict[int, set[uuid.UUID]] = {}
+    for index, work in enumerate(works):
+        if not work.publisher_url or publisher_name(work.publisher) != "Rowohlt":
+            links.append(None)
+            continue
+        reference = PublisherText(title=work.text.title, url=work.publisher_url)
+        records = [record for source in sources if (record := _source_record(session, source.id, reference))]
+        targets = {resolve_id(session, EntityType.TEXT, record.entity_id) for record in records}
+        if len(targets) > 1:
+            ordered = sorted(targets)
+            for duplicate in ordered[1:]:
+                queue_duplicate(
+                    EntityType.TEXT,
+                    ordered[0],
+                    duplicate,
+                    reason="Theatertexte: gleicher Rowohlt-Verlagslink",
+                    session=session,
+                )
+            blocked[index] = targets
+        links.append(records[0] if records and index not in blocked else None)
+    return links, blocked
+
+
+def _record_work_publisher(
+    session: Session,
+    source: Source,
+    work: Work,
+    result: Text | ReconciliationCase,
+    linked: SourceRecord | None,
+    publishers: dict[str, Source],
+) -> None:
+    if not work.publisher_url:
+        return
+    name = "Rowohlt" if publisher_name(work.publisher) == "Rowohlt" else work.publisher
+    publisher = publishers.get(name) or session.exec(select(Source).where(Source.name == name)).first()
+    if name == "Rowohlt" and publisher is not None:
+        current = _source_record(session, publisher.id, PublisherText(title=work.text.title, url=work.publisher_url))
+        if current:
+            if linked and resolve_id(session, EntityType.TEXT, linked.entity_id) != resolve_id(
+                session, EntityType.TEXT, current.entity_id
+            ):
+                queue_duplicate(
+                    EntityType.TEXT,
+                    linked.entity_id,
+                    current.entity_id,
+                    reason="Theatertexte: gleicher Rowohlt-Verlagslink",
+                    session=session,
+                )
+                return
+            linked = current
+    own = _source_record(session, source.id, work.text)
+    own_id = resolve_id(session, EntityType.TEXT, own.entity_id) if own else None
+    linked_id = resolve_id(session, EntityType.TEXT, linked.entity_id) if linked else None
+    if own_id and linked_id and own_id != linked_id:
+        queue_duplicate(
+            EntityType.TEXT,
+            own_id,
+            linked_id,
+            reason="Theatertexte: gleicher Rowohlt-Verlagslink",
+            session=session,
+        )
+        return
+    if publisher is None:
+        parts = urlsplit(work.publisher_url)
+        publisher = Source(name=name, base_url=f"{parts.scheme}://{parts.netloc}/")
+        session.add(publisher)
+        session.flush()
+    publishers[name] = publisher
+    observation = {
+        "source_id": str(publisher.id),
+        "title": work.text.title,
+        "url": work.publisher_url,
+        **({"original_title": work.text.original_title} if work.text.original_title else {}),
+    }
+    if isinstance(result, Text):
+        save_publisher_observation(session, result, observation)
+    else:
+        existing = result.context.get("publisher_observations", [])
+        if observation not in existing:
+            result.context = {**result.context, "publisher_observations": [*existing, observation]}
+            session.add(result)
+
+
 def import_works(session: Session, works: list[Work]) -> tuple[int, int]:
     """Import texts through publisher reconciliation and queue performance-history proposals."""
     if not works:
         raise ValueError("No theatertexte work snapshots found")
     works = [reparse_work(work) for work in works]
     observations = [work.text.model_dump(mode="json", exclude_none=True) for work in works]
+    linked_records, blocked = _rowohlt_links(session, works)
+    for index in blocked:
+        observations[index]["review_reason"] = "Rowohlt-Verlagslink verweist auf mehrere Texte; bitte prüfen."
     failed: set[int] = set()
 
     def on_error(index: int, error: ValueError) -> None:
@@ -842,8 +938,15 @@ def import_works(session: Session, works: list[Work]) -> tuple[int, int]:
         LOG.error("Skipping Theatertexte work %r (%s): %s", work.text.title, work.text.url, error)
 
     with tqdm(total=len(works), desc="Theatertexte import", unit="work") as progress:
-        results = ingest_text_metadata(session, "theatertexte.de", observations, progress=progress, on_error=on_error)
-    imported_works = [work for index, work in enumerate(works) if index not in failed]
+        results = ingest_text_metadata(
+            session,
+            "theatertexte.de",
+            observations,
+            progress=progress,
+            on_error=on_error,
+            linked_records=linked_records,
+        )
+    imported_works = [(index, work) for index, work in enumerate(works) if index not in failed]
     source = session.exec(select(Source).where(Source.name == "theatertexte.de")).one()
     mappings = organization_mappings(session, source.id)
     performance_keys = {
@@ -861,35 +964,22 @@ def import_works(session: Session, works: list[Work]) -> tuple[int, int]:
         organizations.setdefault(normalize(organization.name), []).append(organization)
     publishers: dict[str, Source] = {}
     performance_count = 0
-    for work, result in tqdm(
+    for (index, work), result in tqdm(
         zip(imported_works, results, strict=True),
         total=len(results),
         desc="Theatertexte performances",
         unit="work",
     ):
-        if work.publisher_url:
-            publisher = publishers.get(work.publisher)
-            if publisher is None:
-                publisher = session.exec(select(Source).where(Source.name == work.publisher)).first()
-                if publisher is None:
-                    parts = urlsplit(work.publisher_url)
-                    publisher = Source(name=work.publisher, base_url=f"{parts.scheme}://{parts.netloc}/")
-                    session.add(publisher)
-                    session.flush()
-                publishers[work.publisher] = publisher
-            observation = {
-                "source_id": str(publisher.id),
-                "title": work.text.title,
-                "url": work.publisher_url,
-                **({"original_title": work.text.original_title} if work.text.original_title else {}),
+        if index in blocked and isinstance(result, ReconciliationCase):
+            result.context = {
+                **result.context,
+                "candidate_ids": sorted(
+                    set(result.context.get("candidate_ids", [])) | {str(identity) for identity in blocked[index]}
+                ),
             }
-            if isinstance(result, Text):
-                save_publisher_observation(session, result, observation)
-            else:
-                existing = result.context.get("publisher_observations", [])
-                if observation not in existing:
-                    result.context = {**result.context, "publisher_observations": [*existing, observation]}
-                    session.add(result)
+            session.add(result)
+        elif index not in blocked:
+            _record_work_publisher(session, source, work, result, linked_records[index], publishers)
         performance_count += _performance_proposals(
             session, source, work, result, organizations, mappings, performance_keys
         )

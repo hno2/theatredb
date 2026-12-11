@@ -16,7 +16,9 @@ from backend import user_management
 from backend.ingestion import rowohlt
 from backend.ingestion.publishers import ingest_text_metadata
 from backend.models import (
+    EntityType,
     LineageRelation,
+    Person,
     ReconciliationCase,
     SourceRecord,
     Text,
@@ -24,6 +26,7 @@ from backend.models import (
     TextLineage,
     TextTitle,
 )
+from backend.reconciliation import _preview, approve_case_in_session
 from backend.texts import CreditPeople, add_lineage, resolve_text_case
 
 
@@ -92,6 +95,102 @@ def test_metadata_preserves_cast_ranges_keywords_and_raw_observations(session) -
     assert replay.id == imported.id
     assert not session.exec(select(ReconciliationCase)).all()
     assert observation.payload["source_metadata"] == payload
+
+
+def test_import_people_backfills_biography_and_queues_changes(session) -> None:
+    profile = {
+        "id": 42,
+        "seoUrl": "original-author-42",
+        "showDetailPage": True,
+        "givenName": "Original",
+        "surname": "Author",
+        "vitaGerman": "<p>German <em>biography</em>.</p>",
+        "vitaEnglish": "<p>English biography.</p>",
+    }
+    record = rowohlt.normalize_play(play(authors=[profile])).model_dump(mode="json", exclude_none=True)
+    results = ingest_text_metadata(session, "Rowohlt", [record])
+    assert rowohlt.import_people(session, [record], results) == 0
+    person = session.exec(select(Person)).one()
+    assert person.description == "German *biography*."
+    source = session.exec(select(SourceRecord).where(SourceRecord.entity_type == EntityType.PERSON)).one()
+    assert source.external_id == "42"
+    assert source.external_url == "https://www.rowohlt-theaterverlag.de/autor/original-author-42"
+    assert source.payload["source_metadata"]["vitaEnglish"] == "<p>English biography.</p>"
+    assert rowohlt.import_people(session, [record], results) == 0
+
+    profile["vitaGerman"] = "<p>New biography.</p>"
+    changed = rowohlt.normalize_play(play(authors=[profile])).model_dump(mode="json", exclude_none=True)
+    changed_results = ingest_text_metadata(session, "Rowohlt", [changed])
+    assert rowohlt.import_people(session, [changed], changed_results) == 1
+    assert person.description == "German *biography*."
+    case = session.exec(select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.PERSON)).one()
+    assert case.target_id == person.id
+    assert case.incoming["description"] == "New biography."
+    assert rowohlt.import_people(session, [changed], changed_results) == 1
+    assert len(session.exec(select(ReconciliationCase)).all()) == 1
+    preview = _preview(session, case, None)
+    approve_case_in_session(session, case.id, revision=preview["revision"], actor_id="test", fields=["description"])
+    assert person.description == "New biography."
+    assert rowohlt.import_people(session, [changed], changed_results) == 0
+
+
+def test_import_people_never_assigns_shared_names_or_unresolved_texts(session) -> None:
+    def record(play_id, person_id):
+        return rowohlt.normalize_play(
+            play(
+                play_id,
+                title=f"Play {play_id}",
+                authors=[
+                    {
+                        "id": person_id,
+                        "givenName": "Original",
+                        "surname": "Author",
+                        "vitaGerman": f"<p>Bio {person_id}</p>",
+                    }
+                ],
+            )
+        ).model_dump(mode="json", exclude_none=True)
+
+    records = [record(1, 41), record(2, 42)]
+    results = ingest_text_metadata(session, "Rowohlt", records)
+    assert rowohlt.import_people(session, records, results) == 2
+    assert session.exec(select(Person)).one().description is None
+    assert not session.exec(select(SourceRecord).where(SourceRecord.entity_type == EntityType.PERSON)).all()
+    assert (
+        len(session.exec(select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.PERSON)).all())
+        == 2
+    )
+
+
+def test_import_people_queues_biography_for_unresolved_text(session) -> None:
+    session.add_all([Text(title="Sample", genre="play"), Text(title="Sample", genre="play")])
+    session.flush()
+    record = rowohlt.normalize_play(
+        play(authors=[{"id": 42, "givenName": "Original", "surname": "Author", "vitaGerman": "Biography"}])
+    ).model_dump(mode="json", exclude_none=True)
+    results = ingest_text_metadata(session, "Rowohlt", [record])
+    assert isinstance(results[0], ReconciliationCase)
+    assert rowohlt.import_people(session, [record], results) == 1
+    assert not session.exec(select(Person)).all()
+    assert not session.exec(select(SourceRecord).where(SourceRecord.entity_type == EntityType.PERSON)).all()
+
+
+def test_import_people_queues_conflicting_biographies_in_snapshot(session) -> None:
+    records = [
+        rowohlt.normalize_play(
+            play(
+                number,
+                title=f"Play {number}",
+                authors=[{"id": 42, "givenName": "Original", "surname": "Author", "vitaGerman": f"Bio {number}"}],
+            )
+        ).model_dump(mode="json", exclude_none=True)
+        for number in (1, 2)
+    ]
+    results = ingest_text_metadata(session, "Rowohlt", records)
+    assert rowohlt.import_people(session, records, results) == 2
+    assert session.exec(select(Person)).one().description is None
+    cases = session.exec(select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.PERSON))
+    assert {case.incoming["description"] for case in cases} == {"Bio 1", "Bio 2"}
 
 
 def test_bilingual_markdown_descriptions_labels_and_rights_are_persisted(session) -> None:
@@ -561,10 +660,14 @@ def test_cli_import_commits_snapshot_and_validates_before_initializing_db(
     monkeypatch.setattr(user_management, "init_db", lambda: initialized.append(True))
     monkeypatch.setattr(user_management, "_get_engine", session.get_bind)
     snapshot = tmp_path / "plays.json"
-    snapshot.write_text(json.dumps([rowohlt.normalize_play(play()).model_dump(mode="json")]))
+    payload = play(authors=[{"id": 42, "givenName": "Original", "surname": "Author", "vitaGerman": "Biography"}])
+    snapshot.write_text(json.dumps([rowohlt.normalize_play(payload).model_dump(mode="json")]))
     rowohlt.main(["import", "--json", str(snapshot)])
     assert initialized == [True]
-    assert session.exec(select(SourceRecord)).one().external_id == "1"
+    assert (
+        session.exec(select(SourceRecord).where(SourceRecord.entity_type == EntityType.TEXT)).one().external_id == "1"
+    )
+    assert session.exec(select(Person)).one().description == "Biography"
     from backend.models import IngestionRun  # ruff: ignore[import-outside-top-level]
 
     history = session.exec(select(IngestionRun)).one()

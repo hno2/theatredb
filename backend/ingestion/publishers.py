@@ -46,7 +46,12 @@ PUBLISHERS = {
     "Verlag der Autoren": "https://www.verlagderautoren.de/",
     "Deutscher Theaterverlag": "https://www.dtver.de/",
 }
-_PUBLISHER_ALIASES = {"sfischer": "S. Fischer", "vda": "Verlag der Autoren", "dtver": "Deutscher Theaterverlag"}
+_PUBLISHER_ALIASES = {
+    "sfischer": "S. Fischer",
+    "vda": "Verlag der Autoren",
+    "dtver": "Deutscher Theaterverlag",
+    "rowohlttheaterverlag": "Rowohlt",
+}
 _FIELD_ALIASES = {
     "titel": "title",
     "originaltitel": "original_title",
@@ -78,7 +83,8 @@ class PublisherText(StagedText):
     source_metadata: dict = Field(default_factory=dict)
 
 
-def _publisher(name: str) -> str:
+def publisher_name(name: str) -> str | None:
+    """Return a known canonical publisher name, without guessing unknown publishers."""
     key = normalize(name).replace(" ", "")
     for publisher, url in PUBLISHERS.items():
         if key in {
@@ -86,9 +92,14 @@ def _publisher(name: str) -> str:
             normalize(url.split("//")[1].strip("/").removeprefix("www.")).replace(" ", ""),
         }:
             return publisher
-    if key in _PUBLISHER_ALIASES:
-        return _PUBLISHER_ALIASES[key]
-    raise ValueError(f"Unknown publisher: {name}")
+    return _PUBLISHER_ALIASES.get(key)
+
+
+def _publisher(name: str) -> str:
+    publisher = publisher_name(name)
+    if publisher is None:
+        raise ValueError(f"Unknown publisher: {name}")
+    return publisher
 
 
 def normalize_metadata(record: Mapping[str, object]) -> PublisherText:
@@ -247,7 +258,13 @@ def _known_metadata(session: Session, text: Text, payload: dict) -> dict:
 
 
 def _replay(
-    session: Session, source: Source, stored: SourceRecord, metadata: dict, people: CreditPeople
+    session: Session,
+    source: Source,
+    stored: SourceRecord,
+    metadata: dict,
+    people: CreditPeople,
+    *,
+    record_key: str | None = None,
 ) -> Text | ReconciliationCase:
     text = session.get(Text, resolve_id(session, EntityType.TEXT, stored.entity_id))
     if text is None:
@@ -269,7 +286,8 @@ def _replay(
     if metadata.get("adapters") and not stored.payload.get("adapters"):
         conflicts.append("adapters")
     if conflicts:
-        key = "publisher_text:" + stable_digest([str(source.id), stored.record_key, metadata])
+        record_key = record_key or stored.record_key
+        key = "publisher_text:" + stable_digest([str(source.id), record_key, metadata])
         case = session.exec(select(ReconciliationCase).where(ReconciliationCase.key == key)).first()
         if case is None:
             case = ReconciliationCase(
@@ -277,7 +295,7 @@ def _replay(
                 entity_type=EntityType.TEXT,
                 operation="link_text",
                 source_id=source.id,
-                record_key=stored.record_key,
+                record_key=record_key,
                 incoming=metadata,
                 context={"candidate_ids": [str(text.id)], "existing": previous},
                 reason="Publisher metadata changed: " + ", ".join(sorted(set(conflicts))),
@@ -416,7 +434,11 @@ def _theatertexte_review_reason(session: Session, record: PublisherText, people:
 
 
 def _ingest_text_record(
-    session: Session, source: Source, record: PublisherText, people: CreditPeople
+    session: Session,
+    source: Source,
+    record: PublisherText,
+    people: CreditPeople,
+    linked_record: SourceRecord | None = None,
 ) -> Text | ReconciliationCase:
     people.review_cases.clear()
     observation = record.model_dump(mode="json", exclude_none=True)
@@ -434,13 +456,24 @@ def _ingest_text_record(
     if record.review_reason or reason:
         reviewed_record = record if record.review_reason else record.model_copy(update={"review_reason": reason})
         result = _requested_review(session, source, reviewed_record, metadata, stored, people)
-    else:
-        result = (
-            _replay(session, source, stored, metadata, people)
-            if stored is not None
-            else resolve_staged_text(session, metadata, people=people)
+    elif replay := stored or linked_record:
+        result = _replay(
+            session,
+            source,
+            replay,
+            metadata,
+            people,
+            record_key=(record.external_id or canonical_url(record.url)) if stored is None else None,
         )
+    else:
+        result = resolve_staged_text(session, metadata, people=people)
     if isinstance(result, ReconciliationCase):
+        if linked_record is not None:
+            candidate = str(resolve_id(session, EntityType.TEXT, linked_record.entity_id))
+            result.context = {
+                **result.context,
+                "candidate_ids": list(dict.fromkeys([*result.context.get("candidate_ids", []), candidate])),
+            }
         result.source_id = result.source_id or source.id
         observations = result.context.get("publisher_observations", [])
         observation = {"source_id": str(source.id), **observation}
@@ -473,6 +506,16 @@ def _record_savepoint(session: Session) -> SessionTransaction:
     return session.begin_nested()
 
 
+def _linked_records(
+    records: Sequence[PublisherText], links: Sequence[SourceRecord | None] | None
+) -> Sequence[SourceRecord | None]:
+    if links is None:
+        return [None] * len(records)
+    if len(links) != len(records):
+        raise ValueError("Publisher links must match the number of records")
+    return links
+
+
 def ingest_text_metadata(
     session: Session,
     source_name: str,
@@ -480,10 +523,12 @@ def ingest_text_metadata(
     *,
     progress: tqdm | None = None,
     on_error: Callable[[int, ValueError], None] | None = None,
+    linked_records: Sequence[SourceRecord | None] | None = None,
 ) -> list[Text | ReconciliationCase]:
     """Validate all records, then import; on_error reports rolled-back records by input index."""
     publisher = _publisher(source_name)
     validated = [normalize_metadata(record) for record in records]
+    links = _linked_records(validated, linked_records)
     if not validated:
         return []
     source = session.exec(select(Source).where(Source.name == publisher)).first()
@@ -494,10 +539,10 @@ def ingest_text_metadata(
     results = []
     recheck = []
     people = CreditPeople(session, review_nonexact=True, review_similar_titles=publisher != "theatertexte.de")
-    for index, record in enumerate(validated):
+    for index, (record, linked) in enumerate(zip(validated, links, strict=True)):
         try:
             with people.cached_author_texts(), _record_savepoint(session) if on_error is not None else nullcontext():
-                result = _ingest_text_record(session, source, record, people)
+                result = _ingest_text_record(session, source, record, people, linked)
         except ValueError as error:
             if on_error is None:
                 raise

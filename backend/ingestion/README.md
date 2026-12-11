@@ -120,7 +120,10 @@ requires review; no existing canonical values are overwritten automatically.
 Parser fixes apply to new proposals; existing review cases are not rewritten.
 Inferred originals retain the work-page and publisher source links, while source
 record identities stay on the imported version. Rerunning the import fills missing
-original source links. Linked German translations supply the public work-family
+original source links. Explicit Rowohlt publisher links match across import orders;
+conflicting existing links or metadata require review. Older Rowohlt source names
+remain intact. Without a publisher link, normal title and author matching applies.
+Linked German translations supply the public work-family
 heading (most productions first, then title); the original title appears in italics.
 Originals, translations and adaptations remain separate records; titles are not
 translated or matched by language guesses.
@@ -135,6 +138,10 @@ new ones when their organization match changes.
 Rowohlt and DTVer preserve source observations when a field cannot be
 normalized safely. Rights notes describe publisher metadata; they do not grant
 permission to perform a work.
+Rowohlt import also reads German contributor biographies from the retained play
+responses, including older snapshots. It fills empty person descriptions only
+for unambiguous credited matches; conflicting biographies or identities go to
+review. English biographies remain in the source evidence.
 
 ### BNN articles
 

@@ -668,12 +668,16 @@ def queue_duplicate(
     *,
     reason: str,
     actor_id: str | None = None,
+    session: Session | None = None,
 ) -> ReconciliationCase:
     """Submit an existing duplicate pair manually or programmatically for review."""
     kind = _kind(kind)
     if not reason.strip():
         raise ValueError("A review reason is required")
-    with get_session() as session:
+    owns_session = session is None
+    with get_session() if owns_session else nullcontext(session) as session:
+        if session is None:
+            raise TypeError("An active reconciliation session is required")
         target, duplicate = _get(session, kind, target_id), _get(session, kind, duplicate_id)
         if target.id == duplicate.id:
             raise ValueError("Select two different records")
@@ -696,7 +700,10 @@ def queue_duplicate(
             },
         )
         session.add(case)
-        session.commit()
+        if owns_session:
+            session.commit()
+        else:
+            session.flush()
         session.refresh(case)
         return case
 
@@ -2012,11 +2019,7 @@ def merge_entity_fields(kind: EntityType, states: list[dict]) -> tuple[dict, lis
     result = dict(states[0]["record"])
     fields = []
     for field in model.model_fields:
-        if (
-            field == "id"
-            or field in {f"{name}_precision" for name in model.date_fields}
-            or field in QUALITY_FIELDS
-        ):
+        if field == "id" or field in {f"{name}_precision" for name in model.date_fields} or field in QUALITY_FIELDS:
             continue
         values = _merge_options(kind, states, field, is_date=field in model.date_fields)
         if not values:

@@ -9,6 +9,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 
 from backend import user_management
 from backend.ingestion import theatertexte
+from backend.ingestion.publishers import ingest_text_metadata, save_publisher_observation
 from backend.ingestion.staging import StagedText
 from backend.ingestion.theatertexte import import_works, parse_detail, parse_listing, parse_performance
 from backend.models import (
@@ -29,6 +30,7 @@ from backend.models import (
 )
 from backend.reconciliation import _preview, approve_case_in_session
 from backend.taxonomy import sync_vocabulary
+from backend.texts import resolve_text_case
 
 URL = "https://www.theatertexte.de/nav/2/2/3/werk?verlag_id=example&wid=42"
 
@@ -158,6 +160,159 @@ def test_trusted_titles_and_shared_first_names_do_not_queue_reviews() -> None:
         assert {person.name for person in session.exec(select(Person))} == {"Ada One", "Ada Two"}
         assert len(session.exec(select(TextContribution)).all()) == 3
         assert not session.exec(select(ReconciliationCase)).all()
+    engine.dispose()
+
+
+@pytest.mark.parametrize("rowohlt_first", [False, True])
+def test_rowohlt_publisher_link_reuses_text_in_both_import_orders(rowohlt_first) -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    publisher_url = "https://www.rowohlt-theaterverlag.de/theaterstueck/play-123"
+    record = {"title": "Play", "url": publisher_url, "external_id": "123"}
+    work = theatertexte.Work(
+        text={"title": "Play", "authors": ["Ada Author"], "url": URL},
+        publisher="Rowohlt Theater Verlag",
+        publisher_url=publisher_url,
+    )
+    with Session(engine) as session:
+        if rowohlt_first:
+            ingest_text_metadata(session, "Rowohlt", [record])
+        import_works(session, [work])
+        if not rowohlt_first:
+            ingest_text_metadata(session, "Rowohlt", [record])
+        import_works(session, [work])
+        text = session.exec(select(Text)).one()
+        assert session.exec(select(Person)).one().name == "Ada Author"
+        sources = {source.id: source.name for source in session.exec(select(Source))}
+        records = session.exec(select(SourceRecord)).all()
+        assert {sources[row.source_id] for row in records} == {"Rowohlt", "theatertexte.de"}
+        assert all(row.entity_id == text.id for row in records)
+        assert not session.exec(select(ReconciliationCase)).all()
+    engine.dispose()
+
+
+def test_rowohlt_link_conflicting_metadata_requires_review() -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    publisher_url = "https://www.rowohlt-theaterverlag.de/theaterstueck/play-123"
+    with Session(engine) as session:
+        text = ingest_text_metadata(
+            session, "Rowohlt", [{"title": "Original title", "url": publisher_url, "external_id": "123"}]
+        )[0]
+        assert isinstance(text, Text)
+        work = theatertexte.Work(
+            text={"title": "Different title", "url": URL},
+            publisher="Rowohlt Theater Verlag",
+            publisher_url=publisher_url,
+        )
+        import_works(session, [work])
+        case = session.exec(select(ReconciliationCase)).one()
+        assert case.context["candidate_ids"] == [str(text.id)]
+        assert case.record_key == URL
+        assert len(session.exec(select(Text)).all()) == 1
+        resolve_text_case(session, case.id, target_id=text.id, actor_id="test")
+        import_works(session, [work])
+        assert len(session.exec(select(Text)).all()) == 1
+    engine.dispose()
+
+
+def test_existing_rowohlt_and_theatertexte_duplicates_are_queued_not_merged() -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    publisher_url = "https://www.rowohlt-theaterverlag.de/theaterstueck/play-123"
+    with Session(engine) as session:
+        text = ingest_text_metadata(
+            session, "Rowohlt", [{"title": "Rowohlt title", "url": publisher_url, "external_id": "123"}]
+        )[0]
+        assert isinstance(text, Text)
+        work = theatertexte.Work(text={"title": "Other title", "url": URL}, publisher="Rowohlt Theater Verlag")
+        import_works(session, [work])
+        session.commit()
+        work.publisher_url = publisher_url
+        import_works(session, [work])
+        session.rollback()
+        assert not session.exec(select(ReconciliationCase).where(ReconciliationCase.operation == "merge")).all()
+        import_works(session, [work])
+        import_works(session, [work])
+        cases = session.exec(select(ReconciliationCase).where(ReconciliationCase.operation == "merge")).all()
+        assert len(cases) == 1
+        assert len(session.exec(select(Text)).all()) == 2
+        assert text.id in {cases[0].target_id, cases[0].duplicate_id}
+        assert len(session.exec(select(SourceRecord)).all()) == 2
+        preview = _preview(session, cases[0], None)
+        approve_case_in_session(session, cases[0].id, revision=preview["revision"], actor_id="test", fields=[])
+        import_works(session, [work])
+        assert len(session.exec(select(Text)).all()) == 1
+    engine.dispose()
+
+
+def test_conflicting_legacy_rowohlt_links_are_queued_without_creating_a_third_text() -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    publisher_url = "https://www.rowohlt-theaterverlag.de/theaterstueck/play-123"
+    with Session(engine) as session:
+        for name, title in (("Rowohlt", "First title"), ("Rowohlt Theater Verlag", "Second title")):
+            source, text = Source(name=name), Text(title=title)
+            session.add_all([source, text])
+            session.flush()
+            save_publisher_observation(
+                session, text, {"source_id": str(source.id), "title": title, "url": publisher_url}
+            )
+        work = theatertexte.Work(
+            text={"title": "Third title", "url": URL},
+            publisher="Rowohlt Theater Verlag",
+            publisher_url=publisher_url,
+        )
+        import_works(session, [work])
+        assert len(session.exec(select(Text)).all()) == 2
+        cases = session.exec(select(ReconciliationCase)).all()
+        assert {case.operation for case in cases} == {"merge", "link_text"}
+        link = next(case for case in cases if case.operation == "link_text")
+        assert set(link.context["candidate_ids"]) == {str(text.id) for text in session.exec(select(Text))}
+    engine.dispose()
+
+
+def test_same_batch_conflicting_rowohlt_links_are_queued() -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    publisher_url = "https://www.rowohlt-theaterverlag.de/theaterstueck/play-123"
+    works = [
+        theatertexte.Work(
+            text={"title": title, "url": URL.replace("wid=42", f"wid={number}")},
+            publisher="Rowohlt Theater Verlag",
+            publisher_url=publisher_url,
+        )
+        for number, title in ((1, "First title"), (2, "Second title"))
+    ]
+    with Session(engine) as session:
+        import_works(session, works)
+        assert len(session.exec(select(Text)).all()) == 2
+        assert len(session.exec(select(ReconciliationCase).where(ReconciliationCase.operation == "merge")).all()) == 1
+    engine.dispose()
+
+
+def test_legacy_rowohlt_publisher_link_is_reused() -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    publisher_url = "https://www.rowohlt-theaterverlag.de/theaterstueck/play-123"
+    with Session(engine) as session:
+        source, text = Source(name="Rowohlt Theater Verlag"), Text(title="Play")
+        session.add_all([source, text])
+        session.flush()
+        save_publisher_observation(session, text, {"source_id": str(source.id), "title": "Play", "url": publisher_url})
+        work = theatertexte.Work(
+            text={"title": "Play", "authors": ["Ada Author"], "url": URL},
+            publisher="Rowohlt Theater Verlag",
+            publisher_url=publisher_url,
+        )
+        import_works(session, [work])
+        assert session.exec(select(Text)).one().id == text.id
+        assert session.exec(select(Person)).one().name == "Ada Author"
+        assert {source.name for source in session.exec(select(Source))} == {
+            "Rowohlt",
+            "Rowohlt Theater Verlag",
+            "theatertexte.de",
+        }
     engine.dispose()
 
 

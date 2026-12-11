@@ -7,6 +7,8 @@ import asyncio
 import json
 import logging
 import re
+import uuid
+from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -14,11 +16,16 @@ import aiohttp
 from markdownify import markdownify
 from pydantic import BaseModel, Field, StrictInt
 from selectolax.lexbor import LexborHTMLParser
-from sqlmodel import Session
+from sqlmodel import Session, select
 from tqdm import tqdm
 
 from backend.crawling.http import Fetcher
 from backend.ingestion.publishers import PublisherText, ingest_text_metadata
+from backend.models import EntityType, Person, ReconciliationCase, Source, SourceRecord, Text, TextContribution
+from backend.people import person_name_key
+from backend.reconciliation import propose_record, resolve_id
+from backend.texts import CreditPeople, family_roots_many
+from backend.writes import EntityWriter, SourceObservation, record_source
 
 API = "https://website-api.metadaten-holtzbrinckverlage.de/rowohlt-theater/plays"
 WEBSITE = "https://www.rowohlt-theaterverlag.de"
@@ -230,6 +237,139 @@ def parse_detail(payload: dict, identifier: int) -> PublisherText:
     return record
 
 
+def _person_observations(
+    session: Session, records: list[dict], results: list[Text | ReconciliationCase]
+) -> tuple[dict[int, list[tuple[dict, str, set[uuid.UUID]]]], dict[str, set[int]]]:
+    text_ids = {result.id for result in results if isinstance(result, Text)}
+    roots = family_roots_many(session, text_ids)
+    credits: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
+    for text_id, person_id in session.exec(select(TextContribution.text_id, TextContribution.person_id)):
+        credits[text_id].add(person_id)
+
+    profiles: dict[int, list[tuple[dict, str, set[uuid.UUID]]]] = defaultdict(list)
+    name_ids: dict[str, set[int]] = defaultdict(set)
+    for record, result in zip(records, results, strict=True):
+        play = record.get("source_metadata", {}).get("data", {}).get("play", {})
+        linked = (
+            set().union(*(credits[text.id] for text in [result, *roots[result.id]]))
+            if isinstance(result, Text)
+            else set()
+        )
+        for field in ("authors", "translators", "editors"):
+            for profile in play.get(field, []):
+                name = " ".join(part for part in (profile.get("givenName"), profile.get("surname")) if part).strip()
+                identifier = profile.get("id")
+                if type(identifier) is not int or identifier < 1:
+                    if profile.get("vitaGerman") or profile.get("vitaEnglish"):
+                        raise ValueError("Rowohlt person biography has no valid ID")
+                    continue
+                if not name:
+                    raise ValueError("Rowohlt person has no name")
+                name_ids[person_name_key(name)].add(identifier)
+                profiles[identifier].append((profile, name, linked))
+    return profiles, name_ids
+
+
+def _person_target(
+    session: Session,
+    source: Source,
+    identifier: int,
+    observations: list[tuple[dict, str, set[uuid.UUID]]],
+    name_ids: dict[str, set[int]],
+    candidate_ids: set[uuid.UUID],
+) -> Person | None:
+    stored = session.exec(
+        select(SourceRecord).where(
+            SourceRecord.source_id == source.id,
+            SourceRecord.entity_type == EntityType.PERSON,
+            SourceRecord.record_key == f"id:{identifier}",
+        )
+    ).first()
+    person_id = resolve_id(session, EntityType.PERSON, stored.entity_id) if stored else None
+    names = {person_name_key(item[1]) for item in observations}
+    credited_ids = set().union(*(item[2] for item in observations)) & candidate_ids
+    if (
+        person_id is None
+        and len(names) == 1
+        and len(name_ids[next(iter(names))]) == 1
+        and len(candidate_ids) == len(credited_ids) == 1
+    ):
+        person_id = next(iter(credited_ids))
+        other = session.exec(
+            select(SourceRecord).where(
+                SourceRecord.source_id == source.id,
+                SourceRecord.entity_type == EntityType.PERSON,
+                SourceRecord.entity_id == person_id,
+            )
+        ).all()
+        if any(row.external_id and row.external_id != str(identifier) for row in other):
+            person_id = None
+    person = session.get(Person, person_id) if person_id else None
+    if person_id and person is None:
+        raise ValueError("Rowohlt person identity points to a missing person")
+    return person
+
+
+def import_people(session: Session, records: list[dict], results: list[Text | ReconciliationCase]) -> int:
+    """Import credited biographies from retained play responses, or queue uncertain matches."""
+    source = session.exec(select(Source).where(Source.name == "Rowohlt")).one()
+    profiles, name_ids = _person_observations(session, records, results)
+    people = CreditPeople(session)
+    writes = EntityWriter(session, "rowohlt")
+    pending = set()
+    for identifier, observations in profiles.items():
+        descriptions = {
+            description for profile, _, _ in observations if (description := _markdown(profile.get("vitaGerman")))
+        }
+        if not descriptions:
+            continue
+        profile, name, _ = next(item for item in observations if _markdown(item[0].get("vitaGerman")))
+        candidate_ids = set(people.candidate_ids(name))
+        person = _person_target(session, source, identifier, observations, name_ids, candidate_ids)
+
+        slug = profile.get("seoUrl")
+        url = (
+            f"{WEBSITE}/autor/{slug}"
+            if profile.get("showDetailPage") and isinstance(slug, str) and re.fullmatch(rf"[\w-]+-{identifier}", slug)
+            else None
+        )
+        if person:
+            record_source(
+                session,
+                SourceObservation(
+                    kind=EntityType.PERSON,
+                    source_id=source.id,
+                    record_key=f"id:{identifier}",
+                    entity_id=person.id,
+                    external_id=str(identifier),
+                    external_url=url,
+                    payload={"source_metadata": profile},
+                    captured_at=None,
+                ),
+            )
+        for description in sorted(descriptions):
+            if person and len(descriptions) == 1 and not person.description:
+                writes.update(person, {"description": description})
+            elif not person or person.description != description:
+                case = propose_record(
+                    EntityType.PERSON,
+                    {"name": name, "description": description},
+                    source_id=source.id,
+                    external_id=str(identifier),
+                    external_url=url,
+                    context={"candidate_ids": sorted(str(value) for value in candidate_ids)},
+                    reason="Rowohlt: Personenbiografie oder Identität prüfen",
+                    session=session,
+                )
+                if person and case.target_id is None and case.status == "pending":
+                    case.target_id = person.id
+                    session.add(case)
+                if case.status == "pending":
+                    pending.add(case.id)
+    writes.finish()
+    return len(pending)
+
+
 def main(argv: list[str] | None = None) -> None:
     """Download without database writes, or import a validated snapshot in one transaction."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -264,9 +404,10 @@ def main(argv: list[str] | None = None) -> None:
         with Session(_get_engine()) as session:
             with tqdm(total=len(records), desc="Rowohlt import", unit="observation") as progress:
                 results = ingest_text_metadata(session, "Rowohlt", records, progress=progress)
+            person_pending = import_people(session, records, results)
             session.commit()
             pending = sum(getattr(result, "status", None) == "pending" for result in results)
-        print(f"Imported {len(results)} observations; {pending} awaiting review")
+        print(f"Imported {len(results)} observations; {pending} awaiting review; {person_pending} person reviews")
 
 
 if __name__ == "__main__":
