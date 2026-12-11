@@ -760,7 +760,12 @@ def _render_text_lineage(data: dict) -> None:
 
 def render_text_page(data: dict) -> None:
     """Show one text version publicly."""
-    render_entity_title(data["title"], "text", data.get("id"))
+    render_entity_title(
+        data["title"],
+        "text",
+        data.get("id"),
+        quality_verified_at=data.get("quality_verified_at"),
+    )
     if authors := author_links(data):
         st.html(_TEXT_CARD_CSS + f'<div class="text-detail-authors">{" · ".join(authors)}</div>')
     direct_ids = {

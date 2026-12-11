@@ -6,14 +6,22 @@ from unicodedata import normalize
 from urllib.parse import urlencode
 
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
+from backend.data_quality import confirm_entity_quality
 from backend.orif import ORIF_MEDIA_TYPE
 from frontend.auth import principal
 from frontend.i18n import gettext_text as _
 from frontend.views.settings import theatre_filter_link_params
 
 
-def render_entity_title(title: str, kind: str, entity_id: str | None) -> None:
+def render_entity_title(
+    title: str,
+    kind: str,
+    entity_id: str | None,
+    *,
+    quality_verified_at: str | None = None,
+) -> None:
     """Render a profile title with an admin-only edit shortcut."""
     user = principal()
     if not (user and user.is_admin and entity_id):
@@ -22,7 +30,8 @@ def render_entity_title(title: str, kind: str, entity_id: str | None) -> None:
     st.html("""
         <style>
         .st-key-entity-title > div:first-child { flex: 0 1 fit-content; min-width: 0; }
-        .st-key-edit_entity button p {
+        .st-key-edit_entity button p,
+        .st-key-quality_confirm_entity button p {
             position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
             overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
         }
@@ -30,6 +39,23 @@ def render_entity_title(title: str, kind: str, entity_id: str | None) -> None:
     """)
     with st.container(key="entity-title", horizontal=True, vertical_alignment="center", gap="xsmall", wrap=False):
         st.title(title, width="content")
+        if kind in {"production", "text"} and entity_id:
+            label = "Prüfung erneut bestätigen" if quality_verified_at else "Datenqualität bestätigen"
+            help_text = f"Zuletzt bestätigt: {quality_verified_at}" if quality_verified_at else label
+            if st.button(
+                label,
+                icon=":material/fact_check:",
+                help=help_text,
+                type="tertiary",
+                key="quality_confirm_entity",
+                width=40,
+            ):
+                try:
+                    confirm_entity_quality(kind, entity_id, str(user.id))
+                except (ValueError, PermissionError, SQLAlchemyError) as exc:
+                    st.error(f"Datenqualität konnte nicht bestätigt werden: {exc}")
+                else:
+                    st.rerun()
         if st.button(_("Edit"), icon=":material/edit:", help=_("Edit"), type="tertiary", key="edit_entity", width=40):
             page = {
                 "organization": "organizations",

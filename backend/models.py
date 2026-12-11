@@ -745,6 +745,7 @@ class Text(SourceMixin, DomainModel, table=True):
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     title: str
+    quality_verified_at: dt.datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
     languages: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     genre: str | None = None
     subtitle: str | None = None
@@ -918,6 +919,7 @@ class Production(SourceMixin, DomainModel, table=True):
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     name: str = Field(index=True)
+    quality_verified_at: dt.datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
     description: str | None = None
     premiere: dt.datetime | None = Field(default=None, sa_type=DateTime)
     premiere_precision: DatePrecision | None = None

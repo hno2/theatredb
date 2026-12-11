@@ -13,6 +13,7 @@ from backend.data_quality import (
     QUALITY_FIELDS,
     QUALITY_LABELS,
     apply_quality_action,
+    confirm_entity_quality,
     public_summary,
     season_checks_many,
     season_label,
@@ -25,7 +26,16 @@ from backend.entity_management import (
     get_people_productions,
     update_entity,
 )
-from backend.models import EntitySource, EntityType, Organization, Person, Production, ProductionMembership, Source
+from backend.models import (
+    EntitySource,
+    EntityType,
+    Organization,
+    Person,
+    Production,
+    ProductionMembership,
+    Source,
+    Text,
+)
 from backend.reconciliation import approve_case, preview_case, queue_duplicate, validate_payload
 from backend.scd2 import SCD2History
 
@@ -183,6 +193,61 @@ def test_actions_validate_and_audit_full_snapshots(db: Engine) -> None:
         assert current_org and current_org.history_verified_by == "editor"
         assert current_org.general_verified_by == "editor"
         assert current_org.update_scope is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "model", "values"),
+    [
+        ("text", Text, {"title": "Play"}),
+        ("production", Production, {"name": "Show"}),
+    ],
+)
+def test_text_and_production_quality_confirmation_is_audited(db: Engine, kind, model, values) -> None:
+    entity = model(**values)
+    with Session(db) as session:
+        session.add(entity)
+        session.commit()
+        session.refresh(entity)
+    with pytest.raises(ValueError, match="Actor"):
+        confirm_entity_quality(kind, entity.id, " ")
+
+    confirmed = confirm_entity_quality(kind, entity.id, "editor")
+    assert confirmed.quality_verified_at is not None
+    with Session(db) as session:
+        current = session.get(model, entity.id)
+        history = session.exec(
+            select(SCD2History).where(
+                SCD2History.entity_name == kind,
+                SCD2History.entity_id == str(entity.id),
+            )
+        ).one()
+        assert current and current.quality_verified_at == confirmed.quality_verified_at
+        assert history.actor_id == "editor"
+        snapshot_time = history.snapshot["quality_verified_at"]
+        assert snapshot_time.endswith("Z")
+        assert snapshot_time.removesuffix("Z") == confirmed.quality_verified_at.isoformat()
+
+
+def test_generic_crud_cannot_write_text_or_production_quality(db: Engine) -> None:
+    text_entity = create_entity(Text, payload={"title": "Play"}, actor_id="editor")
+    production = create_entity(Production, payload={"name": "Show"}, actor_id="editor")
+    for model, entity in ((Text, text_entity), (Production, production)):
+        with pytest.raises(ValueError, match="quality action"):
+            create_entity(
+                model,
+                payload={
+                    "title" if model is Text else "name": "Spoofed",
+                    "quality_verified_at": dt.datetime.now(dt.UTC),
+                },
+                actor_id="editor",
+            )
+        with pytest.raises(ValueError, match="quality action"):
+            update_entity(
+                model,
+                entity_id=str(entity.id),
+                payload={"quality_verified_at": dt.datetime.now(dt.UTC)},
+                actor_id="editor",
+            )
 
 
 def test_get_if_exists_rejects_ambiguous_source_attachment(db: Engine) -> None:
@@ -409,4 +474,34 @@ def test_quality_migration_preserves_existing_data_and_audit(monkeypatch) -> Non
         )
         assert connection.execute(text("SELECT organization_id FROM production")).scalar_one() == org_id.hex
         assert connection.execute(text("SELECT count(*) FROM scd2history")).scalar_one() == 2
+    engine.dispose()
+
+
+def test_text_production_quality_migration_round_trips() -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        text_entity = Text(title="Existing text")
+        production = Production(name="Existing production")
+        session.add_all((text_entity, production))
+        session.commit()
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE text DROP COLUMN quality_verified_at"))
+        connection.execute(text("ALTER TABLE production DROP COLUMN quality_verified_at"))
+        for table in ("text", "production"):
+            assert "quality_verified_at" not in {
+                column["name"] for column in inspect(connection).get_columns(table)
+            }
+        migration = user_management.alembic_config(connection)
+        command.stamp(migration, "0027")
+        command.upgrade(migration, "0028")
+        for table in ("text", "production"):
+            assert "quality_verified_at" in {column["name"] for column in inspect(connection).get_columns(table)}
+        assert connection.execute(text("SELECT title FROM text")).scalar_one() == "Existing text"
+        assert connection.execute(text("SELECT name FROM production")).scalar_one() == "Existing production"
+        command.downgrade(migration, "0027")
+        for table in ("text", "production"):
+            assert "quality_verified_at" not in {
+                column["name"] for column in inspect(connection).get_columns(table)
+            }
     engine.dispose()

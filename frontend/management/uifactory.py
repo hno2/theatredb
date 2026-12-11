@@ -205,6 +205,8 @@ def _build_fields(model_cls: type[SQLModel], *, field_overrides: dict | None = N
     field_overrides = field_overrides or {}
     fields = []
     for name, field in model_cls.model_fields.items():
+        if name in QUALITY_FIELDS:
+            continue
         date_fields = getattr(model_cls, "date_fields", ())
         if name.endswith("_precision") and name.removesuffix("_precision") in date_fields:
             continue
@@ -1289,8 +1291,7 @@ def _render_table(
     actor: str | None = None,
 ) -> list[dict]:
     df_view = df.drop(columns=["id"], errors="ignore").copy()
-    if model_cls is Organization:
-        df_view.drop(columns=list(QUALITY_FIELDS), errors="ignore", inplace=True)
+    df_view.drop(columns=list(QUALITY_FIELDS), errors="ignore", inplace=True)
     if merge_kind == "text":
         if "languages" in df_view:
             df_view["languages"] = df_view["languages"].map(lambda values: ", ".join(values or []))

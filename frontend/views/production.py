@@ -291,7 +291,12 @@ def _render_heading(data: dict, organization: dict, memberships: list[dict]) -> 
             f"← {theatre_label(organization['name'], organization.get('address_locality'))}", organization
         )
         st.markdown(f"<p>{back}</p>", unsafe_allow_html=True)
-    render_entity_title(data["name"], "production", data.get("id"))
+    render_entity_title(
+        data["name"],
+        "production",
+        data.get("id"),
+        quality_verified_at=data.get("quality_verified_at"),
+    )
     cast_ids = {credit["person"]["id"] for credit in memberships}
     for text in _production_texts(data):
         _render_text_credit(text, data["name"], cast_ids)

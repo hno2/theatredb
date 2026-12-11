@@ -49,13 +49,16 @@ def test_entity_edit_navigation(monkeypatch, tmp_path, kind, model, management_p
         assert not app.exception
         assert app.title[0].value == "Target"
         buttons = [button for button in app.button if button.key == "edit_entity"]
+        quality_buttons = [button for button in app.button if button.key == "quality_confirm_entity"]
         if role != "admin":
             assert not buttons
+            assert not quality_buttons
             with pytest.raises(ValueError):
                 app.switch_page(f"management/{management_page}.py")
             return
         assert buttons[0].label == "Bearbeiten"
         assert buttons[0].proto.help == "Bearbeiten"
+        assert bool(quality_buttons) is (kind in {"production", "text"})
         assert any(
             row.get("title") and any(button.key == "edit_entity" for button in row.get("button"))
             for row in app.get("flex_container")

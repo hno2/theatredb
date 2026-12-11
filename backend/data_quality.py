@@ -1,4 +1,4 @@
-"""Organization-level editorial assessments and shared public status derivation."""
+"""Editorial assessments and shared public status derivation."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from uuid import UUID
 from sqlmodel import Session, col, select
 
 from backend import config
-from backend.models import Organization, OrganizationSeasonCheck
+from backend.models import Organization, OrganizationSeasonCheck, Production, Text
 from backend.scd2 import add_scd2_event
 from backend.user_management import get_session
 
@@ -28,6 +28,7 @@ QUALITY_FIELDS = frozenset(
         "update_reason",
         "update_flagged_at",
         "update_flagged_by",
+        "quality_verified_at",
     }
 )
 
@@ -257,7 +258,12 @@ def _season_start(value: int | None) -> int:
     return value
 
 
-def _audit(session: Session, entity: Organization | OrganizationSeasonCheck, operation: str, actor_id: str) -> None:
+def _audit(
+    session: Session,
+    entity: Organization | OrganizationSeasonCheck | Production | Text,
+    operation: str,
+    actor_id: str,
+) -> None:
     add_scd2_event(
         session,
         entity_name=type(entity).__name__.lower(),
@@ -266,6 +272,27 @@ def _audit(session: Session, entity: Organization | OrganizationSeasonCheck, ope
         snapshot=entity.model_dump(mode="json"),
         actor_id=actor_id,
     )
+
+
+def confirm_entity_quality(kind: str, entity_id: UUID | str, actor_id: str | None) -> Production | Text:
+    """Record an editor's explicit quality confirmation and audit snapshot."""
+    actor = _required_text(actor_id, "Actor")
+    if kind == "production":
+        model = Production
+    elif kind == "text":
+        model = Text
+    else:
+        raise ValueError(f"Unknown entity kind: {kind}")
+    identity, now = UUID(str(entity_id)), dt.datetime.now(dt.UTC)
+    with get_session() as session:
+        entity = session.get(model, identity, with_for_update=True)
+        if entity is None:
+            raise ValueError(f"{model.__name__} not found")
+        entity.quality_verified_at = now
+        _audit(session, entity, "update", actor)
+        session.commit()
+        session.refresh(entity)
+        return entity
 
 
 def _validate_action(
