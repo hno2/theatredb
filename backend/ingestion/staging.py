@@ -20,7 +20,7 @@ from pydantic import (
 )
 
 from backend.date_precision import DatePrecision, PerformanceVenues, normalize_dates, parse_date
-from backend.models import PerformanceDate
+from backend.models import PerformanceDate, normalize_text_languages
 from backend.orif import as_staged
 
 type NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, pattern=r"\S")]
@@ -140,7 +140,8 @@ class StagedText(StagedDomainModel):
     title: NonEmptyText
     original_title: NonEmptyText | None = None
     original_subtitle: NonEmptyText | None = None
-    original_language: Annotated[str, Field(pattern=r"^(?:[a-z]{2}|mul)$")] | None = None
+    original_language: Annotated[str, Field(pattern=r"^(?:[a-z]{2,3}|mul)$")] | None = None
+    original_languages: list[Annotated[str, Field(pattern=r"^(?:[a-z]{2,3}|mul)$")]] = Field(default_factory=list)
     authors: list[NonEmptyText] = Field(default_factory=list)
     translators: list[NonEmptyText] = Field(default_factory=list)
     composers: list[NonEmptyText] = Field(default_factory=list)
@@ -149,7 +150,8 @@ class StagedText(StagedDomainModel):
     editors: list[NonEmptyText] = Field(default_factory=list)
     titles: list[StagedTextTitle] = Field(default_factory=list)
     based_on: StagedText | NonEmptyText | None = None
-    language: Annotated[str, Field(pattern=r"^(?:[a-z]{2}|mul)$")] | None = None
+    language: Annotated[str, Field(pattern=r"^(?:[a-z]{2,3}|mul)$")] | None = None
+    languages: list[Annotated[str, Field(pattern=r"^(?:[a-z]{2,3}|mul)$")]] = Field(default_factory=list)
     genre: Literal["play", "musical", "opera", "novel", "film", "other"] | None = None
     published: DomainDate = None
     published_precision: DatePrecision | None = None
@@ -167,6 +169,15 @@ class StagedText(StagedDomainModel):
     total_cast_max: NonNegativeInt | None = None
     cast_note: NonEmptyText | None = None
     cast_note_en: NonEmptyText | None = None
+    duration_minutes: NonNegativeInt | None = None
+    duration_note: NonEmptyText | None = None
+    scenery_note: NonEmptyText | None = None
+    instrumentation: NonEmptyText | None = None
+    work_note: NonEmptyText | None = None
+    publication_note: NonEmptyText | None = None
+    rights_note: NonEmptyText | None = None
+    publisher_catalogue_number: NonEmptyText | None = None
+    additional_note: NonEmptyText | None = None
     suggested_min_age: NonNegativeInt | None = None
     is_free_for_school_amateur_play: StrictBool | None = None
     is_novel_or_film_material: StrictBool | None = None
@@ -177,6 +188,24 @@ class StagedText(StagedDomainModel):
     foreign_rights_note: NonEmptyText | None = None
     translations_note: NonEmptyText | None = None
     translations_note_en: NonEmptyText | None = None
+
+    @model_validator(mode="after")
+    def normalize_languages(self) -> StagedText:
+        """Retain plural language evidence while accepting older single-code snapshots."""
+        for singular, plural in (("language", "languages"), ("original_language", "original_languages")):
+            values = normalize_text_languages(getattr(self, plural))
+            code = getattr(self, singular)
+            if code is not None:
+                code = normalize_text_languages([code])[0]
+            if values and code and values[0] != code:
+                raise ValueError(f"{singular} must match the first value in {plural}")
+            if not values and code:
+                values = [code]
+            elif values:
+                code = values[0]
+            setattr(self, plural, values)
+            setattr(self, singular, code)
+        return self
 
     @model_validator(mode="after")
     def validate_cast_ranges(self) -> StagedText:

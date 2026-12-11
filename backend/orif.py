@@ -303,8 +303,8 @@ def _member(agent: dict, role: str | None, character: str | None = None) -> dict
 
 
 def _staged_texts(works: list, languages: list[str]) -> list[dict]:
-    language = languages[0].split("-")[0].lower() if len(languages) == 1 else None
-    valid_lang = language if language and len(language) == 2 else None
+    codes = list(dict.fromkeys(language.split("-")[0].lower() for language in languages))
+    work_languages = codes if len(works) == 1 or len(codes) == 1 else []
     result = []
     for work in works:
         if not isinstance(work, dict) or not _plain(work.get("name")):
@@ -318,7 +318,8 @@ def _staged_texts(works: list, languages: list[str]) -> list[dict]:
                     "composers": _names(work.get("composer")),
                     "lyricists": _names(work.get("lyricist")),
                     "genre": "play" if work.get("@type") == "Play" else None,
-                    "language": valid_lang,
+                    "language": work_languages[0] if work_languages else None,
+                    "languages": work_languages,
                 }
             )
         )

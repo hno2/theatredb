@@ -69,7 +69,7 @@ VOCABULARY: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "Erste Aufführung im deutschen Sprachraum.",
         ("DEA", "DSE", "Deutschsprachige Erstaufführung"),
     ),
-    ("premiere.de", "Deutsche Erstaufführung", "Erste Aufführung in Deutschland.", ("Deutsche Erstaufführung",)),
+    ("premiere.de", "Deutsche Erstaufführung", "Erste Aufführung in Deutschland.", ("DE", "Deutsche Erstaufführung")),
     (
         "premiere.oea",
         "Österreichische Erstaufführung",

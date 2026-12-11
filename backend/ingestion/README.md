@@ -95,6 +95,43 @@ uv run python -m backend.ingestion.theatertexte import
 Publisher imports fill missing canonical fields. Changed non-empty observations
 and ambiguous text/person matches go to review. Theatertexte refreshes new
 catalogue additions; it does not detect edits or withdrawals of older entries.
+Theatertexte trusts distinct full author names and text titles: fuzzy similarity
+alone does not require review or merge records. Conflicting metadata and ambiguous
+identities still need review. Performance proposals keep the work-page source link,
+map premiere types to tags, and separate direction credits from theatre names.
+Explicit day, month and year dates retain their precision; ambiguous dates,
+date ranges and entries without a venue remain source evidence.
+Creator markers such as `Komponist:in` determine credit roles; separately listed
+authors are retained. Sidebar `Mundart` adds keyword tags `Mundart` and, when
+specified, `Mundart: <dialect>`. Music/instrumentation fields and the Musiktheater
+category add the `Musiktheater` genre label without replacing other labels.
+Explicit `Sprache` and `Originalsprache` retain all listed language codes,
+including three-letter codes for historical languages and dialects.
+Opera/musical labels also populate the canonical genre. Zero cast counts and
+explicit ranges are preserved; flexible casting remains a note rather than a
+guessed headcount. Work, publication, rights, scenery and additional notes,
+instrumentation, catalogue numbers and duration are retained as text metadata.
+Only an explicit fixed minute duration becomes a numeric duration; approximate
+or ranged durations retain their source wording.
+Import reparses retained sidebar evidence in older snapshots, so these fields
+can be recovered by importing again without downloading. Missing HTML-only
+evidence still requires fresh downloads. Changed non-empty imported metadata
+requires review; no existing canonical values are overwritten automatically.
+Parser fixes apply to new proposals; existing review cases are not rewritten.
+Inferred originals retain the work-page and publisher source links, while source
+record identities stay on the imported version. Rerunning the import fills missing
+original source links. Linked German translations supply the public work-family
+heading (most productions first, then title); the original title appears in italics.
+Originals, translations and adaptations remain separate records; titles are not
+translated or matched by language guesses.
+Under **Datenabgleich & Duplikate → Theatertexte: Theater zuordnen**, admins can
+map all pending cases for a source theatre name and city in one step. Only
+remembered mappings and unique exact name+city matches are preselected; fuzzy
+matches require an explicit choice. Mappings retain their audit decisions, do
+not change theatre metadata, and are reused by later imports. Use **Vorschläge
+aktualisieren** after importing organizations; no queue reset or reimport is
+needed. Reimport also preserves existing performance cases instead of creating
+new ones when their organization match changes.
 Rowohlt and DTVer preserve source observations when a field cannot be
 normalized safely. Rights notes describe publisher metadata; they do not grant
 permission to perform a work.

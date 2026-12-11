@@ -169,6 +169,86 @@ def test_text_detail_keeps_catalog_metadata_and_personal_actions(catalog_db):
     assert any("Noch keine Theaterkoordinaten" in element.value for element in app.caption)
 
 
+def test_text_family_uses_german_heading_and_italic_original_without_merging_versions(catalog_db):
+    with get_session() as session:
+        original = Text(title="The <Play & Story>", languages=["en"])
+        translation = Text(title="Das Stück", languages=["de"])
+        session.add_all(
+            [
+                original,
+                translation,
+                TextLineage(
+                    source_text_id=original.id,
+                    derived_text_id=translation.id,
+                    relation=LineageRelation.TRANSLATION,
+                ),
+            ]
+        )
+        session.commit()
+        original_id, translation_id = str(original.id), str(translation.id)
+
+    app = AppTest.from_file(VIEWS / "catalog_texts.py").run()
+    assert not app.exception
+    html = "\n".join(item.proto.body for item in app.get("html"))
+    assert f'id={original_id}" target="_self">Das Stück</a></h4>' in html
+    assert "Originaltitel: <em>The &lt;Play &amp; Story&gt;</em>" in html
+    assert html.count('class="text-card-head"') == 3
+
+    for text_id in (original_id, translation_id):
+        detail = AppTest.from_file(VIEWS / "detail.py")
+        detail.query_params.update(kind="text", id=text_id)
+        detail.run()
+        assert not detail.exception
+        assert detail.title[0].value == "Das Stück"
+        assert any(
+            "Originaltitel: <em>The &lt;Play &amp; Story&gt;</em>" in item.proto.body for item in detail.get("html")
+        )
+    with get_session() as session:
+        stored_original = session.get(Text, original.id)
+        stored_translation = session.get(Text, translation.id)
+        assert stored_original is not None and stored_original.title == "The <Play & Story>"
+        assert stored_translation is not None and stored_translation.title == "Das Stück"
+
+
+@pytest.mark.parametrize(
+    ("languages", "translations", "expected"),
+    [
+        (["en"], [], ("Original", "")),
+        (["de"], [{"id": "1", "title": "Deutsch", "languages": ["de"]}], ("Original", "")),
+        (["en"], [{"id": "1", "title": "Inconnu", "languages": []}], ("Original", "")),
+        (["en"], [{"id": "1", "title": "Original", "languages": ["de"]}], ("Original", "")),
+        (
+            ["en"],
+            [
+                {"id": "1", "title": "Z Titel", "languages": ["de"], "production_count": 2},
+                {"id": "2", "title": "A Titel", "languages": ["de"], "production_count": 1, "matched": True},
+            ],
+            ("Z Titel", "Original"),
+        ),
+        (
+            ["en"],
+            [
+                {"id": "1", "title": "Z Titel", "languages": ["de"]},
+                {"id": "2", "title": "A Titel", "languages": ["de"]},
+            ],
+            ("A Titel", "Original"),
+        ),
+    ],
+)
+def test_family_heading_uses_language_evidence_and_stable_translation_preference(languages, translations, expected):
+    assert (
+        text_view._family_heading(
+            {
+                "title": "Original",
+                "languages": languages,
+                "translations": translations,
+                "adaptations": [{"id": "adaptation", "title": "Keine Übersetzung", "languages": ["de"]}],
+            }
+        )
+        == expected
+    )
+
+
 def test_upcoming_is_nearest_first_and_excludes_imprecise_dates(catalog_db):
     rows, _ = catalog_page(Production, "", [], limit=12, upcoming_from=datetime(2026, 11, 20))
     assert [row["name"] for row in rows] == ["Hamlet morgen", "Hamlet später"]

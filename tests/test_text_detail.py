@@ -2,10 +2,35 @@ from unittest.mock import Mock, call
 
 from sqlalchemy import event
 from sqlmodel import Session, SQLModel, create_engine
+from streamlit.testing.v1 import AppTest
 
 from backend.models import LineageRelation, Person, Production, ProductionText, Text, TextContribution, TextLineage
 from backend.texts import credit_line
 from frontend.management import texts
+
+
+def test_public_text_details_show_publisher_metadata() -> None:
+    def app_script() -> None:
+        from frontend.views.text import _render_text_details  # ruff: ignore[import-outside-top-level]
+
+        _render_text_details(
+            {
+                "duration_minutes": 95,
+                "duration_note": "90\u2013100 minutes",
+                "scenery_note": "Two rooms",
+                "instrumentation": "Violin",
+                "work_note": "Based on a fragment",
+                "publication_note": "Published in 1890",
+                "rights_note": "Contact publisher",
+                "publisher_catalogue_number": "K-42",
+                "additional_note": "Sidebar detail",
+            }
+        )
+
+    app = AppTest.from_function(app_script).run()
+    assert not app.exception
+    displayed = "\n".join(element.value for element in app.text)
+    assert all(value in displayed for value in ("90\u2013100 minutes", "95 min", "K-42", "Sidebar detail"))
 
 
 def test_family_scopes_reads_and_keeps_visible_lineage(monkeypatch):

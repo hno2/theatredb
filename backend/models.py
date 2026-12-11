@@ -738,7 +738,13 @@ class ProductionText(SQLModel, table=True):
 class Text(SourceMixin, DomainModel, table=True):
     """Represents a text, such as a play, that can be used in productions."""
 
-    __table_args__ = (Index("ix_text_title_id", "title", "id"),)
+    __table_args__ = (
+        Index("ix_text_title_id", "title", "id"),
+        CheckConstraint(
+            "duration_minutes IS NULL OR duration_minutes >= 0",
+            name="ck_text_duration_minutes_nonnegative",
+        ),
+    )
 
     _entity_type: ClassVar[EntityType] = EntityType.TEXT
     date_fields: ClassVar[tuple[str, ...]] = ("created", "published")
@@ -750,6 +756,15 @@ class Text(SourceMixin, DomainModel, table=True):
     genre: str | None = None
     subtitle: str | None = None
     subtitle_en: str | None = None
+    duration_minutes: int | None = None
+    duration_note: str | None = Field(default=None, min_length=1)
+    scenery_note: str | None = Field(default=None, min_length=1)
+    instrumentation: str | None = Field(default=None, min_length=1)
+    work_note: str | None = Field(default=None, min_length=1)
+    publication_note: str | None = Field(default=None, min_length=1)
+    rights_note: str | None = Field(default=None, min_length=1)
+    publisher_catalogue_number: str | None = Field(default=None, min_length=1)
+    additional_note: str | None = Field(default=None, min_length=1)
     keywords: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     genre_labels: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     women_min: int | None = None
@@ -809,6 +824,7 @@ class Text(SourceMixin, DomainModel, table=True):
             "total_cast_min",
             "total_cast_max",
             "suggested_min_age",
+            "duration_minutes",
         ):
             number = data.get(key)
             if number is not None and (type(number) is not int or number < 0):
@@ -829,14 +845,32 @@ class Text(SourceMixin, DomainModel, table=True):
                 raise ValueError(f"{key} must be a boolean")
         return data
 
+    @field_validator(
+        "duration_note",
+        "scenery_note",
+        "instrumentation",
+        "work_note",
+        "publication_note",
+        "rights_note",
+        "publisher_catalogue_number",
+        "additional_note",
+        mode="before",
+    )
+    @classmethod
+    def validate_nonempty_metadata(cls, value: object) -> object:
+        """Reject blank metadata notes without changing their source wording."""
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError("Text metadata must be a non-empty string")
+        return value
+
 
 def normalize_text_languages(values: list[str]) -> list[str]:
-    """Validate ISO 639-1 shaped codes and the explicit multilingual code."""
+    """Validate two- or three-letter language codes and the explicit multilingual code."""
     if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
         raise ValueError("Text languages must be a list of language codes")
     result = list(dict.fromkeys(value.strip().lower() for value in values))
-    if any(not re.fullmatch(r"[a-z]{2}|mul", value) for value in result):
-        raise ValueError("Expected two-letter language codes or 'mul'")
+    if any(not re.fullmatch(r"[a-z]{2,3}", value) for value in result):
+        raise ValueError("Expected two-letter, three-letter language codes or 'mul'")
     return result
 
 
@@ -1149,7 +1183,7 @@ def _normalize_title_row(row: TextTitle) -> None:
         raise ValueError("Text title must not be empty")
     if row.language is not None:
         row.language = normalize_text_languages([row.language])[0]
-        if row.language == "mul":
+        if row.language == "mul" or len(row.language) != 2:
             raise ValueError("Title language must be a two-letter code")
 
 
@@ -1178,7 +1212,7 @@ def _sync_display_titles(session: SASession, rows: list[Text]) -> None:
                     text=row,
                     text_id=row.id,
                     title=row.title,
-                    language=language if language != "mul" else None,
+                    language=language if language and len(language) == 2 else None,
                     normalized=normalized,
                 )
             )

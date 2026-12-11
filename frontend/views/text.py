@@ -321,6 +321,28 @@ def _render_staging_browser(rows: list[dict], text_id: str, text_title: str = ""
         _render_staging_map(rows, text_id, highlighted)
 
 
+def _render_additional_text_metadata(data: dict) -> None:
+    metadata = [
+        (_("Duration"), data.get("duration_note")),
+        (
+            _("Duration in minutes"),
+            f"{data['duration_minutes']} min" if data.get("duration_minutes") is not None else None,
+        ),
+        (_("Scenery"), data.get("scenery_note")),
+        (_("Instrumentation"), data.get("instrumentation")),
+        (_("Work note"), data.get("work_note")),
+        (_("Publication note"), data.get("publication_note")),
+        (_("Rights note"), data.get("rights_note")),
+        (_("Publisher catalogue number"), data.get("publisher_catalogue_number")),
+        (_("Additional information"), data.get("additional_note")),
+    ]
+    if any(value for _, value in metadata):
+        with st.expander(_("Further text information"), type="compact"):
+            for label, value in metadata:
+                if value:
+                    st.text(f"{label}: {value}")
+
+
 def _render_text_details(data: dict) -> None:
     counts = [
         (label, value)
@@ -351,6 +373,7 @@ def _render_text_details(data: dict) -> None:
                 if note:
                     st.markdown(f"**{label}**")
                     st.markdown(note)
+    _render_additional_text_metadata(data)
 
 
 _LINEAGE_GROUPS = (
@@ -615,6 +638,25 @@ def _format_lineage_row_html(
     )
 
 
+def _family_heading(entry: dict) -> tuple[str, str]:
+    title = (entry.get("title") or "").strip()
+    if "de" in (entry.get("languages") or []):
+        return title, ""
+    german = [
+        item
+        for item in entry.get("translations") or []
+        if "de" in (item.get("languages") or []) and (item.get("title") or "").strip()
+    ]
+    if not german:
+        return title, ""
+    preferred = min(
+        german,
+        key=lambda item: (-item.get("production_count", 0), fold_search(item["title"]), str(item["id"])),
+    )
+    translated_title = preferred["title"].strip()
+    return translated_title, title if fold_search(translated_title) != fold_search(title) else ""
+
+
 def render_text_family_card(
     entry: dict,
     *,
@@ -625,7 +667,7 @@ def render_text_family_card(
     highlight_terms: Sequence[str] = (),
 ) -> None:
     """Render a compact research-grade text card with stats and grouped lineage."""
-    root_title = (entry.get("title") or "").strip()
+    root_title, original_title = _family_heading(entry)
     root_title_folded = root_title.casefold()
     translations = entry.get("translations") or []
     adaptations = entry.get("adaptations") or []
@@ -644,6 +686,8 @@ def render_text_family_card(
         parts.append(
             f'<div class="text-card-head"><h4>{_highlighted_anchor(root_title, "text", entry["id"], highlight_terms)}</h4>'
         )
+        if original_title:
+            parts.append(f"<div>Originaltitel: <em>{_highlight_html(original_title, highlight_terms)}</em></div>")
         if authors := _highlighted_author_links(entry, highlight_terms):
             parts.append(f'<div class="text-card-authors">{" · ".join(authors)}</div>')
         if tags:
@@ -735,10 +779,9 @@ def _render_text_connections(data: dict) -> None:
             )
 
 
-def _render_text_lineage(data: dict) -> None:
+def _render_text_lineage(data: dict, families: list[dict]) -> None:
     """Render the shared research-grade lineage card for this text's work family."""
     text_id = str(data["id"])
-    families = get_text_family_cards(text_id)
     linked_families = [
         family
         for family in families
@@ -758,14 +801,33 @@ def _render_text_lineage(data: dict) -> None:
         )
 
 
+def _text_heading(data: dict, families: list[dict]) -> tuple[str, str]:
+    family = next((entry for entry in families if str(entry["id"]) == str(data["id"])), None)
+    title, original_title = _family_heading(family) if family else (data["title"], "")
+    if not family and "de" in (data.get("languages") or []):
+        originals = {
+            entry["title"]
+            for entry in families
+            if any(str(item["id"]) == str(data["id"]) for item in entry.get("translations") or [])
+            and fold_search(entry["title"]) != fold_search(title)
+        }
+        if len(originals) == 1:
+            original_title = originals.pop()
+    return title, original_title
+
+
 def render_text_page(data: dict) -> None:
     """Show one text version publicly."""
+    families = get_text_family_cards(str(data["id"]))
+    title, original_title = _text_heading(data, families)
     render_entity_title(
-        data["title"],
+        title,
         "text",
         data.get("id"),
         quality_verified_at=data.get("quality_verified_at"),
     )
+    if original_title:
+        st.html(f"<div>Originaltitel: <em>{escape(original_title)}</em></div>")
     if authors := author_links(data):
         st.html(_TEXT_CARD_CSS + f'<div class="text-detail-authors">{" · ".join(authors)}</div>')
     direct_ids = {
@@ -810,7 +872,7 @@ def render_text_page(data: dict) -> None:
     if description := localized_field(data, "description"):
         st.subheader(_("Description"))
         render_description(description, "text", data.get("id"))
-    _render_text_lineage(data)
+    _render_text_lineage(data, families)
     _render_text_details(data)
     _render_text_connections(data)
     render_sources(data.get("sources") or [], compact=True)

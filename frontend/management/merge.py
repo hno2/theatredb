@@ -23,6 +23,15 @@ FIELD_LABELS = {
     "genre_labels": "Genreangaben",
     "keywords": "Schlagwörter",
     "subtitle": "Untertitel",
+    "duration_minutes": "Dauer (Min.)",
+    "duration_note": "Dauerangabe",
+    "scenery_note": "Bühnenbild",
+    "instrumentation": "Instrumentierung",
+    "work_note": "Werkhinweis",
+    "publication_note": "Publikationshinweis",
+    "rights_note": "Rechtehinweis",
+    "publisher_catalogue_number": "Verlagskatalognummer",
+    "additional_note": "Zusatzinformation",
     "nationality": "Nationalität",
     "description": "Beschreibung",
     "type": "Typen",
@@ -40,7 +49,7 @@ def format_value(field: str, value: object, precision: str | None = None) -> str
         return format_date(parsed, DatePrecision(precision or inferred))
     if isinstance(value, list):
         return ", ".join(map(str, value))
-    if field == "duration":
+    if field in {"duration", "duration_minutes"}:
         return f"{value} Min."
     if field == "suggested_min_age":
         return f"ab {value} J."

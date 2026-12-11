@@ -85,7 +85,9 @@ converted to staged records before validation:
 - Performers from all events and creators become memberships. Organization
   agents are skipped.
 - `isBasedOn` or `workPerformed` works become `text` (single) or `texts`
-  (multiple).
+  (multiple). A single work retains all production language codes, including
+  three-letter codes. Multiple works receive only an unambiguous single
+  production language; a multilingual programme does not identify each work's language.
 - `genre` and `productionType` become tags; a `GuestPerformance` event adds the
   `Gastspiel` tag.
 
@@ -103,6 +105,8 @@ converted to staged records before validation:
     metadata
   - people's biographies and dates
   - text lineage
+  - text-specific duration, instrumentation, catalogue numbers, and work,
+    publication, rights, scenery and additional notes
 - Productions without a theatre cannot be exported.
 - Without a timed event, character names are lost and actors are listed as
   creators.

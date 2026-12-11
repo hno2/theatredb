@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from sqlalchemy import event
 from sqlmodel import Session, SQLModel, col, create_engine, select
 
+from backend.entity_management import _serialize_entity_graph
 from backend.ingestion.publishers import (
     PUBLISHERS,
     ingest_text_metadata,
@@ -28,8 +29,11 @@ from backend.models import (
     TextContribution,
     TextLineage,
 )
+from backend.reconciliation import merge_entity_fields
 from backend.reconciliation_recheck import recheck_text_case
-from backend.texts import add_title, resolve_text, resolve_text_case
+from backend.texts import add_title, resolve_staged_text, resolve_text, resolve_text_case
+from backend.writes import entity_snapshot
+from frontend.management.uifactory import _build_fields
 
 
 @pytest.fixture
@@ -128,12 +132,21 @@ def test_publisher_import_is_idempotent_and_preserves_url_and_ua(session, publis
     assert isinstance(first, Text)
     assert first.id == second.id
     links = session.exec(select(EntitySource)).all()
-    assert len(links) == 1
-    assert links[0].external_url == metadata["url"]
-    assert links[0].external_id == "play-1"
+    assert len(links) == 2
+    version_link = next(link for link in links if link.entity_id == first.id)
+    original_link = next(link for link in links if link.entity_id != first.id)
+    assert version_link.external_url == original_link.external_url == metadata["url"]
+    assert version_link.external_id == "play-1"
+    assert original_link.external_id is None
     observation = session.exec(select(SourceRecord)).one()
+    assert observation.entity_id == first.id
     assert observation.payload["world_premiere"] == metadata["UA"]
     assert first.published is None
+    session.delete(original_link)
+    session.flush()
+    assert ingest_text_metadata(session, publisher, [metadata])[0].id == first.id
+    assert len(session.exec(select(EntitySource)).all()) == 2
+    assert session.exec(select(SourceRecord)).one().entity_id == first.id
 
 
 def test_publisher_history_rolls_back_with_import(session) -> None:
@@ -607,3 +620,148 @@ def test_publisher_replay_url_identity_can_fill_blanks_without_overwriting(sessi
 def test_publisher_metadata_rejects_conflicting_aliases() -> None:
     with pytest.raises(ValueError, match="Conflicting metadata"):
         normalize_metadata({"title": "One", "Titel": "Two", "url": "https://www.theatertexte.de/play"})
+
+
+def test_staged_and_publisher_metadata_round_trip_with_three_letter_languages(session) -> None:
+    staged_record = {
+        "title": "Translation",
+        "url": "https://theatre.example/translation",
+        "text": {
+            "title": "Translation",
+            "original_title": "Original",
+            "language": "de",
+            "languages": ["de", "gsw"],
+            "original_language": "grc",
+            "original_languages": ["grc", "nds"],
+            "duration_minutes": 95,
+            "duration_note": "90\u2013100 minutes, incl. pause",
+            "scenery_note": "Two rooms",
+            "instrumentation": "Violin and continuo",
+            "work_note": "Based on a surviving fragment",
+            "publication_note": "First published in 1890",
+            "rights_note": "Contact publisher",
+            "publisher_catalogue_number": "K-42 / edition B",
+            "additional_note": "Sidebar detail",
+        },
+    }
+    Draft202012Validator(staging_schema(), format_checker=FormatChecker()).validate([staged_record])
+    staged = validate_records([staged_record])[0]["text"]
+    assert staged["language"] == "de" and staged["languages"] == ["de", "gsw"]
+    assert staged["original_language"] == "grc" and staged["original_languages"] == ["grc", "nds"]
+
+    publisher_record = {
+        **staged,
+        "url": "https://www.theatertexte.de/translation",
+        "authors": ["Author"],
+        "translators": ["Translator"],
+    }
+    first = ingest_text_metadata(session, "Rowohlt", [publisher_record])[0]
+    assert isinstance(first, Text)
+    root = session.exec(select(Text).where(Text.title == "Original")).one()
+    assert root.languages == ["grc", "nds"]
+    assert first.languages == ["de", "gsw"]
+    assert first.duration_minutes == 95
+    assert first.duration_note == "90\u2013100 minutes, incl. pause"
+    assert first.scenery_note == "Two rooms"
+    assert first.instrumentation == "Violin and continuo"
+    assert first.work_note == "Based on a surviving fragment"
+    assert first.publication_note == "First published in 1890"
+    assert first.rights_note == "Contact publisher"
+    assert first.publisher_catalogue_number == "K-42 / edition B"
+    assert first.additional_note == "Sidebar detail"
+    expected_metadata = {
+        field: staged[field]
+        for field in (
+            "duration_minutes",
+            "duration_note",
+            "scenery_note",
+            "instrumentation",
+            "work_note",
+            "publication_note",
+            "rights_note",
+            "publisher_catalogue_number",
+            "additional_note",
+        )
+    }
+    for snapshot in (entity_snapshot(first), _serialize_entity_graph(first, max_depth=0)):
+        assert {field: snapshot[field] for field in expected_metadata} == expected_metadata
+    replay = ingest_text_metadata(session, "Rowohlt", [publisher_record])[0]
+    assert isinstance(replay, Text) and replay.id == first.id
+    stored = session.exec(select(SourceRecord)).one()
+    assert stored.payload["publisher_catalogue_number"] == "K-42 / edition B"
+    merged, fields = merge_entity_fields(
+        EntityType.TEXT,
+        [
+            {"record": entity_snapshot(Text(title="Merge", languages=["grc"], duration_note="90\u2013100 minutes"))},
+            {"record": entity_snapshot(Text(title="Merge", languages=["nds"], duration_note="About 95 minutes"))},
+        ],
+    )
+    assert merged["languages"] == ["grc", "nds"]
+    duration = next(field for field in fields if field["field"] == "duration_note")
+    assert duration["conflict"]
+
+
+def test_reviewed_staged_text_keeps_new_metadata(session) -> None:
+    candidates = [Text(title="Review work"), Text(title="Review work")]
+    session.add_all(candidates)
+    session.flush()
+    metadata = {
+        "title": "Review work",
+        "languages": ["gsw", "de"],
+        "duration_minutes": 75,
+        "duration_note": "About 75 minutes",
+        "additional_note": "Retain this note",
+    }
+    case = resolve_staged_text(session, metadata)
+    assert isinstance(case, ReconciliationCase)
+    assert case.incoming["languages"] == ["gsw", "de"]
+    result = resolve_text_case(session, case.id, target_id=candidates[0].id, actor_id="test")
+    assert result.languages == ["gsw", "de"]
+    assert result.duration_minutes == 75
+    assert result.duration_note == "About 75 minutes"
+    assert result.additional_note == "Retain this note"
+
+
+def test_missing_translation_language_is_not_inferred_as_german(session) -> None:
+    result = ingest_text_metadata(
+        session,
+        "Rowohlt",
+        [
+            {
+                "title": "Unknown-language translation",
+                "original_title": "Original",
+                "authors": ["Author"],
+                "translators": ["Translator"],
+                "url": "https://www.rowohlt-theaterverlag.de/translation",
+            }
+        ],
+    )[0]
+    assert isinstance(result, Text)
+    assert result.languages == []
+
+
+def test_text_admin_form_exposes_all_new_metadata_fields() -> None:
+    fields = {field.name: field for field in _build_fields(Text)}
+    assert {
+        "duration_minutes",
+        "duration_note",
+        "scenery_note",
+        "instrumentation",
+        "work_note",
+        "publication_note",
+        "rights_note",
+        "publisher_catalogue_number",
+        "additional_note",
+    } <= fields.keys()
+    assert fields["duration_minutes"].kind == "int"
+
+
+@pytest.mark.parametrize("duration", [-1, 1.5, True])
+def test_text_duration_requires_a_nonnegative_integer(duration) -> None:
+    with pytest.raises(ValidationError):
+        Text.model_validate({"title": "Invalid duration", "duration_minutes": duration})
+
+
+def test_text_metadata_notes_reject_blank_values() -> None:
+    with pytest.raises(ValidationError):
+        Text.model_validate({"title": "Blank note", "rights_note": "  "})

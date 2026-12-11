@@ -62,6 +62,9 @@ _FIELD_ALIASES = {
     "ua": "world_premiere",
     "uraufführung": "world_premiere",
     "urauffuhrung": "world_premiere",
+    "katalognummer": "publisher_catalogue_number",
+    "verlagskatalognummer": "publisher_catalogue_number",
+    "verlagsnummer": "publisher_catalogue_number",
 }
 
 
@@ -139,19 +142,25 @@ def _save_publisher_observation(
 ) -> None:
     if stored is not None and resolve_id(session, EntityType.TEXT, stored.entity_id) != text.id:
         raise ValueError(f"Publisher identity already links another text: {record.external_id or record.url}")
-    link = session.exec(
-        select(EntitySource).where(
-            EntitySource.source_id == source_id,
-            EntitySource.entity_type == EntityType.TEXT,
-            EntitySource.entity_id == text.id,
-        )
-    ).first()
     url = canonical_url(record.url)
-    if link is None:
-        link = EntitySource(source_id=source_id, entity_type=EntityType.TEXT, entity_id=text.id)
-    link.external_url = link.external_url or url
-    link.external_id = link.external_id or record.external_id
-    session.add(link)
+    roots = family_roots(session, text.id) if record.original_title else []
+    targets = {text.id}
+    if len(roots) == 1:
+        targets.add(roots[0].id)
+    for target_id in targets:
+        link = session.exec(
+            select(EntitySource).where(
+                EntitySource.source_id == source_id,
+                EntitySource.entity_type == EntityType.TEXT,
+                EntitySource.entity_id == target_id,
+            )
+        ).first()
+        if link is None:
+            link = EntitySource(source_id=source_id, entity_type=EntityType.TEXT, entity_id=target_id)
+        link.external_url = link.external_url or url
+        if target_id == text.id:
+            link.external_id = link.external_id or record.external_id
+        session.add(link)
     if stored is None:
         stored = SourceRecord(
             source_id=source_id, entity_type=EntityType.TEXT, entity_id=text.id, record_key=record.external_id or url
@@ -191,6 +200,7 @@ def _known_metadata(session: Session, text: Text, payload: dict) -> dict:
         previous["original_subtitle"] = roots[0].subtitle
     previous.setdefault("genre", text.genre)
     previous.setdefault("language", text.languages[0] if text.languages else None)
+    previous.setdefault("languages", text.languages)
     previous.setdefault("published", text.published.isoformat() if text.published else None)
     for field in (
         "subtitle",
@@ -220,6 +230,9 @@ def _known_metadata(session: Session, text: Text, payload: dict) -> dict:
     ):
         if previous.get(field) in (None, "", []):
             previous[field] = getattr(text, field)
+    if previous.get("original_title") and len(roots) == 1:
+        previous.setdefault("original_languages", roots[0].languages)
+        previous.setdefault("original_language", roots[0].languages[0] if roots[0].languages else None)
     for role in ("author", "translator", "composer", "lyricist", "adapter", "editor"):
         target = roots[0] if role == "author" and len(roots) == 1 else text
         if not previous.get(f"{role}s"):
@@ -243,7 +256,8 @@ def _replay(
     conflicts = [
         key
         for key, value in metadata.items()
-        if value not in (None, [], "")
+        if key not in {"languages", "original_languages"}
+        and value not in (None, [], "")
         and previous.get(key) not in (None, [], "")
         and _comparable(value) != _comparable(previous[key])
     ]
@@ -479,7 +493,7 @@ def ingest_text_metadata(
         session.flush()
     results = []
     recheck = []
-    people = CreditPeople(session, review_nonexact=True)
+    people = CreditPeople(session, review_nonexact=True, review_similar_titles=publisher != "theatertexte.de")
     for index, record in enumerate(validated):
         try:
             with people.cached_author_texts(), _record_savepoint(session) if on_error is not None else nullcontext():

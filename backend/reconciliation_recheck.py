@@ -6,8 +6,9 @@ from sqlmodel import Session, col, select
 
 from backend.ingestion.publishers import _comparable, _known_metadata, _source_record, normalize_metadata
 from backend.models import EntityRedirect, EntityType, LineageRelation, ReconciliationCase, Text, TextLineage
-from backend.reconciliation import EMPTY, _preview, approve_case_in_session, normalize, resolve_id
+from backend.reconciliation import EMPTY, _preview, approve_case_in_session, normalize, resolve_id, union_values
 from backend.texts import (
+    TEXT_METADATA_FIELDS,
     TRANSLATION_SOURCE_REVIEW,
     CreditPeople,
     _author_matches,
@@ -20,6 +21,19 @@ from backend.texts import (
 from backend.user_management import get_session
 
 REASON = "Several works share this title; select a text."
+_METADATA_CASE_FIELDS = frozenset(TEXT_METADATA_FIELDS) | {
+    "original_language",
+    "original_languages",
+    "language",
+    "original_title",
+    "original_subtitle",
+    "based_on",
+    "lineage_relation",
+    "title",
+    "authors",
+    "translators",
+    "adapters",
+}
 
 
 def _candidate(session: Session, case: ReconciliationCase) -> uuid.UUID | None:
@@ -29,7 +43,7 @@ def _candidate(session: Session, case: ReconciliationCase) -> uuid.UUID | None:
         or not data.get("authors")
         or data.get("translators")
         or data.get("adapters")
-        or set(data) - {"title", "authors", "translators", "language", "genre", "adapters"}
+        or set(data) - _METADATA_CASE_FIELDS
     ):
         return None
     people = CreditPeople(session, review_nonexact=True)
@@ -55,6 +69,9 @@ def _has_conflicts(previous: dict, metadata: dict) -> bool:
     for key, value in metadata.items():
         if value in EMPTY:
             continue
+        if key in {"languages", "original_languages"}:
+            previous[key] = union_values(previous.get(key) or [], value)
+            continue
         known = previous.get(key)
         if key in {"original_title", "original_language", "based_on"} and known in EMPTY:
             return True
@@ -72,8 +89,7 @@ def _translation_candidate(session: Session, case: ReconciliationCase) -> tuple[
         or not data.get("authors")
         or not data.get("translators")
         or data.get("adapters")
-        or set(data)
-        - {"title", "authors", "translators", "language", "genre", "adapters", "based_on", "lineage_relation"}
+        or set(data) - _METADATA_CASE_FIELDS
         or not isinstance(based_on, dict)
         or set(based_on) != {"text_id"}
         or data.get("lineage_relation") != LineageRelation.TRANSLATION
@@ -184,6 +200,7 @@ def _compatible_metadata(session: Session, case: ReconciliationCase, target: Tex
     if source is not None:
         previous["original_title"] = source.title
         previous["original_language"] = source.languages[0] if source.languages else None
+        previous["original_languages"] = source.languages
         previous["original_subtitle"] = source.subtitle
     observations = []
     for observation in case.context.get("publisher_observations", []):

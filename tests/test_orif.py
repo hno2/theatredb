@@ -266,3 +266,12 @@ def test_orif_roundtrips_multiple_texts_per_production() -> None:
     assert staged["text"] is None
     assert [t["title"] for t in staged["texts"]] == ["Erstes Stück", "Zweites Stück"]
     assert [t["authors"] for t in staged["texts"]] == [["Autor Eins"], ["Autor Zwei"]]
+    assert [t["languages"] for t in staged["texts"]] == [[], []]
+
+
+@pytest.mark.parametrize("languages", [["de", "fr"], ["grc"]])
+def test_orif_preserves_single_work_multilingual_and_historical_language_codes(languages: list[str]) -> None:
+    production = {**TOSCA, "text": {**TOSCA["text"], "languages": languages}}
+    [staged] = validate_records(orif_document(THEATRE, [production]))
+    assert staged["text"]["languages"] == languages
+    assert staged["text"]["language"] == languages[0]

@@ -53,6 +53,7 @@ from frontend.management.merge import FIELD_LABELS
 from frontend.management.merge import format_value as _format
 from frontend.management.merge import styled as _styled
 from frontend.management.review_shortcuts import review_shortcut as _review_shortcut
+from frontend.management.theatertexte_mapping import render as render_theatertexte_mapping
 from frontend.management.uifactory import _actor_id
 from frontend.views.helpers import theatre_city, theatre_label
 from frontend.views.organization import (
@@ -1240,6 +1241,7 @@ def render_review_queue(kind: str | None = None) -> None:
 
 
 IMPORT_TAB = "Theater-JSON hochladen"
+MAPPING_TAB = "Theatertexte: Theater zuordnen"
 
 
 @st.fragment(run_every=3)
@@ -1256,11 +1258,15 @@ def _render_tabs() -> None:
     if processing:
         _review_progress(processing)
     kinds = ["production", "person", "text", "organization", "award"]
+    other_tabs = {
+        MAPPING_TAB: render_theatertexte_mapping,
+        IMPORT_TAB: _import_tab,
+        "Duplikate suchen / melden": _duplicates_tab,
+        "Erwähnungen in Beschreibungen": render_mentions,
+    }
     labels = [
         *[f"{KINDS[kind]} ({counts.get(kind, 0)})" for kind in kinds],
-        IMPORT_TAB,
-        "Duplikate suchen / melden",
-        "Erwähnungen in Beschreibungen",
+        *other_tabs,
     ]
     st.caption(f"{sum(counts.values())} insgesamt offen · Jeder Typ zeigt seine gesamte Prüfwarteschlange.")
     key = "reconciliation_tab"
@@ -1276,12 +1282,8 @@ def _render_tabs() -> None:
             with tab:
                 if index < len(kinds):
                     render_review_queue(kinds[index])
-                elif index == len(kinds):
-                    _import_tab()
-                elif index == len(kinds) + 1:
-                    _duplicates_tab()
                 else:
-                    render_mentions()
+                    other_tabs[labels[index]]()
 
 
 def render() -> None:

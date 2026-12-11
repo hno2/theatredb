@@ -9,21 +9,26 @@ from sqlmodel import Session, SQLModel, create_engine, select
 
 from backend import user_management
 from backend.ingestion import theatertexte
+from backend.ingestion.staging import StagedText
 from backend.ingestion.theatertexte import import_works, parse_detail, parse_listing, parse_performance
 from backend.models import (
+    EntitySource,
     EntityType,
     LineageRelation,
     Organization,
     Person,
     Production,
     ProductionMembership,
+    ProductionTag,
     ReconciliationCase,
+    Source,
     SourceRecord,
     Text,
     TextContribution,
     TextLineage,
 )
 from backend.reconciliation import _preview, approve_case_in_session
+from backend.taxonomy import sync_vocabulary
 
 URL = "https://www.theatertexte.de/nav/2/2/3/werk?verlag_id=example&wid=42"
 
@@ -62,6 +67,7 @@ def test_detail_extracts_work_and_history_without_publisher_contact_or_registrat
         "premiere": "1972-03-11",
         "organization": "Beispieltheater",
         "director": "Bernd Test",
+        "tags": ["UA"],
     }
     data = work.model_dump_json()
     assert all(value not in data for value in ("Nutzer registrieren", "Beispielstraße", "Telefon", "Bezugsbedingungen"))
@@ -69,9 +75,90 @@ def test_detail_extracts_work_and_history_without_publisher_contact_or_registrat
         "premiere": "1972-03-11",
         "organization": "Beispieltheater",
         "director": "Bernd Test",
+        "tags": ["UA"],
     }
     with pytest.raises(ValueError, match="Unexpected publisher or registration content"):
         parse_detail(HTML.replace("Beschreibung des Stücks", "Nutzer registrieren"), URL)
+
+
+@pytest.mark.parametrize(
+    ("line", "organization", "director", "tag", "city"),
+    [
+        (
+            "UA: UA: Städtische Bühnen Karl-Marx-Stadt (Chemnitz) 17.11.1956 Regie: Benno Besson",
+            "Städtische Bühnen Karl-Marx-Stadt (Chemnitz)",
+            "Benno Besson",
+            "UA",
+            None,
+        ),
+        (
+            "DSE: DSE:   Burgtheater (Akademietheater) Wien 17.11.1956",
+            "Burgtheater (Akademietheater) Wien",
+            None,
+            "DSE",
+            None,
+        ),
+        (
+            "U: 17.11.1956 Neues Theater Hannover (Regie: Benno Besson)",
+            "Neues Theater Hannover",
+            "Benno Besson",
+            "UA",
+            None,
+        ),
+        ("UA: 17.11.1956 Wien, Akademietheater", "Akademietheater", None, "UA", "Wien"),
+        (
+            "UA: U: 17.11.1956 Stockholms Stadsteater (R: Benno Besson)",
+            "Stockholms Stadsteater",
+            "Benno Besson",
+            "UA",
+            None,
+        ),
+    ],
+)
+def test_performance_separates_premiere_type_direction_and_city(line, organization, director, tag, city) -> None:
+    parsed = parse_performance(line)
+    assert parsed is not None
+    assert parsed["premiere"] == "1956-11-17"
+    assert parsed["organization"] == organization
+    assert parsed["director"] == director
+    assert parsed["tags"] == [tag]
+    assert parsed.get("address_locality") == city
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "UA: Theater 31.02.1956",
+        "UA: Theater ohne Datum",
+        "UA: Theater 17.11.1956 / 18.11.1956",
+        "UA: 17.11.1956 Theater DSE: Anderes Theater 1957",
+        "UA: 17.11.1956 Theater Regie:",
+    ],
+)
+def test_performance_keeps_invalid_or_ambiguous_dates_unparsed(line) -> None:
+    assert parse_performance(line) is None
+
+
+def test_trusted_titles_and_shared_first_names_do_not_queue_reviews() -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    works = [
+        theatertexte.Work(
+            text={"title": title, "authors": [author], "url": URL.replace("wid=42", f"wid={index}")},
+            publisher="Example",
+        )
+        for index, (title, author) in enumerate(
+            [("The long journey", "Ada One"), ("The long journeys", "Ada One"), ("The long journey", "Ada Two")]
+        )
+    ]
+    with Session(engine) as session:
+        assert import_works(session, works) == (3, 0)
+        assert import_works(session, works) == (3, 0)
+        assert len(session.exec(select(Text)).all()) == 3
+        assert {person.name for person in session.exec(select(Person))} == {"Ada One", "Ada Two"}
+        assert len(session.exec(select(TextContribution)).all()) == 3
+        assert not session.exec(select(ReconciliationCase)).all()
+    engine.dispose()
 
 
 def test_listing_count_and_identity_validation() -> None:
@@ -95,6 +182,323 @@ def test_detail_extracts_original_title_and_adapter_credits() -> None:
     assert work.text.original_title == "The Play"
     assert work.text.adapters == ["Peter Zadek", "Gottfried Greiffenhagen"]
     assert work.text.translators == ["Berta Test"]
+
+
+@pytest.mark.parametrize(
+    "creator",
+    [
+        "<i>Beispiel, Ada (Komponist:in)</i>",
+        "<i>Komponist:in: Beispiel, Ada</i>",
+        "<i>Beispiel, Ada</i><i>(Komponist:in)</i>",
+        "<i>Beispiel, Ada</i><i>(Komponist:innen)</i>",
+    ],
+)
+def test_composer_marker_preserves_separate_author_credits(creator) -> None:
+    html = HTML.replace("<i>Beispiel, Ada</i>", creator + "<br><i>Libretto, Berta</i><i>(Autor:in)</i>")
+    work = parse_detail(html, URL)
+    assert work.text.composers == ["Ada Beispiel"]
+    assert work.text.authors == ["Berta Libretto"]
+    assert "Komponist" not in " ".join(work.text.composers + work.text.authors)
+
+
+@pytest.mark.parametrize(
+    ("sidebar_fields", "keywords", "genres"),
+    [
+        ("<b>Mundart:</b> Bayerisch<br>", ["Mundart", "Mundart: Bayerisch"], ["Komödie"]),
+        ("<b>Mundart:</b> <i>Bayerisch</i><br>", ["Mundart", "Mundart: Bayerisch"], ["Komödie"]),
+        ("<b>Mundart:</b><br>", ["Mundart"], ["Komödie"]),
+        ("<b>Musik/Instrumentierung:</b> Klavier<br>", [], ["Komödie", "Musiktheater"]),
+        ("<b>Musik:</b> Ada Beispiel<br>", [], ["Komödie", "Musiktheater"]),
+        ("<b>Instrumentierung:</b><br>", [], ["Komödie", "Musiktheater"]),
+        ("<b>Orchestrierung:</b> Klavier<br>", [], ["Komödie", "Musiktheater"]),
+        (
+            "<b>Mundart:</b> Niederdeutsch<br><b>Instrumentierung:</b> Rockband<br>",
+            ["Mundart", "Mundart: Niederdeutsch"],
+            ["Komödie", "Musiktheater"],
+        ),
+        ("", [], ["Komödie"]),
+    ],
+)
+def test_sidebar_tags_keep_dialect_type_and_existing_genre_labels(sidebar_fields, keywords, genres) -> None:
+    html = HTML.replace(
+        "<p><b>Originalsprache:",
+        f"<p><span>Sprechtheater</span><span>Komödie</span></p><p>{sidebar_fields}</p><p><b>Originalsprache:",
+    )
+    work = parse_detail(html, URL)
+    assert work.text.keywords == keywords
+    assert work.text.genre_labels == genres
+    assert work.text.authors == ["Ada Beispiel"]
+    assert work.text.translators == ["Berta Test"]
+    assert work.text.original_language == "en"
+
+
+def test_detail_retains_full_work_metadata_and_explicit_credits() -> None:
+    html = HTML.replace(
+        "<p><b>Originalsprache:",
+        "<p><span>Musiktheater</span><span>Musical</span><span>ab 8 Jahre</span></p>"
+        "<p><b>Sprache:</b> Deutsch, Französisch<br>"
+        "<b>Werkangaben:</b> Nach dem Roman „Die Quelle“ von Ada Urtext / Songtexte von Berta Lied<br>"
+        "<b>Dauer:</b> 120 min, abendfüllend<br><b>Dekorationshinweis:</b> 2 Bilder<br>"
+        "<b>Instrumentierung:</b> Klavier und Flöte<br><b>Publikation:</b> Ausgabe 1988<br>"
+        "<b>Zusatzinformation:</b> Fassung 1990<br>Herausgeber: Editor, Ada<br>"
+        "<b>Rechtevertretung:</b> Beispiel Rechteagentur<br>"
+        "<b>Bstnr/Signatur:</b> AB 123<br><b>In TTX seit:</b> 01.02.2001<br></p>"
+        "<p><b>Originalsprache:",
+    ).replace("Englisch", "Altgriechisch")
+    text = parse_detail(html, URL).text
+    assert text.languages == ["de", "fr"]
+    assert text.original_languages == ["grc"]
+    assert text.genre == "musical"
+    assert text.suggested_min_age == 8
+    assert text.duration_minutes == 120
+    assert text.duration_note == "120 min, abendfüllend"
+    assert text.scenery_note == "2 Bilder"
+    assert text.instrumentation == "Instrumentierung: Klavier und Flöte"
+    assert text.publication_note == "Ausgabe 1988"
+    assert text.additional_note == "Fassung 1990 Herausgeber: Editor, Ada"
+    assert text.editors == ["Ada Editor"]
+    assert text.rights_note == "Beispiel Rechteagentur"
+    assert text.publisher_catalogue_number == "AB 123"
+    assert text.lyricists == ["Berta Lied"]
+    assert isinstance(text.based_on, StagedText)
+    assert text.based_on.title == "Die Quelle"
+    assert text.based_on.authors == ["Ada Urtext"]
+    assert text.based_on.genre == "novel"
+    assert text.published is None
+    assert text.source_metadata["fields"]["In TTX seit"] == "01.02.2001"
+
+
+@pytest.mark.parametrize(
+    ("cast", "expected"),
+    [
+        (
+            "0D, 3H (3 Darst.)",
+            {"women_min": 0, "women_max": 0, "men_min": 3, "men_max": 3, "total_cast_min": 3, "total_cast_max": 3},
+        ),
+        ("2-4D, 1 bis 3H", {"women_min": 2, "women_max": 4, "men_min": 1, "men_max": 3}),
+        (
+            "Damen/Anzahl: 15 \u2013 17 Herren/Anzahl: 7 \u2013 9",
+            {"women_min": 15, "women_max": 17, "men_min": 7, "men_max": 9},
+        ),
+        ("Alle Rollen flexibel besetzbar", {}),
+        ("4-2D", {}),
+        ("ca. 4D", {}),
+        ("3D oder 2H", {}),
+        ("mindestens 3D", {"women_min": 3, "women_max": None}),
+        ("max. 4H", {"men_min": None, "men_max": 4}),
+        (
+            "0D, 3H",
+            {"women_min": 0, "women_max": 0, "men_min": 3, "men_max": 3, "total_cast_min": 3, "total_cast_max": 3},
+        ),
+    ],
+)
+def test_cast_counts_keep_zero_ranges_and_unstructured_evidence(cast, expected) -> None:
+    metadata = {}
+    theatertexte._credit_fields(metadata, {"Besetzung": cast, "Besetzungshinweis": "Doppelrollen möglich"})
+    assert {key: value for key, value in metadata.items() if key != "cast_note"} == expected
+    if cast in {"0D, 3H (3 Darst.)", "2-4D, 1 bis 3H", "0D, 3H"}:
+        assert metadata["cast_note"] == "Doppelrollen möglich"
+    else:
+        assert metadata["cast_note"] == cast + "\nDoppelrollen möglich"
+
+
+@pytest.mark.parametrize(
+    ("line", "date", "precision", "organization"),
+    [
+        (
+            "UA 2005 Laurelgrove Theatre Company, Los Angeles",
+            "2005",
+            "year",
+            "Laurelgrove Theatre Company, Los Angeles",
+        ),
+        (
+            "UA: August 2007, Gartentheater Herrenhausen, Hannover",
+            "2007-08",
+            "month",
+            "Gartentheater Herrenhausen, Hannover",
+        ),
+        ("DE: 14.10.1973 Berlin, Schiller-Theater", "1973-10-14", None, "Berlin, Schiller-Theater"),
+        ("UA am 05.10.2023, Beispieltheater", "2023-10-05", None, "Beispieltheater"),
+        ("UA: Beispieltheater 17. November 1956", "1956-11-17", None, "Beispieltheater"),
+        ("UA: 11.1956 Beispieltheater", "1956-11", "month", "Beispieltheater"),
+    ],
+)
+def test_performance_preserves_partial_dates_and_additional_formats(line, date, precision, organization) -> None:
+    parsed = parse_performance(line)
+    assert parsed is not None
+    assert parsed["premiere"] == date
+    assert parsed.get("premiere_precision") == precision
+    if "Schiller" in organization:
+        assert parsed["organization"] == "Schiller-Theater"
+        assert parsed["address_locality"] == "Berlin"
+    else:
+        assert parsed["organization"] == organization
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "UA: 1972/73 Beispieltheater",
+        "UA: 1972-1973 Beispieltheater",
+        "UA: 13.1972 Beispieltheater",
+        "UA: Mai 1972",
+        "UA: 1972 Beispieltheater, Wiederaufnahme 1973",
+    ],
+)
+def test_partial_performance_dates_require_one_valid_date_and_a_venue(line) -> None:
+    assert parse_performance(line) is None
+
+
+def test_old_snapshots_recover_metadata_and_partial_date_proposals_without_download() -> None:
+    work = parse_detail(HTML, URL)
+    old = work.text.model_dump(mode="json", exclude_none=True)
+    old.pop("languages", None)
+    old.pop("original_languages", None)
+    sidebar = old["source_metadata"]["sidebar"]
+    old["source_metadata"]["sidebar"] = sidebar.replace(
+        "Originalsprache:", "Sprache:\nDeutsch\nDauer:\n95 min\nOriginalsprache:"
+    )
+    work = theatertexte.Work(
+        text=old, publisher=work.publisher, performance_history=["UA: August 2007, Beispieltheater"]
+    )
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        assert import_works(session, [work]) == (1, 1)
+        imported = session.exec(select(Text).where(Text.title == "Ein Stück")).one()
+        assert imported.languages == ["de"]
+        assert imported.duration_minutes == 95
+        case = session.exec(
+            select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.PRODUCTION)
+        ).one()
+        assert case.incoming["premiere"].startswith("2007-08")
+        assert case.incoming["premiere_precision"] == "month"
+        assert import_works(session, [work]) == (1, 1)
+        assert (
+            len(
+                session.exec(
+                    select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.PRODUCTION)
+                ).all()
+            )
+            == 1
+        )
+    engine.dispose()
+
+
+def test_unbolded_cast_labels_and_detailed_notes_do_not_replace_source_counts() -> None:
+    html = HTML.replace(
+        "<p><b>Originalsprache:",
+        "<p><b>Besetzung:</b>5D, 2H<br><b>Besetzungshinweis:</b>Besetzung:<br>"
+        "Damen: 4 - 5<br>Herren: 2 - 3<br>Rollen:<br>A, B, C</p><p><b>Originalsprache:",
+    )
+    work = parse_detail(html, URL)
+    assert work.text.source_metadata["fields"]["Besetzung"] == "5D, 2H"
+    assert (work.text.women_min, work.text.women_max, work.text.men_min, work.text.men_max) == (4, 5, 2, 3)
+    assert work.text.total_cast_min is None
+    replayed = theatertexte.reparse_work(work)
+    assert replayed.text == work.text
+
+
+def test_cast_note_range_is_not_flattened_to_header_maximum() -> None:
+    metadata = {}
+    theatertexte._credit_fields(metadata, {"Besetzung": "7 Darst.", "Besetzungshinweis": "1 - 7 Darsteller"})
+    assert metadata["total_cast_min"] == 1
+    assert metadata["total_cast_max"] == 7
+
+
+def test_old_fixed_cast_with_flexible_note_requires_review() -> None:
+    work = theatertexte.Work(
+        text={
+            "title": "Play",
+            "url": URL,
+            "women_min": 4,
+            "women_max": 4,
+            "source_metadata": {"fields": {"Besetzung": "4D", "Besetzungshinweis": "Titelrolle wahlweise besetzbar"}},
+        },
+        publisher="Example",
+    )
+    recovered = theatertexte.reparse_work(work).text
+    assert recovered.women_min is None and recovered.women_max is None
+    assert recovered.review_reason is not None
+
+
+def test_semicolon_names_plural_roles_and_conflicting_language_need_review() -> None:
+    html = HTML.replace(
+        "<i>Beispiel, Ada</i>",
+        "<i>Beispiel, Ada; Test, Berta</i><i>(Autor:innen)</i>",
+    ).replace(
+        "<p><b>Originalsprache:",
+        "<p><b>Sprache:</b> Deutsch, Englisch<br><b>Zusatzinformation:</b>"
+        "Das Stück liegt noch nicht in deutscher Übersetzung vor.</p><p><b>Originalsprache:",
+    )
+    work = parse_detail(html, URL)
+    assert work.text.authors == ["Ada Beispiel", "Berta Test"]
+    assert work.text.languages == ["de", "en"]
+    assert work.text.review_reason is not None
+    assert "Zusatzinformation" in work.text.review_reason
+
+
+def test_premiere_release_status_and_postfixed_credits_survive_replay_and_import() -> None:
+    work = parse_detail(HTML.replace("SEA: Stadttheater", "Frei zur DSE<br>SEA: Stadttheater"), URL)
+    assert work.text.released_for_udse is True
+    assert theatertexte.reparse_work(work).text.rights_note == work.text.rights_note
+    work = work.model_copy(
+        update={
+            "performance_history": [
+                "Uraufführung: 01.03.2000, Beispieltheater · Ada Regie, Regie · Berta Bühne, Ausstattung · C. Musik, Leitung"
+            ]
+        }
+    )
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        assert import_works(session, [work]) == (1, 1)
+        org_case = session.exec(
+            select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.ORGANIZATION)
+        ).one()
+        assert org_case.incoming["name"] == "Beispieltheater"
+        case = session.exec(
+            select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.PRODUCTION)
+        ).one()
+        assert {credit["role"] for credit in case.context["credits"]} == {"director", "set_designer", "other"}
+        assert case.context["directors"] == ["Ada Regie"]
+    engine.dispose()
+
+
+def test_composer_and_sidebar_tags_survive_import_and_replay() -> None:
+    html = (
+        HTML.replace(
+            "<i>Beispiel, Ada</i>",
+            "<i>Beispiel, Ada</i><i>(Komponist:in)</i><br><i>Libretto, Berta</i><i>(Autor:in)</i>",
+        )
+        .replace("<span>(The Play)</span>", "")
+        .replace("<b>Übersetzer:in(nen):</b> Test, Berta<br>", "")
+        .replace(
+            "<p><b>Originalsprache:",
+            "<p><span>Musiktheater</span><span>Musiktheater, Musical</span></p>"
+            "<p><b>Mundart:</b> Schwäbisch<br><b>Musik/Instrumentierung:</b> Rockband<br></p>"
+            "<p><b>Originalsprache:",
+        )
+    )
+    work = parse_detail(html, URL).model_copy(update={"performance_history": []})
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        import_works(session, [work])
+        import_works(session, [work])
+        text = session.exec(select(Text)).one()
+        assert text.keywords == ["Mundart", "Mundart: Schwäbisch"]
+        assert text.genre_labels == ["Musiktheater", "Musical"]
+        people = {person.id: person.name for person in session.exec(select(Person))}
+        assert {(people[credit.person_id], credit.role) for credit in session.exec(select(TextContribution))} == {
+            ("Ada Beispiel", "composer"),
+            ("Berta Libretto", "author"),
+        }
+        assert not session.exec(select(ReconciliationCase)).all()
+        observation = session.exec(select(SourceRecord).join(Source).where(Source.name == "theatertexte.de")).one()
+        assert observation.payload["source_metadata"]["fields"]["Mundart"] == "Schwäbisch"
+        assert observation.payload["source_metadata"]["fields"]["Musik/Instrumentierung"] == "Rockband"
+    engine.dispose()
 
 
 def test_hamlet_import_creates_original_and_separate_adaptation_and_translation() -> None:
@@ -142,6 +546,14 @@ def test_hamlet_import_creates_original_and_separate_adaptation_and_translation(
         import_works(session, [first, second])
         assert len(session.exec(select(TextLineage)).all()) == 2
         assert len(session.exec(select(Text)).all()) == 3
+        original_sources = session.exec(select(EntitySource).where(EntitySource.entity_id == root_id)).all()
+        sources = {source.id: source.name for source in session.exec(select(Source))}
+        assert {sources[link.source_id]: link.external_url for link in original_sources} == {
+            "theatertexte.de": URL,
+            "Beispiel Verlag": "https://publisher.example/works/42",
+        }
+        assert all(link.external_id is None for link in original_sources)
+        assert all(record.entity_id != root_id for record in session.exec(select(SourceRecord)))
     engine.dispose()
 
 
@@ -225,14 +637,16 @@ def test_distinct_ambiguous_publisher_records_keep_separate_review_keys() -> Non
     engine.dispose()
 
 
-def test_performance_import_queues_separate_reviewable_productions_and_credits() -> None:
+@pytest.mark.parametrize(("tag", "tag_code"), [("SEA", "premiere.sea"), ("DE", "premiere.de")])
+def test_performance_import_queues_separate_reviewable_productions_and_credits(tag, tag_code) -> None:
     engine = create_engine("sqlite://")
     SQLModel.metadata.create_all(engine)
     with Session(engine) as session:
+        sync_vocabulary(session)
         organization = Organization(name="Beispieltheater")
         session.add(organization)
         session.flush()
-        work = parse_detail(HTML, URL)
+        work = parse_detail(HTML.replace("SEA:", f"{tag}:"), URL)
         assert import_works(session, [work]) == (1, 2)
         assert import_works(session, [work]) == (1, 2)
         productions = session.exec(
@@ -248,6 +662,11 @@ def test_performance_import_queues_separate_reviewable_productions_and_credits()
         assert director is not None and director.incoming["name"] == "Bernd Test"
         assert first.context["credits"][0]["role"] == "director"
         assert first.context["external_url"] is None
+        for case in productions:
+            assert _preview(session, case, None)["sources"]["right"] == [{"name": "theatertexte.de", "url": URL}]
+            assert case.incoming["url"] == URL
+        assert first.incoming["tags"] == ["UA"]
+        assert second.incoming["tags"] == [tag]
         assert len(session.exec(select(SourceRecord)).all()) == 2
         for case in productions:
             for dependency in case.context.get("dependencies", []):
@@ -267,6 +686,72 @@ def test_performance_import_queues_separate_reviewable_productions_and_credits()
             approve_case_in_session(session, case.id, revision=preview["revision"], actor_id="test", allow_create=True)
         assert len(session.exec(select(Production)).all()) == 2
         assert len(session.exec(select(ProductionMembership)).all()) == 2
+        assert all(production.url == URL for production in session.exec(select(Production)))
+        assert {tag.tag_code for tag in session.exec(select(ProductionTag))} == {"premiere.ua", tag_code}
+    engine.dispose()
+
+
+def test_multiple_premieres_in_one_line_stay_separate() -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    work = theatertexte.Work(
+        text={"title": "Play", "authors": ["Author"], "url": URL},
+        publisher="Example",
+        performance_history=[
+            "UA: 17.11.1956 Erstes Theater / DSE: 18.11.1957 Zweites Theater",
+            "UA: 1974 Théâtre de Nice. DSE: Stadttheater Luzern, 24.11.1988. R: Jörg Schulze",
+        ],
+    )
+    with Session(engine) as session:
+        assert import_works(session, [work]) == (1, 4)
+        assert import_works(session, [work]) == (1, 4)
+        names = {
+            case.incoming["name"]
+            for case in session.exec(
+                select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.ORGANIZATION)
+            )
+        }
+        assert names == {"Erstes Theater", "Zweites Theater", "Stadttheater Luzern", "Théâtre de Nice"}
+        productions = session.exec(
+            select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.PRODUCTION)
+        ).all()
+        assert len(productions) == 4
+        assert {case.incoming["premiere"][:10]: case.incoming["tags"] for case in productions} == {
+            "1956-11-17": ["UA"],
+            "1957-11-18": ["DSE"],
+            "1974-01-01": ["UA"],
+            "1988-11-24": ["DSE"],
+        }
+    engine.dispose()
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_city_first_performance_keeps_organization_location(existing) -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    work = theatertexte.Work(
+        text={"title": "Play", "authors": ["Author"], "url": URL},
+        publisher="Example",
+        performance_history=["DSE: 17.11.1956 Wien, Akademietheater"],
+    )
+    with Session(engine) as session:
+        local = Organization(name="Akademietheater", address_locality="Wien")
+        session.add(Organization(name="Akademietheater", address_locality="München"))
+        if existing:
+            session.add(local)
+        session.flush()
+        import_works(session, [work])
+        case = session.exec(
+            select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.PRODUCTION)
+        ).one()
+        if existing:
+            assert case.incoming["organization_id"] == str(local.id)
+        else:
+            organization = session.exec(
+                select(ReconciliationCase).where(ReconciliationCase.entity_type == EntityType.ORGANIZATION)
+            ).one()
+            assert organization.incoming == {"name": "Akademietheater", "address_locality": "Wien"}
+        assert case.incoming["tags"] == ["DSE"]
     engine.dispose()
 
 

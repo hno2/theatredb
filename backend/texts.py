@@ -254,7 +254,7 @@ def add_title(session: Session, text: Text, title: str, language: str | None = N
         raise ValueError("Text title must not be empty")
     if language is not None:
         language = normalize_text_languages([language])[0]
-        if language == "mul":
+        if language == "mul" or len(language) != 2:
             raise ValueError("Title language must be a two-letter code")
     session.add(text)
     session.flush()
@@ -790,7 +790,7 @@ def _choose_family_text(
             root_authors = _names(session, roots, "author")
             if not root_authors and payload["authors"] and len(roots) == 1:
                 people.add_credits(roots[0], payload["authors"], "author")
-            add_title(session, selected, title, language if language != "mul" else None)
+            add_title(session, selected, title, language if language and len(language) == 2 else None)
             return selected
     return _link_case(session, payload, matching, "Select the most specific known text.")
 
@@ -801,6 +801,18 @@ def _resolve_translation(
     translator_names = {normalize(name) for name in payload["translators"]}
     adapter_names = {normalize(name) for name in payload.get("adapters", [])}
     language = payload["language"]
+    if not language and all(normalize(text.title) != normalize(payload["title"]) for text in family):
+        title_languages = set(
+            session.exec(
+                select(TextTitle.language).where(
+                    col(TextTitle.text_id).in_([text.id for text in family]),
+                    TextTitle.normalized == normalize(payload["title"]),
+                    col(TextTitle.language).is_not(None),
+                )
+            ).all()
+        )
+        if len(title_languages) == 1:
+            language = title_languages.pop()
     matches = [
         text
         for text in family
@@ -809,7 +821,7 @@ def _resolve_translation(
         and (not language or not text.languages or text.languages[0] == language.lower())
     ]
     if len(matches) == 1:
-        add_title(session, matches[0], payload["title"], language if language != "mul" else None)
+        add_title(session, matches[0], payload["title"], language if language and len(language) == 2 else None)
         return matches[0]
     if len(matches) > 1:
         return _link_case(session, payload, matches, "Several texts share these translator credits.")
@@ -826,7 +838,9 @@ def _resolve_translation(
         return _link_case(session, payload, roots, "Several possible source texts for this translation.")
     if _names(session, roots, "translator") or _names(session, roots, "adapter"):
         return _link_case(session, payload, roots, "Confirm the original work before adding a version.")
-    text = Text.model_validate({"title": payload["title"], "languages": [language or "de"], "genre": roots[0].genre})
+    text = Text.model_validate(
+        {"title": payload["title"], "languages": [language] if language else [], "genre": roots[0].genre}
+    )
     session.add(text)
     session.flush()
     people.add_credits(text, payload["translators"], "translator")
@@ -844,12 +858,16 @@ def resolve_staged_text(
     people = people or CreditPeople(session)
     original_title = data.get("original_title")
     authors = data.get("authors", [])
+    original_languages = _metadata_languages(data, "original_languages", "original_language")
+    languages = _metadata_languages(data, "languages", "language")
+    language = languages[0] if languages else None
+    original_language = original_languages[0] if original_languages else None
     if original_title:
         root = resolve_text(
             session,
             original_title,
             authors,
-            language=data.get("original_language"),
+            language=original_language,
             based_on=data.get("based_on"),
             people=people,
             genre=data.get("genre"),
@@ -865,7 +883,7 @@ def resolve_staged_text(
                 "authors": authors,
                 "translators": data.get("translators", []),
                 "adapters": data.get("adapters", []),
-                "language": data.get("language"),
+                "language": language,
                 "lineage_relation": (
                     LineageRelation.ADAPTATION.value if data.get("adapters") else LineageRelation.TRANSLATION.value
                 ),
@@ -893,7 +911,7 @@ def resolve_staged_text(
             data["title"],
             authors,
             data.get("translators", []),
-            data.get("language"),
+            language,
             root,
             people=people,
             adapters=data.get("adapters", []),
@@ -906,7 +924,7 @@ def resolve_staged_text(
             data["title"],
             authors,
             data.get("translators", []),
-            data.get("language"),
+            language,
             data.get("based_on"),
             people=people,
             adapters=data.get("adapters", []),
@@ -917,6 +935,16 @@ def resolve_staged_text(
         fill_text_metadata(session, result, data)
         for role in ("composer", "lyricist", "adapter", "editor"):
             people.add_credits(result, data.get(f"{role}s", []), role)
+        session.add(result)
+    else:
+        result.incoming = {
+            **result.incoming,
+            **{
+                key: data[key]
+                for key in (*TEXT_METADATA_FIELDS, "language", "original_language", "original_languages")
+                if key in data and data[key] not in (None, "", [], {})
+            },
+        }
         session.add(result)
     return result
 
@@ -1079,6 +1107,16 @@ TEXT_METADATA_FIELDS = (
     "published_precision",
     "subtitle",
     "subtitle_en",
+    "duration_minutes",
+    "duration_note",
+    "scenery_note",
+    "instrumentation",
+    "work_note",
+    "publication_note",
+    "rights_note",
+    "publisher_catalogue_number",
+    "additional_note",
+    "languages",
     "keywords",
     "genre_labels",
     "women_min",
@@ -1102,13 +1140,22 @@ TEXT_METADATA_FIELDS = (
 )
 
 
+def _metadata_languages(data: dict, plural: str, singular: str) -> list[str]:
+    values = data.get(plural) or ([data[singular]] if data.get(singular) else [])
+    return normalize_text_languages(values)
+
+
 def fill_text_metadata(session: Session, text: Text, data: dict) -> None:
     """Fill unknown text fields and add attested title variants without overwriting edits."""
     updates = {
         key: data[key]
         for key in TEXT_METADATA_FIELDS
+        if key != "languages"
         if getattr(text, key) in (None, "", []) and data.get(key) not in (None, "", [])
     }
+    languages = _metadata_languages(data, "languages", "language")
+    if languages:
+        updates["languages"] = normalize_text_languages([*(text.languages or []), *languages])
     if "published" in updates:
         updates["published_precision"] = data.get("published_precision")
     if updates:
@@ -1116,6 +1163,15 @@ def fill_text_metadata(session: Session, text: Text, data: dict) -> None:
         for key in updates:
             setattr(text, key, getattr(validated, key))
         session.add(text)
+    original_languages = _metadata_languages(data, "original_languages", "original_language")
+    if original_languages:
+        roots = family_roots(session, text.id)
+        if len(roots) == 1:
+            root = roots[0]
+            merged = normalize_text_languages([*(root.languages or []), *original_languages])
+            if merged != root.languages:
+                root.languages = merged
+                session.add(root)
     for title in data.get("titles", []):
         add_title(session, text, title["title"], title.get("language"))
 
@@ -1227,10 +1283,11 @@ def resolve_text_case(
 
 
 def _create_reviewed_text(session: Session, case: ReconciliationCase) -> Text:
+    languages = case.incoming.get("languages") or ([case.incoming["language"]] if case.incoming.get("language") else [])
     text = Text.model_validate(
         {
             **{key: value for key, value in case.incoming.items() if key in Text.model_fields and key != "id"},
-            "languages": [case.incoming["language"]] if case.incoming.get("language") else [],
+            "languages": languages,
         }
     )
     session.add(text)
@@ -1337,9 +1394,11 @@ def _reviewed_text(session: Session, case: ReconciliationCase, text: Text, actor
         people.add_credits(roots[0], case.incoming.get("authors", []), "author")
     if title := case.incoming.get("title"):
         language = case.incoming.get("language")
-        add_title(session, text, title, language if language != "mul" else None)
+        add_title(session, text, title, language if language and len(language) == 2 else None)
+
     for role in ("translator", "composer", "lyricist", "adapter", "editor"):
         people.add_credits(text, case.incoming.get(f"{role}s", []), role)
+    fill_text_metadata(session, text, case.incoming)
     return text
 
 

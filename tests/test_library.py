@@ -301,6 +301,7 @@ def test_anonymous_actions_nudge_and_write_nothing(app_db):
 def test_text_page_shows_description_and_library_actions(monkeypatch):
     monkeypatch.setattr(text_view, "stagings", lambda _: [])
     monkeypatch.setattr(text_view, "source_author_links", lambda _: [])
+    monkeypatch.setattr(text_view, "get_text_family_cards", lambda _: [])
     actions = []
     monkeypatch.setattr(text_view, "render_actions", lambda *args: actions.append(args))
     app = AppTest.from_string(

@@ -803,7 +803,7 @@
         "original_language": {
           "anyOf": [
             {
-              "pattern": "^(?:[a-z]{2}|mul)$",
+              "pattern": "^(?:[a-z]{2,3}|mul)$",
               "type": "string"
             },
             {
@@ -812,6 +812,14 @@
           ],
           "default": null,
           "title": "Original Language"
+        },
+        "original_languages": {
+          "items": {
+            "pattern": "^(?:[a-z]{2,3}|mul)$",
+            "type": "string"
+          },
+          "title": "Original Languages",
+          "type": "array"
         },
         "authors": {
           "items": {
@@ -880,7 +888,7 @@
         "language": {
           "anyOf": [
             {
-              "pattern": "^(?:[a-z]{2}|mul)$",
+              "pattern": "^(?:[a-z]{2,3}|mul)$",
               "type": "string"
             },
             {
@@ -889,6 +897,14 @@
           ],
           "default": null,
           "title": "Language"
+        },
+        "languages": {
+          "items": {
+            "pattern": "^(?:[a-z]{2,3}|mul)$",
+            "type": "string"
+          },
+          "title": "Languages",
+          "type": "array"
         },
         "genre": {
           "anyOf": [
@@ -1063,6 +1079,105 @@
           "default": null
         },
         "cast_note_en": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NonEmptyText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "duration_minutes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NonNegativeInt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "duration_note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NonEmptyText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "scenery_note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NonEmptyText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "instrumentation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NonEmptyText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "work_note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NonEmptyText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "publication_note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NonEmptyText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rights_note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NonEmptyText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "publisher_catalogue_number": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NonEmptyText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "additional_note": {
           "anyOf": [
             {
               "$ref": "#/$defs/NonEmptyText"

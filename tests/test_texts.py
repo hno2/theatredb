@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import uuid
 
@@ -756,10 +757,12 @@ def test_migration_backfills_titles_languages_relations_and_source_authors(tmp_p
         command.upgrade(config, "0023")
         assert "language" not in {column["name"] for column in inspect(connection).get_columns("text")}
     with Session(engine) as migrated:
-        assert len(migrated.exec(select(Text)).all()) == 3
+        assert migrated.connection().execute(sql("SELECT COUNT(*) FROM text")).scalar_one() == 3
         assert len(migrated.exec(select(TextTitle)).all()) == 3
-        original = migrated.get(Text, uuid.UUID(first))
-        assert original is not None and original.languages == ["en"]
+        original = (
+            migrated.connection().execute(sql("SELECT languages FROM text WHERE id=:id"), {"id": first}).scalar_one()
+        )
+        assert json.loads(original) == ["en"]
         rows = migrated.exec(select(TextLineage)).all()
         assert all(row.relation == "based_on" for row in rows)
         assert any(row.notes == "Keep\nOriginal relation: unmapped" for row in rows)
