@@ -168,6 +168,7 @@ def test_selected_text_shows_family_and_productions(db):
     assert not app.exception
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.query_params["tab"] = "Werkfamilie & Verknüpfungen"
     app.run()
     assert not app.exception
     assert any("Übersetzung" in item.value for item in app.text)
@@ -216,6 +217,7 @@ def test_title_variant_editor_preserves_main_title(db):
     app = AppTest.from_file(str(TEXT_APP)).run()
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.query_params["tab"] = "Titelvarianten"
     app.run()
     editor_key = f"titles_{text_id}_0"
     app.session_state[editor_key] = {"edited_rows": {}, "added_rows": [], "deleted_rows": [0]}
@@ -247,6 +249,73 @@ def test_languages_inline_autosave_validates_list(db):
     with Session(db) as session:
         saved = session.get(Text, text_id)
         assert saved is not None and saved.languages == ["en", "de"]
+
+
+def test_text_edit_groups_empty_fields_and_saves_multiline_metadata(db):
+    text = Text(
+        title="Example",
+        languages=["en"],
+        genre="play",
+        description="Old description",
+        keywords=["Existing"],
+        genre_labels=["Comedy"],
+        duration_minutes=0,
+        foreign_rights=False,
+        rights_note="Contact publisher",
+    )
+    text_id = text.id
+    with Session(db) as session:
+        session.add_all([text, Text(title="Other", women_min=2)])
+        session.commit()
+    app = AppTest.from_file(str(TEXT_APP)).run()
+    key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
+    app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.run()
+    assert not app.exception
+    assert [tab.label for tab in app.tabs] == [
+        "Edit",
+        "Werkfamilie & Verknüpfungen",
+        "Titelvarianten",
+        "Normdaten",
+        "Authors & Contributions :grey-badge[0]",
+    ]
+    assert not any(widget.label == "Credit einfügen" for widget in app.text_area)
+    secondary = next(expander for expander in app.expander if expander.label == "Weitere Angaben")
+    hidden_keys = {widget.key for widget in secondary.text_input}
+    prefix = f"edit_text_{text_id}_field_"
+    assert f"{prefix}scenery_note" in hidden_keys
+    assert f"{prefix}women_min" in hidden_keys
+    assert f"{prefix}rights_note" not in hidden_keys
+    assert f"{prefix}duration_minutes" not in hidden_keys
+    assert not any(widget.key == f"{prefix}foreign_rights" for widget in secondary.checkbox)
+    assert next(widget for widget in app.checkbox if widget.key == f"{prefix}foreign_rights").value is False
+    assert [widget.label for widget in app.text_input if widget.key and widget.key.startswith(prefix)][:2] == [
+        "Title",
+        "Subtitle",
+    ]
+    description = app.text_area(key=f"{prefix}description")
+    description.set_value("First paragraph\n\nSecond paragraph")
+    app.text_input(key=f"{prefix}scenery_note").set_value("Two rooms")
+    for name, new_value in (("keywords", "New keyword"), ("genre_labels", "New genre detail")):
+        widget = app.multiselect(key=f"{prefix}{name}")
+        assert widget.proto.accept_new_options
+        widget.options.append(new_value)
+        widget.select(new_value)
+    next(button for button in app.button if button.label == "Save").click().run()
+    assert not app.exception
+    with Session(db) as session:
+        saved = session.get(Text, text_id)
+        assert saved is not None
+        assert saved.description == "First paragraph\n\nSecond paragraph"
+        assert saved.keywords == ["Existing", "New keyword"]
+        assert saved.genre_labels == ["Comedy", "New genre detail"]
+        assert saved.scenery_note == "Two rooms"
+        assert (saved.genre, saved.duration_minutes, saved.foreign_rights, saved.rights_note) == (
+            "play",
+            0,
+            False,
+            "Contact publisher",
+        )
 
 
 def test_switching_productions_preserves_each_text_choice(db):
@@ -286,6 +355,7 @@ def test_credit_preview_resolves_translation_and_production_fassung(db):
     app = AppTest.from_file(str(TEXT_APP)).run()
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.query_params["tab"] = "Werkfamilie & Verknüpfungen"
     app.run()
     next(widget for widget in app.text_area if widget.label == "Credit einfügen").set_value(
         "von Alice / Deutsch von Bob / Fassung von Carol"
@@ -335,6 +405,7 @@ def test_ai_preview_is_opt_in_and_does_not_repeat_requests(db, monkeypatch):
     app = AppTest.from_file(str(TEXT_APP)).run()
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.query_params["tab"] = "Werkfamilie & Verknüpfungen"
     app.run()
     next(widget for widget in app.text_area if widget.label == "Credit einfügen").set_value("unrecognized")
     app.run()
@@ -357,6 +428,7 @@ def test_ambiguous_credit_preserves_production_and_original_input(db, credit, ad
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     index = list(map(str, app.dataframe[0].value.index)).index(str(first_id))
     app.session_state[key] = {"edited_rows": {index: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.query_params["tab"] = "Werkfamilie & Verknüpfungen"
     app.run()
     next(widget for widget in app.text_area if widget.label == "Credit einfügen").set_value(credit)
     app.run()
@@ -398,6 +470,7 @@ def test_credit_source_is_linked_only_when_selected(db):
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     target_index = app.dataframe[0].value["title"].tolist().index("Target")
     app.session_state[key] = {"edited_rows": {target_index: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.query_params["tab"] = "Werkfamilie & Verknüpfungen"
     app.run()
     next(widget for widget in app.text_area if widget.label == "Credit einfügen").set_value("von Alice / nach Jane")
     app.run()
@@ -429,6 +502,7 @@ def test_ai_title_requires_explicit_verification(db, monkeypatch):
     app = AppTest.from_file(str(TEXT_APP)).run()
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.query_params["tab"] = "Titelvarianten"
     app.run()
     next(button for button in app.button if button.label == "KI-Titelvorschläge abrufen").click()
     app.run()
@@ -460,6 +534,7 @@ def test_wikidata_enrichment_requires_button(db, monkeypatch):
     app = AppTest.from_file(str(TEXT_APP)).run()
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.query_params["tab"] = "Normdaten"
     app.run()
     assert not calls
     buttons = [b for b in app.button if b.label == "Bestätigen & übernehmen"]
@@ -488,6 +563,7 @@ def test_ai_orphan_proposal_creates_review_case(db, monkeypatch):
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     target_index = app.dataframe[0].value["title"].tolist().index("Target")
     app.session_state[key] = {"edited_rows": {target_index: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
+    app.query_params["tab"] = "Werkfamilie & Verknüpfungen"
     app.run()
     next(widget for widget in app.multiselect if widget.label == "Mögliche Vorlagen für KI-Prüfung").select(
         str(source_id)

@@ -114,6 +114,7 @@ class _FieldUI:
     related_people_role: str | None = None
     related_people_label: str = "People"
     fk_labels: Callable[[list], dict[str, str]] | None = None
+    advanced: bool = False
 
 
 @dataclass
@@ -224,7 +225,8 @@ def _build_fields(model_cls: type[SQLModel], *, field_overrides: dict | None = N
                 label=str(ov.get("label", name.replace("_", " ").title())),
                 kind=kind,
                 optional=optional,
-                options=list(ov["options"]) if "options" in ov else None,
+                advanced=bool(ov.get("advanced")),
+                options=list(ov["options"]) if ov.get("options") is not None else None,
                 option_labels=ov.get("option_labels"),
                 fk_model=ov.get("fk_model"),
                 fk_display=str(ov.get("fk_display", "name")),
@@ -234,7 +236,7 @@ def _build_fields(model_cls: type[SQLModel], *, field_overrides: dict | None = N
                 fk_labels=ov.get("fk_labels"),
             )
         )
-    return fields
+    return sorted(fields, key=lambda field: field_overrides.get(field.name, {}).get("order", len(fields)))
 
 
 def _render_fk_select(field: _FieldUI, d: FormValue, *, form_key: str, accept_new: bool = True) -> FormValue:
@@ -444,6 +446,8 @@ def _resolve_form_values(fields: list[_FieldUI], values: dict[str, Any]) -> dict
 
 
 def _render_text(field: _FieldUI, d: str | None, key: str) -> FormValue:
+    if field.kind == "long_text":
+        return st.text_area(field.label, value=d or "", key=key, height=240).strip() or None
     return st.text_input(field.label, value="" if d is None else d, key=key).strip() or None
 
 
@@ -1388,7 +1392,16 @@ def _render_edit_form(
     edit_errors: _FormErrors = _FormErrors.load(edit_form_key)
     _render_fk_search_fields(fields, edit_form_key)
     with st.form(edit_form_key, clear_on_submit=False):
-        vals = _render_form_fields(model_cls, fields, sel_row, edit_form_key, edit_errors.fields)
+        visible, secondary = [], []
+        for field in fields:
+            value = st.session_state.get(_field_key(edit_form_key, field.name), sel_row.get(field.name))
+            empty = value in (None, "", []) or (isinstance(value, float) and math.isnan(value))
+            hidden = field.advanced and empty and field.name not in edit_errors.fields
+            (secondary if hidden else visible).append(field)
+        vals = _render_form_fields(model_cls, visible, sel_row, edit_form_key, edit_errors.fields)
+        if secondary:
+            with st.expander("Weitere Angaben"):
+                vals.update(_render_form_fields(model_cls, secondary, sel_row, edit_form_key, edit_errors.fields))
         save, delete = st.columns(2)
         if edit_errors.global_error:
             st.error(edit_errors.global_error)
@@ -1715,6 +1728,8 @@ def render_sqlmodel_crud(
             - label: Optional explicit label for the field
             - options: For select fields, the list of options to choose from
             - exclude: If true, the field will be excluded from the UI
+            - order: Sort fields by importance (lower values first)
+            - advanced: Collapse empty fields in the edit form; retain populated fields and errors
         inline_relations: Optional list of child relation configs. Each config dict:
             - model: child SQLModel class
             - fk_field: field name on child pointing to parent id

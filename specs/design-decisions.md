@@ -46,6 +46,10 @@ Short record of current design choices and constraints.
   preserve Unicode behavior.
 - Use native Streamlit tabs and run only the active review panel. Save edits
   before switching tabs; inactive widgets follow Streamlit cleanup.
+- Text details separate metadata, work family, productions, and sources. Editing
+  shows core fields first and collapses only empty secondary fields. Main genre
+  remains one controlled category; genre details and keywords accept multiple
+  existing or new values.
 - Combine homepage metrics into one SQL statement. Keep counts live instead
   of adding cache invalidation.
 - Show all matching organizations on the homepage without pagination. Only

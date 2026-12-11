@@ -7,6 +7,7 @@ from streamlit.testing.v1 import AppTest
 from backend.models import LineageRelation, Person, Production, ProductionText, Text, TextContribution, TextLineage
 from backend.texts import credit_line
 from frontend.management import texts
+from frontend.views import text as text_view
 
 
 def test_public_text_details_show_publisher_metadata() -> None:
@@ -31,6 +32,40 @@ def test_public_text_details_show_publisher_metadata() -> None:
     assert not app.exception
     displayed = "\n".join(element.value for element in app.text)
     assert all(value in displayed for value in ("90\u2013100 minutes", "95 min", "K-42", "Sidebar detail"))
+
+
+def test_public_text_tabs_render_only_active_panel(monkeypatch):
+    monkeypatch.setattr(text_view, "get_text_family_cards", lambda _: [])
+    monkeypatch.setattr(text_view, "source_author_links", lambda _: [])
+    monkeypatch.setattr(text_view, "stagings", lambda _: [])
+    monkeypatch.setattr(text_view, "render_actions", lambda *_: None)
+    panels = {
+        name: Mock()
+        for name in ("_render_text_lineage", "_render_text_connections", "_render_text_details", "render_sources")
+    }
+    for name, panel in panels.items():
+        monkeypatch.setattr(text_view, name, panel)
+    app = AppTest.from_string(
+        'from frontend.views.text import render_text_page\nrender_text_page({"id": "example", "title": "Example"})'
+    ).run()
+    assert not app.exception
+    assert len(app.tabs) == 4
+    panels["_render_text_details"].assert_called_once()
+    panels["_render_text_lineage"].assert_not_called()
+    panels["render_sources"].assert_not_called()
+    app.session_state["text_tabs_example"] = app.tabs[1].label
+    app.run()
+    assert not app.exception
+    panels["_render_text_lineage"].assert_called_once()
+    panels["_render_text_connections"].assert_called_once()
+    app.session_state["text_tabs_example"] = app.tabs[2].label
+    app.run()
+    assert not app.exception
+    assert any("Produktionen" in item.value for item in app.caption)
+    app.session_state["text_tabs_example"] = app.tabs[3].label
+    app.run()
+    assert not app.exception
+    panels["render_sources"].assert_called_once()
 
 
 def test_family_scopes_reads_and_keeps_visible_lineage(monkeypatch):

@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
 from backend.ai import parse_credits, propose_text_lineage, suggest_titles
-from backend.config import LINEAGE_LABELS, ROLE_LABELS
+from backend.config import LINEAGE_LABELS, ROLE_LABELS, TEXT_GENRES
 from backend.models import (
     EntityType,
     LineageRelation,
@@ -35,6 +35,7 @@ from backend.texts import (
 from backend.user_management import get_session
 from backend.wikidata import create_text_stub, search_texts
 from frontend.management.authority import render_authority_panel
+from frontend.management.filters import field_value_options
 from frontend.management.text_cleanup import render_text_cleanup
 from frontend.management.uifactory import _actor_id, render_sqlmodel_crud
 
@@ -433,19 +434,22 @@ def _bulk_link(rows: list[dict]) -> None:
                     st.rerun()
 
 
-def _selected(row: dict) -> None:
+def _selected(row: dict, section: str = "family") -> None:
     with get_session() as session:
         text = session.get(Text, UUID(str(row["id"])))
         if text:
-            family_ids, is_root = _family(session, text)
-            _titles(session, text)
-            if is_root:
-                render_authority_panel(EntityType.TEXT, row)
+            if section == "titles":
+                _titles(session, text)
+            elif section == "authority":
+                if text_family_view(session, text.id).is_root:
+                    render_authority_panel(EntityType.TEXT, row)
+                else:
+                    st.caption("Normdaten-Abgleich ist am Ursprung der Werkfamilie verfügbar.")
             else:
-                st.caption("Normdaten-Abgleich ist am Ursprung der Werkfamilie verfügbar.")
-            _link(session, text)
-            _credit(session, text, family_ids)
-            _lineage_proposal(session, text)
+                family_ids, _ = _family(session, text)
+                _link(session, text)
+                _credit(session, text, family_ids)
+                _lineage_proposal(session, text)
 
 
 def _inbox() -> None:
@@ -458,14 +462,59 @@ def _inbox() -> None:
 
 def main() -> None:
     """Render text management page."""
+    core_fields = [
+        "title",
+        "subtitle",
+        "languages",
+        "genre",
+        "genre_labels",
+        "description",
+        "keywords",
+        "published",
+        "created",
+        "total_cast_min",
+        "total_cast_max",
+        "cast_note",
+        "duration_minutes",
+        "suggested_min_age",
+    ]
     render_sqlmodel_crud(
         model_cls=Text,
         merge_kind="text",
-        selected_callback=_selected,
+        tabbed_relations=True,
+        leading_tabs=[
+            ("Werkfamilie & Verknüpfungen", _selected, None),
+            ("Titelvarianten", lambda row: _selected(row, "titles"), None),
+            ("Normdaten", lambda row: _selected(row, "authority"), None),
+        ],
         bulk_callback=_bulk_link,
         field_overrides={
+            **{name: {"advanced": name not in core_fields} for name in Text.model_fields},
+            **{name: {"order": index} for index, name in enumerate(core_fields)},
+            "description": {"kind": "long_text", "label": "Beschreibung", "order": core_fields.index("description")},
+            "description_en": {"kind": "long_text", "label": "Beschreibung (EN)", "advanced": True},
+            "genre": {
+                "kind": "choice",
+                "label": "Gattung",
+                "options": list(TEXT_GENRES),
+                "option_labels": TEXT_GENRES,
+                "order": core_fields.index("genre"),
+            },
+            "genre_labels": {
+                "kind": "multiselect",
+                "label": "Gattungsdetails",
+                "options": field_value_options(Text, "genre_labels"),
+                "order": core_fields.index("genre_labels"),
+            },
+            "keywords": {
+                "kind": "multiselect",
+                "label": "Schlagwörter",
+                "options": field_value_options(Text, "keywords"),
+                "order": core_fields.index("keywords"),
+            },
             "languages": {
                 "kind": "multiselect",
+                "order": core_fields.index("languages"),
                 "options": sorted(
                     [language.alpha_2 for language in pycountry.languages if hasattr(language, "alpha_2")] + ["mul"]
                 ),

@@ -867,15 +867,37 @@ def render_text_page(data: dict) -> None:
         data["id"],
         {str(row["id"]): " · ".join(filter(None, (row["name"], row["theatre"], row["premiere"]))) for row in rows},
     )
-    if description := localized_field(data, "description"):
-        st.subheader(_("Description"))
-        render_description(description, "text", data.get("id"))
-    _render_text_lineage(data, families)
-    _render_text_details(data)
-    _render_text_connections(data)
-    render_sources(data.get("sources") or [], compact=True)
-    st.subheader(_("Where is this text staged?"))
-    if rows:
-        _render_staging_browser(rows, data["id"], data["title"])
-    else:
-        render_stagings(rows)
+    _render_text_tabs(data, families, rows)
+
+
+def _render_text_tabs(data: dict, families: list[dict], rows: list[dict]) -> None:
+    overview, family, productions, sources = st.tabs(
+        [
+            "Details",
+            "Werkfamilie & Fassungen",
+            f"Produktionen :grey-badge[{len(rows)}]",
+            f"Quellen & Nachweise :grey-badge[{len(data.get('sources') or [])}]",
+        ],
+        key=f"text_tabs_{data['id']}",
+        on_change="rerun",
+    )
+    if overview.open:
+        with overview:
+            if description := localized_field(data, "description"):
+                st.subheader(_("Description"))
+                render_description(description, "text", data.get("id"))
+            _render_text_details(data)
+    if family.open:
+        with family:
+            _render_text_lineage(data, families)
+            _render_text_connections(data)
+    if productions.open:
+        with productions:
+            st.subheader(_("Where is this text staged?"))
+            if rows:
+                _render_staging_browser(rows, data["id"], data["title"])
+            else:
+                render_stagings(rows)
+    if sources.open:
+        with sources:
+            render_sources(data.get("sources") or [], compact=True)
