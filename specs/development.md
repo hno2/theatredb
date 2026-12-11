@@ -106,6 +106,25 @@ visitor then acts as one local admin (`dev:local`), marked **Dev-Zugang** in the
 sidebar. The app refuses to start with this flag when `THEATERDB_ENV=production`,
 which the production Compose override sets.
 
+## Private language suggestions
+
+Text editing can suggest languages from the title. Install the inference group
+(`uv sync --all-groups`) and set the same random `THEATERDB_INTERNAL_API_TOKEN`
+in the app and API environments; generate one with `openssl rand -hex 32`.
+Keep it in the ignored `.env`, not in source control. Compose uses
+`http://api:8000`; locally, use `uv run --all-groups uvicorn backend.api:app
+--host 127.0.0.1 --port 8000` and start the app with `uv run --all-groups python
+-m frontend.dev`. Keep the inference group enabled in other `uv run` commands
+sharing this environment too. Set `THEATERDB_INTERNAL_API_URL` if the private
+API is elsewhere.
+
+The authenticated `/internal/language` route is outside the public proxy routes
+and OpenAPI schema. Do not expose it through a proxy or distribute the token to
+untrusted clients. The model downloads on first use and is cached in the API's
+`model-cache` volume. Suggestions can be wrong, especially for short titles;
+an editor must choose a suggestion and save the text. In a new-text form, enter
+the title and click the refresh icon first.
+
 ## Checks
 
 ```bash

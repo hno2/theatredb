@@ -3,7 +3,7 @@
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, FastAPI, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query
 from fastapi.responses import JSONResponse
 from sqlmodel import SQLModel
 
@@ -15,6 +15,7 @@ from backend.entity_management import (
     get_organization_profile,
     get_people_productions,
 )
+from backend.language_detection import LanguageRequest, LanguageSuggestion, detect_language, require_internal_token
 from backend.models import Organization, Person, Production, Text
 from backend.orif import ORIF_MEDIA_TYPE, orif_document, orif_documents
 from backend.search import SearchError
@@ -58,6 +59,13 @@ def _catalog_router(model: CatalogModel) -> APIRouter:
 
 
 app = FastAPI(title="TheatreDB", version="0.1.0")
+
+
+@app.post("/internal/language", include_in_schema=False, dependencies=[Depends(require_internal_token)])
+def suggest_language(request: LanguageRequest) -> list[LanguageSuggestion]:
+    """Classify a title for the internal editor."""
+    return detect_language(request.title)
+
 
 for resource, model in (
     ("organizations", Organization),

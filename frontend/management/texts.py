@@ -1,6 +1,7 @@
 from uuid import UUID
 
 import pandas as pd
+import pycountry
 import streamlit as st
 from sqlalchemy import or_
 from sqlalchemy.exc import SQLAlchemyError
@@ -463,6 +464,12 @@ def main() -> None:
         selected_callback=_selected,
         bulk_callback=_bulk_link,
         field_overrides={
+            "languages": {
+                "kind": "multiselect",
+                "options": sorted(
+                    [language.alpha_2 for language in pycountry.languages if hasattr(language, "alpha_2")] + ["mul"]
+                ),
+            },
             "contributions": {"exclude": True},
             "productions": {"exclude": True},
             "titles": {"exclude": True},

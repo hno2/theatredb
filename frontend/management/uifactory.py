@@ -37,6 +37,7 @@ from backend.search_normalization import configure_search, manual_search
 from backend.user_management import get_session
 from frontend.auth import principal
 from frontend.management.filters import SqlFilter, render_active_filters, render_filter_section
+from frontend.management.language_detection import suggestions
 from frontend.management.merge import render_merge_action
 from frontend.views.organization import web_url
 
@@ -366,7 +367,7 @@ def _render_multiselect(field: _FieldUI, d: list[str] | None, key: str, accept_n
     return st.multiselect(
         field.label,
         options=list(dict.fromkeys([*(field.options or []), *defaults])),
-        default=defaults,
+        default=None if key in session_state else defaults,
         key=key,
         accept_new_options=accept_new,
     )
@@ -1334,6 +1335,50 @@ def refresh_edit_form(entity_id: object) -> None:
     st.session_state[key] = st.session_state.get(key, 0) + 1
 
 
+def _choose_language(form_key: str, title: str, language: str) -> None:
+    language_key = _field_key(form_key, "languages")
+    if st.session_state.get(_field_key(form_key, "title"), "").strip() == title and not st.session_state.get(
+        language_key, []
+    ):
+        st.session_state[language_key] = [language]
+
+
+def _render_form_fields(
+    model_cls: type[SQLModel], fields: list[_FieldUI], defaults: dict[str, Any], form_key: str, errors: dict[str, str]
+) -> dict[str, FormValue]:
+    values: dict[str, FormValue] = {}
+    for field in fields:
+        if model_cls is Text and field.name == "languages":
+            title = str(values.get("title") or "").strip()
+            language_key = _field_key(form_key, "languages")
+            current = st.session_state.get(language_key, defaults.get("languages") or [])
+            if not current:
+                left, right = st.columns([2, 1], vertical_alignment="bottom")
+                with left:
+                    values[field.name] = _render_field(field, defaults, form_key=form_key, errors=errors)
+                with right:
+                    items = suggestions(title) if title else []
+                    with st.container(horizontal=True, gap="xxsmall"):
+                        st.form_submit_button(
+                            ":material/refresh:",
+                            help="Sprachvorschläge aktualisieren",
+                            type="tertiary",
+                            key=f"{form_key}_language_refresh",
+                        )
+                        for item in items:
+                            st.form_submit_button(
+                                f"{item.language} · {item.score:.0%}",
+                                help=item.label,
+                                type="tertiary",
+                                key=f"{form_key}_language_{item.label}",
+                                on_click=_choose_language,
+                                args=(form_key, title, item.language),
+                            )
+                continue
+        values[field.name] = _render_field(field, defaults, form_key=form_key, errors=errors)
+    return values
+
+
 def _render_edit_form(
     model_cls: type[SQLModel], fields: list[_FieldUI], sel_row: dict[str, Any], actor: str | None
 ) -> None:
@@ -1343,7 +1388,7 @@ def _render_edit_form(
     edit_errors: _FormErrors = _FormErrors.load(edit_form_key)
     _render_fk_search_fields(fields, edit_form_key)
     with st.form(edit_form_key, clear_on_submit=False):
-        vals = {f.name: _render_field(f, sel_row, form_key=edit_form_key, errors=edit_errors.fields) for f in fields}
+        vals = _render_form_fields(model_cls, fields, sel_row, edit_form_key, edit_errors.fields)
         save, delete = st.columns(2)
         if edit_errors.global_error:
             st.error(edit_errors.global_error)
@@ -1371,7 +1416,7 @@ def _render_add_form(model_cls: type[SQLModel], fields: list[_FieldUI], actor: s
     add_errors = _FormErrors.load(add_form_key)
     _render_fk_search_fields(fields, add_form_key)
     with st.form(add_form_key, clear_on_submit=False):
-        vals = {f.name: _render_field(f, {}, form_key=add_form_key, errors=add_errors.fields) for f in fields}
+        vals = _render_form_fields(model_cls, fields, {}, add_form_key, add_errors.fields)
         if add_errors.global_error:
             st.error(add_errors.global_error)
         if st.form_submit_button("Add", icon=":material/add_circle:", width="stretch", type="primary"):

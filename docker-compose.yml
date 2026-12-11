@@ -35,6 +35,7 @@ services:
       POSTGRES_PORT: "5432"
       THEATERDB_DATABASE_URL: ""
       DATABASE_URL: ""
+      THEATERDB_INTERNAL_API_URL: http://api:8000
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3).close()"]
       interval: 5s
@@ -70,6 +71,8 @@ services:
       POSTGRES_PORT: "5432"
       THEATERDB_DATABASE_URL: ""
       DATABASE_URL: ""
+    volumes:
+      - model-cache:/home/nonroot/.cache/huggingface
     networks:
       - default
       - web
@@ -135,6 +138,7 @@ services:
 
 volumes:
   crawl-data:
+  model-cache:
 
 networks:
   web:

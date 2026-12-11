@@ -32,6 +32,9 @@ def test_api_compose_routes_and_uses_release_image() -> None:
     assert api["depends_on"]["app"]["condition"] == "service_healthy"
     assert "healthcheck" in compose["services"]["app"]
     assert any("PathPrefix(`/api/`)" in label and "Host(`theater.simonklug.de`)" in label for label in labels)
+    assert all("/internal" not in label for label in labels)
+    assert "model-cache:/home/nonroot/.cache/huggingface" in api["volumes"]
+    assert compose["services"]["app"]["environment"]["THEATERDB_INTERNAL_API_URL"] == "http://api:8000"
     assert "traefik.http.routers.theater-api.priority=100" in labels
     assert production["services"]["api"]["image"] == production["services"]["app"]["image"]
     assert "healthcheck" in production["services"]["api"]
