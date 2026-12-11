@@ -12,7 +12,6 @@ from urllib.response import addinfourl
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-import pandas as pd
 import streamlit as st
 
 from backend.config import PERFORMER_ROLES, PRODUCTION_CARD_COLORS, canonical_role, role_label
@@ -30,6 +29,7 @@ from frontend.management.filters import (
     render_sort,
 )
 from frontend.public_data import public_cache, public_facet_options
+from frontend.views.catalog_map import theatre_map
 from frontend.views.helpers import (
     entity_anchor,
     entity_link,
@@ -326,11 +326,12 @@ def render_location(data: dict) -> None:
         render_web_link("Spielplan", data.get("url_plays"), official=True)
     with map_column:
         if has_coordinates(data.get("latitude"), data.get("longitude")):
-            st.map(
-                pd.DataFrame([{"lat": data["latitude"], "lon": data["longitude"]}]),
+            theatre_map(
+                [{"id": str(data["id"]), "name": data["name"], "lat": data["latitude"], "lon": data["longitude"]}],
+                key="organization_location_map",
                 zoom=12,
                 height=300,
-                color="#1d5c4a",
+                label=f"Standort: {data['name']}",
             )
         else:
             st.info("Für dieses Theater sind noch keine gültigen Standortkoordinaten hinterlegt.")

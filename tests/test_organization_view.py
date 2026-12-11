@@ -5,7 +5,6 @@ from typing import Any
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
-import pandas as pd
 import pytest
 from sqlalchemy import event
 from sqlmodel import Session, SQLModel, create_engine
@@ -178,7 +177,7 @@ def test_profile_has_map_address_and_readable_sources(profile: ProfileFixture) -
         "Spielstätten & Menschen",
         "Quellen & Nachweise :grey-badge[1]",
     ]
-    assert len(app.get("deck_gl_json_chart")) == 1
+    assert any(element.key == "organization_location_map" for element in app.get("bidi_component"))
     text = [element.value for element in app.text]
     assert "Theaterstraße 1" in text
     assert "1010 Wien" in text
@@ -393,7 +392,7 @@ def test_empty_profile_has_honest_missing_data_messages(profile: ProfileFixture)
     app.session_state.profile = {"id": "empty", "name": "Leeres Haus"}
     app.run()
     assert not app.exception
-    assert not app.get("deck_gl_json_chart")
+    assert not any(element.key == "organization_location_map" for element in app.get("bidi_component"))
     assert not app.radio
     assert not links.called
     assert all(metric.value == "0" for metric in app.metric)
@@ -425,17 +424,18 @@ def test_zero_coordinates_are_mapped(profile: ProfileFixture, monkeypatch: pytes
     app, data, _ = profile
     data.update(latitude=0, longitude=0)
     map_widget = Mock()
-    monkeypatch.setattr(organization.st, "map", map_widget)
+    monkeypatch.setattr(organization, "theatre_map", map_widget)
     app.run()
     assert not app.exception
-    pd.testing.assert_frame_equal(map_widget.call_args.args[0], pd.DataFrame([{"lat": 0, "lon": 0}]))
+    assert map_widget.call_args.args[0][0]["lat"] == 0
+    assert map_widget.call_args.args[0][0]["lon"] == 0
 
 
 def test_invalid_coordinates_are_not_mapped(profile: ProfileFixture, monkeypatch: pytest.MonkeyPatch) -> None:
     app, data, _ = profile
     data.update(latitude=float("nan"), longitude=181)
     map_widget = Mock()
-    monkeypatch.setattr(organization.st, "map", map_widget)
+    monkeypatch.setattr(organization, "theatre_map", map_widget)
     app.run()
     assert not app.exception
     map_widget.assert_not_called()

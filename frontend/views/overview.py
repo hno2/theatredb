@@ -3,9 +3,7 @@ from typing import cast
 from urllib.parse import urlencode
 
 import pandas as pd
-import pydeck as pdk
 import streamlit as st
-from pydeck.data_utils import compute_view
 
 from backend.entity_management import (
     count_entities_many,
@@ -18,6 +16,7 @@ from backend.models import Award, Organization, Person, Production, Source, Text
 from backend.reconciliation import stable_digest
 from frontend.focus import focused
 from frontend.i18n import gettext_text as _
+from frontend.views.catalog_map import theatre_map
 from frontend.views.helpers import has_coordinates, theatre_city
 from frontend.views.settings import render_verified_toggle, theatre_filter_link_params, verified_only
 
@@ -39,41 +38,6 @@ def organization_data(organizations: list[Organization]) -> pd.DataFrame:
             for org in organizations
         ],
         columns=["id", "name", "city", "country", "lat", "lon", "detail"],
-    )
-
-
-def theater_map(data: pd.DataFrame, *, selection_hint: bool = True) -> pdk.Deck:
-    """Build a selectable map with a stable layer ID for Streamlit selections."""
-    view = compute_view(data[["lon", "lat"]])
-    view.zoom = min(cast(float, view.zoom) - 1, 11)
-    return pdk.Deck(
-        map_style=None,
-        initial_view_state=view,
-        layers=[
-            pdk.Layer(
-                "ScatterplotLayer",
-                id="theaters",
-                data=data.drop(columns="detail")
-                .sort_values((["draw_order"] if "draw_order" in data.columns else []) + ["name", "id"], kind="stable")
-                .to_dict("records"),
-                get_position="[lon, lat]",
-                get_fill_color="color" if "color" in data.columns else [29, 92, 74, 210],
-                get_line_color=[255, 255, 255],
-                get_radius="radius" if "radius" in data.columns else 650,
-                # Pydeck treats unquoted strings as JavaScript expressions, not unit names.
-                radius_units='"pixels"' if "radius" in data.columns else '"meters"',
-                radius_min_pixels=5,
-                radius_max_pixels=14,
-                get_line_width=1,
-                line_width_units='"pixels"',
-                line_width_min_pixels=1,
-                stroked=True,
-                pickable=True,
-                auto_highlight=True,
-                parameters={"depthCompare": "always"},
-            ),
-        ],
-        tooltip={"text": "{name}\n{city}" + ("\n" + _("Click to show the detail link.") if selection_hint else "")},
     )
 
 
@@ -118,17 +82,15 @@ def _render_theatre_search(only_verified: bool, total: int) -> None:
         )
     )
     if not visible.empty:
-        event = st.pydeck_chart(
-            theater_map(visible),
+        selected = theatre_map(
+            visible.drop(columns="detail").to_dict("records"),
             key=f"theater_map_{stable_digest([search, only_verified])}",
-            on_select="rerun",
-            selection_mode="single-object",
             height=480,
-            alt=_("Locations of matching theatres and organizations"),
+            selectable=True,
+            label=_("Locations of matching theatres and organizations"),
         )
-        selected = event["selection"].get("objects", {}).get("theaters", [])
         if selected:
-            render_location_links(visible, selected[0]["id"])
+            render_location_links(visible, selected)
     elif data.empty:
         if only_verified:
             st.info(_("No verified theatres found. Change your search or disable “Verified theatres only”."))

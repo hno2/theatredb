@@ -37,7 +37,6 @@ from frontend.public_data import (
 from frontend.views.catalog_map import parse_bbox, theatre_map
 from frontend.views.helpers import entity_anchor, entity_link, has_coordinates, render_tags, theatre_city
 from frontend.views.organization import _PRODUCTION_CARD_CSS, parse_date, render_production_card
-from frontend.views.overview import theater_map
 from frontend.views.settings import verified_only
 from frontend.views.staging_hover import staging_hover
 from frontend.views.text import render_text_family_card
@@ -309,11 +308,11 @@ def _render_upcoming(upcoming: list[dict], count: int) -> None:
             previous = label
     with map_column:
         if points:
-            st.pydeck_chart(
-                theater_map(pd.DataFrame(points.values()), selection_hint=False),
+            theatre_map(
+                list(points.values()),
                 key="upcoming_map",
                 height=380,
-                alt="Theater der kommenden Premieren",
+                label="Theater der kommenden Premieren",
             )
             st.caption("Karte zeigt Theaterstandorte, nicht unbedingt Spielorte.")
         else:

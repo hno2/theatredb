@@ -68,6 +68,11 @@ def _production_cards(app: AppTest) -> list[str]:
     return "".join(element.proto.body for element in app.get("html")).split('<article class="production-card">')[1:]
 
 
+def _map_points(app: AppTest, key: str) -> list[dict]:
+    element = next(element for element in app.get("bidi_component") if element.key.startswith(key))
+    return json.loads(element.proto.json)["points"]
+
+
 def _staging_titles(app: AppTest) -> list[str]:
     return [
         unescape(
@@ -165,7 +170,7 @@ def test_text_detail_keeps_catalog_metadata_and_personal_actions(catalog_db):
     assert any("Anmelden, damit" in element.value for element in app.caption)
     html = "\n".join(item.proto.body for item in app.get("html"))
     assert f"detail?kind=person&amp;id={person_id}" in html
-    assert not app.get("deck_gl_json_chart")
+    assert not any(element.key.startswith("text_map_") for element in app.get("bidi_component"))
     assert any("Noch keine Theaterkoordinaten" in element.value for element in app.caption)
 
 
@@ -452,13 +457,10 @@ def test_text_detail_shows_cast_rights_authors_and_unique_theatre_locations(cata
     assert not any(item.proto.help for item in app.markdown)
     assert not any(":material/help:" in item.value for item in app.markdown)
     assert sum(">Münchner Kammerspiele</a>" in card for card in cards) == 3
-    layer = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
-    assert layer["radiusUnits"] == "pixels"
-    assert layer["lineWidthUnits"] == "pixels"
-    assert layer["radiusMinPixels"] <= layer["data"][0]["radius"] < 11 <= layer["radiusMaxPixels"]
-    assert layer["getLineWidth"] == 1
-    assert len(layer["data"]) == 1
-    assert not layer["data"][0]["city"]
+    points = _map_points(app, "text_map_")
+    assert points[0]["radius"] < 11
+    assert len(points) == 1
+    assert not points[0]["city"]
 
     app.session_state["_language_english"] = True
     app.run()
@@ -517,7 +519,7 @@ def test_staging_browser_loads_ten_resets_on_filter_sort_and_keeps_all_map_locat
     assert not app.exception
     assert len(_staging_titles(app)) == 10
     assert _staging_titles(app)[0] == "Staging 24"
-    assert len(json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]["data"]) == 25
+    assert len(_map_points(app, "text_map_")) == 25
     app.button(key=f"{prefix}_more").click().run()
     assert len(_staging_titles(app)) == 20
     app.button(key=f"{prefix}_more").click().run()
@@ -527,7 +529,7 @@ def test_staging_browser_loads_ten_resets_on_filter_sort_and_keeps_all_map_locat
     app.multiselect(key=f"{prefix}_city").set_value(["Berlin"]).run()
     assert not app.exception
     assert len(_staging_titles(app)) == 10
-    assert len(json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]["data"]) == 25
+    assert len(_map_points(app, "text_map_")) == 25
     app.selectbox(key=f"{prefix}_sort").select("name").run()
     assert _staging_titles(app) == [f"Staging {index:02}" for index in range(10)]
     app.button(key=f"{prefix}_more").click().run()
@@ -545,7 +547,7 @@ def test_staging_browser_loads_ten_resets_on_filter_sort_and_keeps_all_map_locat
     assert chip.label == "Theater: Theatre 00 · Berlin"
     app.multiselect(key=f"{prefix}_status").set_value(["unknown"]).run()
     assert not _staging_titles(app)
-    assert len(json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]["data"]) == 25
+    assert len(_map_points(app, "text_map_")) == 25
     app.button(key=f"{prefix}__remove_Premierenstatus").click().run()
     assert not app.exception
     assert _staging_titles(app) == ["Staging 00"]
@@ -594,32 +596,29 @@ def test_staging_map_colors_prioritize_upcoming_and_recent_at_shared_theatres(ca
     app.query_params.update(kind="text", id=text_id)
     app.run()
     assert not app.exception
-    layer = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
-    colors = {point["name"]: point["color"] for point in layer["data"]}
-    assert layer["getFillColor"] == "@@=color"
-    assert layer["parameters"]["depthCompare"] == "always"
-    assert [point["name"] for point in layer["data"]] == ["Undated", "Current", "Past", "Soon"]
+    layer = _map_points(app, "text_map_")
+    colors = {point["name"]: point["color"] for point in layer}
+    assert [point["name"] for point in layer] == ["Undated", "Current", "Past", "Soon"]
     assert set(colors) == {"Soon", "Current", "Past", "Undated"}
     assert colors["Past"] == colors["Undated"]
     assert colors["Soon"] != colors["Current"] != colors["Past"]
     assert len(_staging_titles(app)) == 8
     app.session_state[f"text_stagings_{text_id}_hover_location"] = "Current"
     app.run()
-    highlighted = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
-    points = {point["id"]: point for point in highlighted["data"]}
-    assert [point["name"] for point in highlighted["data"]] == ["Undated", "Past", "Soon", "Current"]
+    highlighted = _map_points(app, "text_map_")
+    points = {point["id"]: point for point in highlighted}
+    assert [point["name"] for point in highlighted] == ["Undated", "Past", "Soon", "Current"]
     assert points["Current"]["color"] != colors["Current"]
     assert points["Current"]["radius"] > points["Soon"]["radius"]
-    assert highlighted["getLineWidth"] == layer["getLineWidth"]
     assert points["Soon"]["color"] == colors["Soon"]
     app.session_state[f"text_stagings_{text_id}_hover_location"] = "Undated"
     app.run()
-    assert json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]["data"][-1]["id"] == "Undated"
+    assert _map_points(app, "text_map_")[-1]["id"] == "Undated"
     app.session_state[f"text_stagings_{text_id}_hover_location"] = "hidden-or-removed"
     app.run()
-    restored = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
-    assert [point["name"] for point in restored["data"]] == ["Undated", "Current", "Past", "Soon"]
-    assert {point["name"]: point["color"] for point in restored["data"]} == colors
+    restored = _map_points(app, "text_map_")
+    assert [point["name"] for point in restored] == ["Undated", "Current", "Past", "Soon"]
+    assert {point["name"]: point["color"] for point in restored} == colors
 
 
 def test_staging_cards_reuse_chevron_and_actions_hide_only_matching_title(catalog_db, monkeypatch):
@@ -1210,10 +1209,10 @@ def test_upcoming_map_deduplicates_and_highlights_theatre(catalog_db):
     app.session_state["upcoming_hover_location"] = theatre_id
     app.run()
     assert not app.exception
-    layer = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
-    assert len(layer["data"]) == 1
-    assert layer["data"][0]["id"] == theatre_id
-    assert layer["data"][0]["color"] == [255, 170, 0, 255]
+    points = _map_points(app, "upcoming_map")
+    assert len(points) == 1
+    assert points[0]["id"] == theatre_id
+    assert points[0]["color"] == [255, 170, 0, 255]
 
 
 def test_theatre_viewport_filters_full_catalog_and_wraps_dateline(catalog_db):

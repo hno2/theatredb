@@ -65,18 +65,26 @@ def test_map_supports_single_shared_and_multiple_locations(positions: list[tuple
     data = overview.organization_data(
         [Organization(name=f"Theater {i}", latitude=lat, longitude=lon) for i, (lat, lon) in enumerate(positions)]
     )
-    deck = json.loads(overview.theater_map(data).to_json())
-    assert math.isfinite(deck["initialViewState"]["zoom"])
-    assert deck["initialViewState"]["zoom"] <= 11
-    layer = deck["layers"][0]
-    assert layer["id"] == "theaters"
-    assert layer["pickable"] is True
-    assert layer["radiusUnits"] == "meters"
-    assert layer["lineWidthUnits"] == "pixels"
-    assert layer["radiusMinPixels"] == 5
-    assert layer["radiusMaxPixels"] == 14
-    assert {row["id"] for row in layer["data"]} == set(data["id"])
-    assert len(layer["data"]) == len(positions)
+    points = data.drop(columns="detail").to_dict("records")
+    app = AppTest.from_string(
+        f"from frontend.views.catalog_map import theatre_map\ntheatre_map({points!r}, selectable=True)"
+    ).run()
+    assert not app.exception
+    payload = json.loads(app.get("bidi_component")[0].proto.json)
+    assert {row["id"] for row in payload["points"]} == set(data["id"])
+    assert payload["selectable"] is True
+
+
+def test_maps_use_maptoolkit_with_persistent_attribution() -> None:
+    app = AppTest.from_string(
+        "from frontend.views.catalog_map import theatre_map\n"
+        "theatre_map([{'id': '1', 'name': 'Theater', 'lat': 0, 'lon': 0}])"
+    ).run()
+    component = app.get("bidi_component")[0].proto
+    assert "https://styles.maptoolkit.org/light.json" in component.js_content
+    assert "attributionControl: {compact: false}" in component.js_content
+    assert "https://docs.maptoolkit.org/images/maptoolkit-attribution.png" in component.html_content
+    assert "carto" not in component.js_content.lower()
 
 
 @pytest.fixture
@@ -149,9 +157,9 @@ def test_homepage_metrics_and_literal_search(homepage: HomepageFixture) -> None:
 def test_selected_marker_has_internal_detail_link(homepage: HomepageFixture, monkeypatch: pytest.MonkeyPatch) -> None:
     app, organizations = homepage
     selected_id = str(organizations[0].id)
-    chart = Mock(return_value={"selection": {"objects": {"theaters": [{"id": selected_id}]}}})
+    chart = Mock(return_value=selected_id)
     link = Mock()
-    monkeypatch.setattr(overview.st, "pydeck_chart", chart)
+    monkeypatch.setattr(overview, "theatre_map", chart)
     monkeypatch.setattr(overview.st, "page_link", link)
     app.run()
     assert not app.exception
@@ -161,7 +169,7 @@ def test_selected_marker_has_internal_detail_link(homepage: HomepageFixture, mon
         icon=":material/arrow_forward:",
         query_params={"kind": "organization", "id": selected_id, "verified_only": "0"},
     )
-    assert chart.call_args.kwargs["on_select"] == "rerun"
+    assert chart.call_args.kwargs["selectable"] is True
     link.reset_mock()
     app.text_input[0].set_value("Wien").run()
     assert not app.exception
@@ -204,13 +212,13 @@ def test_homepage_map_and_directory_are_unpaginated(monkeypatch, tmp_path) -> No
     assert len(names) == 62
     assert app.metric[0].value == "62"
     assert app.metric[1].value == "2"
-    layer = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
-    assert {row["name"] for row in layer["data"]} == set(names) - {"Ohne Position"}
+    points = json.loads(app.get("bidi_component")[0].proto.json)["points"]
+    assert {row["name"] for row in points} == set(names) - {"Ohne Position"}
     app.text_input[0].set_value("[at]").run()
     assert not app.exception
     assert list(app.dataframe[0].value["name"]) == ["Zeta"]
-    layer = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
-    assert [row["name"] for row in layer["data"]] == ["Zeta"]
+    points = json.loads(app.get("bidi_component")[0].proto.json)["points"]
+    assert [row["name"] for row in points] == ["Zeta"]
     engine.dispose()
 
 
@@ -222,9 +230,9 @@ def test_shared_map_position_links_every_theater(homepage: HomepageFixture, monk
         theatre.latitude, theatre.longitude = organizations[0].latitude, organizations[0].longitude
         session.commit()
     monkeypatch.setattr(
-        overview.st,
-        "pydeck_chart",
-        Mock(return_value={"selection": {"objects": {"theaters": [{"id": str(organizations[0].id)}]}}}),
+        overview,
+        "theatre_map",
+        Mock(return_value=str(organizations[0].id)),
     )
     link = Mock()
     monkeypatch.setattr(overview.st, "page_link", link)
@@ -250,8 +258,8 @@ def test_quality_filter_keeps_map_directory_and_missing_positions_consistent(
     assert set(app.dataframe[0].value["name"]) == {"Bühne [Mitte]", "Ohne Position"}
     assert list(app.dataframe[0].value.columns) == ["name", "city", "country", "detail"]
     assert not app.get("badge")
-    layer = json.loads(app.get("deck_gl_json_chart")[0].proto.json)["layers"][0]
-    assert [row["name"] for row in layer["data"]] == ["Bühne [Mitte]"]
+    points = json.loads(app.get("bidi_component")[0].proto.json)["points"]
+    assert [row["name"] for row in points] == ["Bühne [Mitte]"]
     app.text_input[0].set_value("Wien").run()
     assert not app.exception
     assert not app.dataframe

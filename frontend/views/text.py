@@ -8,7 +8,6 @@ from collections.abc import Sequence
 from html import escape
 from typing import Literal
 
-import pandas as pd
 import streamlit as st
 from sqlmodel import col, select
 
@@ -24,6 +23,7 @@ from frontend.i18n import gettext_text as _
 from frontend.i18n import localized_field
 from frontend.management.filters import filter_panel, render_active_filters, render_sort
 from frontend.public_data import get_text_family_cards, public_cache
+from frontend.views.catalog_map import theatre_map
 from frontend.views.helpers import (
     entity_anchor,
     entity_url,
@@ -41,7 +41,6 @@ from frontend.views.organization import (
     render_production_card_content,
     render_sources,
 )
-from frontend.views.overview import theater_map
 from frontend.views.personal import render_actions
 from frontend.views.staging_hover import staging_hover
 
@@ -191,12 +190,11 @@ def _render_staging_map(rows: list[dict], text_id: str, highlighted: str | None 
     ]
     st.markdown("#### Besuchte Theater" if diary else f"#### {_('Locations')}")
     if points:
-        frame = pd.DataFrame(points)
-        st.pydeck_chart(
-            theater_map(frame, selection_hint=False),
+        theatre_map(
+            points,
             key=f"text_map_{text_id}",
             height=380,
-            alt="Theater im gefilterten Tagebuch" if diary else _("Theatres with recorded productions of this work"),
+            label="Theater im gefilterten Tagebuch" if diary else _("Theatres with recorded productions of this work"),
         )
         selected = next((point for point in points if point["id"] == highlighted), None)
         st.caption(

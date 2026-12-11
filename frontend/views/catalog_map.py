@@ -35,8 +35,15 @@ def _update_bbox(key: str) -> None:
 
 _MAP = components.component(
     "catalog_theatre_map",
-    html='<div class="map" role="region" aria-label="Theater auf der Karte"></div><p class="error" role="alert"></p>',
-    css=".map { height: 380px; width: 100%; } .error:empty { display: none; }",
+    html="""<div class="map" role="region" aria-label="Theater auf der Karte">
+        <a class="logo" href="https://www.maptoolkit.org/" target="_blank" rel="noopener noreferrer">
+            <img src="https://docs.maptoolkit.org/images/maptoolkit-attribution.png" alt="Maptoolkit">
+        </a>
+    </div><p class="error" role="alert"></p>""",
+    css=""".map { height: 380px; width: 100%; }
+        .logo { position: absolute; top: 0; left: 0; z-index: 2; background: white; }
+        .logo img { display: block; height: 24px; width: auto; }
+        .error:empty { display: none; }""",
     js="""
 const instances = new WeakMap()
 export default function ({parentElement, data, setStateValue}) {
@@ -76,13 +83,22 @@ export default function ({parentElement, data, setStateValue}) {
     document.addEventListener("focusout", state.focusOut)
     state.update = () => {
         if (!state.map || !state.map.getSource("theatres")) return
+        const container = parentElement.querySelector(".map")
+        if (container.style.height !== `${state.data.height}px`) {
+            container.style.height = `${state.data.height}px`
+            state.map.resize()
+        }
         const signature = JSON.stringify(state.data.points)
         if (state.signature !== signature) {
             state.signature = signature
-            const features = state.data.points.map(point => ({
+            const features = [...state.data.points].sort((a, b) => (a.draw_order || 0) - (b.draw_order || 0)).map(point => ({
                 type: "Feature", id: point.id,
                 geometry: {type: "Point", coordinates: [point.lon, point.lat]},
-                properties: {name: point.name, city: point.city}
+                properties: {
+                    name: point.name, city: point.city || "",
+                    color: point.color ? `rgba(${point.color[0]},${point.color[1]},${point.color[2]},${point.color[3] / 255})` : "#1d5c4a",
+                    radius: point.radius || 6
+                }
             }))
             state.map.getSource("theatres").setData({type: "FeatureCollection", features})
         }
@@ -90,10 +106,11 @@ export default function ({parentElement, data, setStateValue}) {
             state.pointer = state.focus = null
             state.highlight(null)
         }
-        if (state.language !== state.data.language) {
+        if (state.language !== state.data.language || state.label !== state.data.label) {
             state.language = state.data.language
+            state.label = state.data.label
             parentElement.querySelector(".map").setAttribute("aria-label",
-                state.language === "de" ? "Theater auf der Karte" : "Theatres on the map")
+                state.label || (state.language === "de" ? "Theater auf der Karte" : "Theatres on the map"))
             for (const [selector, de, en] of [
                 [".maplibregl-ctrl-zoom-in", "Vergrößern", "Zoom in"],
                 [".maplibregl-ctrl-zoom-out", "Verkleinern", "Zoom out"]
@@ -125,7 +142,8 @@ export default function ({parentElement, data, setStateValue}) {
         const bbox = state.data.bbox
         const map = new maplibre.Map({
             container: parentElement.querySelector(".map"),
-            style: "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
+            style: "https://styles.maptoolkit.org/light.json",
+            attributionControl: {compact: false},
             center: [10.5, 51], zoom: 4,
             bearing: 0, pitch: 0, renderWorldCopies: false
         })
@@ -134,14 +152,28 @@ export default function ({parentElement, data, setStateValue}) {
         map.on("load", () => {
             map.addSource("theatres", {type: "geojson", data: {type: "FeatureCollection", features: []}})
             map.addLayer({id: "theatres", type: "circle", source: "theatres", paint: {
-                "circle-radius": ["case", ["boolean", ["feature-state", "highlighted"], false], 11, 6],
-                "circle-color": ["case", ["boolean", ["feature-state", "highlighted"], false], "#ffaa00", "#1d5c4a"],
+                "circle-radius": ["case", ["boolean", ["feature-state", "highlighted"], false], 11, ["get", "radius"]],
+                "circle-color": ["case", ["boolean", ["feature-state", "highlighted"], false], "#ffaa00", ["get", "color"]],
                 "circle-stroke-color": "#ffffff", "circle-stroke-width": 1
             }})
+            const popup = new maplibre.Popup({closeButton: false, closeOnClick: false})
+            map.on("mousemove", "theatres", event => {
+                const feature = event.features[0]
+                const label = document.createElement("div")
+                label.textContent = [feature.properties.name, feature.properties.city].filter(Boolean).join(" · ")
+                popup.setLngLat(feature.geometry.coordinates).setDOMContent(label).addTo(map)
+                map.getCanvas().style.cursor = "pointer"
+            })
+            map.on("mouseleave", "theatres", () => { popup.remove(); map.getCanvas().style.cursor = "" })
+            map.on("click", "theatres", event => {
+                if (state.data.selectable) state.send("selected", String(event.features[0].id))
+            })
             state.update()
             if (bbox) {
                 const [west, south, east, north] = bbox.split(",").map(Number)
                 map.fitBounds([[west, south], [east, north]], {duration: 0})
+            } else if (state.data.zoom && state.data.points.length === 1) {
+                map.jumpTo({center: [state.data.points[0].lon, state.data.points[0].lat], zoom: state.data.zoom})
             } else if (state.data.points.length) {
                 const bounds = new maplibre.LngLatBounds()
                 state.data.points.forEach(point => bounds.extend([point.lon, point.lat]))
@@ -150,6 +182,7 @@ export default function ({parentElement, data, setStateValue}) {
             sendBounds()
         })
         function sendBounds() {
+            if (!state.data.viewport) return
             const b = map.getBounds()
             const span = b.getEast() - b.getWest()
             const west = span >= 360 ? -180 : ((b.getWest() + 180) % 360 + 360) % 360 - 180
@@ -184,15 +217,32 @@ export default function ({parentElement, data, setStateValue}) {
 )
 
 
-def theatre_map(points: list[dict], entries: list[dict], bbox: str | None, key: str) -> None:
-    """Render matching points and persist visible bounds in the URL."""
-    _MAP(
+def theatre_map(
+    points: list[dict],
+    entries: list[dict] | None = None,
+    bbox: str | None = None,
+    key: str = "theatre_map",
+    *,
+    height: int = 380,
+    zoom: int | None = None,
+    selectable: bool = False,
+    label: str | None = None,
+) -> str | None:
+    """Render theatre locations, optionally tracking viewport and selected marker."""
+    result = _MAP(
         key=key,
         data={
             "points": points,
-            "cards": {f"st-key-theatre-card-{row['id']}": str(row["id"]) for row in entries},
+            "cards": {f"st-key-theatre-card-{row['id']}": str(row["id"]) for row in entries or []},
             "bbox": bbox,
             "language": "en" if st.session_state.get("_language_english") else "de",
+            "height": height,
+            "zoom": zoom,
+            "selectable": selectable,
+            "viewport": entries is not None,
+            "label": label,
         },
-        on_viewport_change=lambda: _update_bbox(key),
+        on_viewport_change=(lambda: _update_bbox(key)) if entries is not None else None,
+        on_selected_change=(lambda: None) if selectable else None,
     )
+    return result.get("selected") if selectable else None
