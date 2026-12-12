@@ -46,6 +46,13 @@ Short record of current design choices and constraints.
   preserve Unicode behavior.
 - Use native Streamlit tabs and run only the active review panel. Save edits
   before switching tabs; inactive widgets follow Streamlit cleanup.
+- Candidate matching is deterministic first: independent bounded text blocks
+  are unioned before scoring, and hard identity conflicts cannot become
+  high-confidence matches. The optional local/OpenAI-compatible reranker sees
+  at most 20 conflict-free candidates and returns explanation only.
+- Fast merge confirmation is separate from merge correctness: conflict-free
+  text batches require exact title and complete identical author sets, commit
+  atomically, and retain one guarded Undo token per merged pair.
 - Text details separate metadata, work family, productions, and sources. Editing
   shows core fields first and collapses only empty secondary fields. Main genre
   remains one controlled category; genre details and keywords accept multiple

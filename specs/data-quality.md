@@ -45,3 +45,9 @@ between conflicting assessments. Identical assessments can be retained;
 different populated assessments and same-season checks need an explicit
 decision. Distinct season checks remain distinct. Update flags are never
 cleared as a side effect of merging.
+
+Every applied merge stores an exact, guarded undo snapshot. A later catalog,
+relationship, source or private-library change blocks Undo instead of
+silently reconstructing stale state. Quick text decisions require the same
+complete non-empty author identities and no conflicting fields; AI reranking
+is advisory and cannot override hard conflicts.
