@@ -1838,6 +1838,7 @@ def test_review_tabs_render_only_active_panel(db, monkeypatch) -> None:
     assert not app.exception
     assert calls == ["production", "_import_tab"]
     assert app.session_state["reconciliation_tab"] == "Theater-JSON hochladen"
+    assert app.query_params["tab"] == "Theater-JSON hochladen"
 
 
 def test_conflict_ui_adds_false_positive_upload_anyway(db, theatre) -> None:

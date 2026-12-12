@@ -3,7 +3,7 @@
 import datetime as dt
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import UUID
 
 import pandas as pd
@@ -12,6 +12,8 @@ from procrastinate.exceptions import ProcrastinateException
 from sqlalchemy.exc import SQLAlchemyError
 from streamlit.typing import DataEditorState
 
+from backend.ai import AIError, rerank_merge_candidates
+from backend.ai import enabled as ai_enabled
 from backend.config import ENTITY_LABELS as KINDS
 from backend.config import (
     FIELD_STATUS,
@@ -36,15 +38,21 @@ from backend.production_import import (
 )
 from backend.reconciliation import (
     approve_case,
+    approve_quick_text_merges,
     count_cases,
     decide_case,
     discover_duplicates,
+    latest_merge_undo,
     list_cases,
+    list_mergeable_cases,
     preview_case,
     queue_duplicate,
+    quick_text_merge_cases,
     search_entities,
     split_all_credit_cases,
     split_credit_case,
+    undo_merge,
+    undo_merge_batch,
 )
 from backend.reconciliation_jobs import enqueue_keep_both
 from backend.texts import TEXT_METADATA_FIELDS
@@ -597,7 +605,14 @@ def _duplicates_tab() -> None:
         key="duplicate_kind",
     )
     query = st.text_input("Name, Titel oder UUID suchen", key="duplicate_query", type="search", live="500ms")
-    _duplicate_pairs(kind, query, search_entities(kind, query))
+    meaningful = len(query.strip()) >= 2 or len(query.strip()) == 36
+    records = search_entities(kind, query, limit=50)
+    st.caption(
+        "Maximal 50 Treffer. Mit 2 Zeichen oder UUID gezielt suchen."
+        if not meaningful
+        else "Bis zu 50 gezielte Treffer."
+    )
+    _duplicate_pairs(kind, query, records)
 
 
 def _duplicate_pairs(kind: str, query: str, records: list[dict]) -> None:
@@ -617,7 +632,7 @@ def _duplicate_pairs(kind: str, query: str, records: list[dict]) -> None:
         type="search",
         live="500ms",
     )
-    right_records = search_entities(kind, right_query) if right_query else records
+    right_records = search_entities(kind, right_query, limit=50) if len(right_query.strip()) >= 2 else records
     right_choices = {row["id"]: row for row in right_records if row["id"] != left}
     right_labels = _unique({None: "Bitte wählen", **{key: _label(row) for key, row in right_choices.items()}})
     right = st.selectbox(
@@ -641,7 +656,10 @@ def _duplicate_pairs(kind: str, query: str, records: list[dict]) -> None:
     st.caption(
         "Ähnlichkeitssuche ist begrenzt, kein vollständiger Datenbankscan. Vorschläge werden nie automatisch gemergt."
     )
-    if st.button("Ähnliche Datensätze suchen"):
+    if st.button(
+        "Ähnliche Datensätze suchen",
+        disabled=len(query.strip()) < 2 and len(query.strip()) != 36,
+    ):
         st.session_state.duplicate_results = (kind, query, discover_duplicates(kind, query, limit=30))
     saved = st.session_state.get("duplicate_results")
     if saved and saved[:2] == (kind, query):
@@ -650,7 +668,15 @@ def _duplicate_pairs(kind: str, query: str, records: list[dict]) -> None:
         for pair in saved[2]:
             candidate = pair["right"]
             with st.expander(f"{_label(pair['left'])} ↔ {candidate['label']}"):
-                st.write(f"Titel-/Namensähnlichkeit: {candidate['similarity']:.0%}")
+                confidence = {"high": "Hoch", "medium": "Mittel", "low": "Niedrig"}.get(
+                    candidate.get("confidence_band"), "Unbekannt"
+                )
+                st.write(
+                    f"Entscheidung: **{confidence}** · Punktzahl {candidate.get('score', 0):.0f}/100 · "
+                    f"Titel-/Namensähnlichkeit {candidate['similarity']:.0%}"
+                )
+                if candidate.get("safe_to_confirm"):
+                    st.success("Eindeutig genug für Schnellbestätigung; Konflikte werden weiterhin gesperrt.")
                 st.write("Belege:", candidate["evidence"])
                 if candidate["conflicts"]:
                     st.warning(" · ".join(candidate["conflicts"]))
@@ -662,6 +688,7 @@ def _duplicate_pairs(kind: str, query: str, records: list[dict]) -> None:
                         candidate["id"],
                         reason="Ähnlichkeitssuche: " + "; ".join(candidate["evidence"]),
                         actor_id=_actor(),
+                        candidate=candidate,
                     )
                     st.success(f"Prüffall {case.id} gespeichert.")
                     st.rerun()
@@ -680,12 +707,28 @@ def _select_target(case: dict, initial: dict) -> str | None:
             live="500ms",
         )
         candidates = {c["id"]: c for c in initial["candidates"]}
+        ai_key = f"target_ai_candidates_{case['id']}"
+        if (
+            ai_enabled()
+            and len(candidates) > 1
+            and st.button("Unsichere Kandidaten lokal mit AI neu ordnen", key=f"{ai_key}_run", width="stretch")
+        ):
+            try:
+                st.session_state[ai_key] = rerank_merge_candidates(
+                    case["entity_type"],
+                    case["incoming"],
+                    list(candidates.values()),
+                )
+            except AIError as exc:
+                st.error(f"AI-Neubewertung fehlgeschlagen: {exc}")
+        if ai_key in st.session_state:
+            candidates = {candidate["id"]: candidate for candidate in st.session_state[ai_key]}
         options = {key: candidate["record"] for key, candidate in candidates.items()}
         if initial["target_state"]:
             record = initial["target_state"]["record"]
             options[record["id"]] = record
-        if query:
-            options.update({row["id"]: row for row in search_entities(case["entity_type"], query)})
+        if len(query.strip()) >= 2 or len(query.strip()) == 36:
+            options.update({row["id"]: row for row in search_entities(case["entity_type"], query, limit=50)})
         labels = _unique(
             {
                 "choose": "Bitte wählen",
@@ -699,6 +742,11 @@ def _select_target(case: dict, initial: dict) -> str | None:
                     + (
                         " · Autor: " + (", ".join(candidates[key].get("authors", [])) or "unbekannt")
                         if case["entity_type"] == "text" and key in candidates
+                        else ""
+                    )
+                    + (
+                        f" · AI: {candidates[key]['ai_decision']} - {candidates[key]['ai_reason']}"
+                        if key in candidates and "ai_decision" in candidates[key]
                         else ""
                     )
                     for key, row in options.items()
@@ -873,6 +921,32 @@ def _comparison_rows(case: dict, preview: dict) -> tuple[list[dict], list[str]]:
     return compared, statuses
 
 
+def _render_blockers(case: dict, preview: dict) -> None:
+    if not preview["blocked"]:
+        return
+    st.warning("Noch nicht genehmigbar: Abhängige Prüffälle zuerst bearbeiten.")
+    for detail in preview["blocked_details"]:
+        st.markdown(detail["message"])
+        if not detail.get("entity_type"):
+            continue
+        st.link_button(
+            f"{KINDS[detail['entity_type']]}: {detail['label']} prüfen",
+            url=(
+                "?tab="
+                + quote(KINDS[detail["entity_type"]])
+                + "&case="
+                + detail["case_id"]
+                + "&return_tab="
+                + quote(KINDS[case["entity_type"]])
+                + "&return_case="
+                + case["id"]
+            ),
+            icon=":material/open_in_new:",
+            width="content",
+        )
+    st.caption("Abhängige Prüffälle zuerst bearbeiten. Fehlende Angaben gelten nicht als Widerspruch.")
+
+
 def _comparison(case: dict, preview: dict) -> list[str]:
     _review_header(case, preview)
     if case["operation"] == "link_text" and case["reason"] == "Several works share this title; select a text.":
@@ -880,9 +954,7 @@ def _comparison(case: dict, preview: dict) -> list[str]:
             "Mehrere Werke haben diesen Titel. Der Vergleich zeigt nur das links gewählte Werk; "
             "andere mögliche Werke und ihre Autoren stehen unter „Anderen Datensatz auswählen“. Identität bitte prüfen."
         )
-    if preview["blocked"]:
-        st.warning("Noch nicht genehmigbar: " + " · ".join(preview["blocked"]))
-        st.caption("Abhängige Prüffälle zuerst bearbeiten. Fehlende Angaben gelten nicht als Widerspruch.")
+    _render_blockers(case, preview)
     if preview["credits"]:
         st.subheader("Beteiligte Personen & Credits")
         st.dataframe(preview["credits"], hide_index=True)
@@ -984,12 +1056,28 @@ def _decision_buttons(
     new_preview: dict | None = None,
 ) -> None:
     case = preview["case"]
+    quick_text = (
+        case.get("entity_type") == "text"
+        and case["operation"] == "merge"
+        and not preview.get("blocked")
+        and not preview.get("assessment_conflicts")
+        and all(
+            field.get("current") == field.get("incoming") or field.get("conflict") is False
+            for field in preview.get("fields", [])
+        )
+        and bool(preview.get("text_credits", {}).get("author"))
+        and set(preview["text_credits"]["author"]) == set(preview.get("duplicate_text_credits", {}).get("author", []))
+        and preview.get("target_state", {}).get("record", {}).get("title")
+        == preview.get("duplicate_state", {}).get("record", {}).get("title")
+    )
     confirmed = True
-    if case["operation"] == "merge":
+    if case["operation"] == "merge" and not quick_text:
         confirmed = st.checkbox(
             "Identität geprüft; Zusammenführung und Löschen des Duplikats bestätigen",
             key=f"confirm_{case_id}_{target_choice}_{preview['revision']}",
         )
+    elif quick_text:
+        st.caption("Schnellbestätigung: gleicher Titel, gleiche vollständige Autor:innen, keine Konflikte.")
     if target_choice == "new":
         st.info("Neuanlage übernimmt alle Quelldaten.")
     allowed = (
@@ -1040,8 +1128,11 @@ def _decision_buttons(
     st.caption("Tastatur: ← links · → rechts · ↑ beide behalten (nicht bei fokussierten Bedienelementen).")
     if use_left or use_right:
         entity_id = _save_review(preview, target_choice, selected, assessment_choices, use_left)
+        token = latest_merge_undo(case["entity_type"], entity_id) if case["operation"] == "merge" else None
+        st.session_state["review_merge_undo"] = token["id"] if token else None
         load_organization_profile.clear()
         st.session_state["_flash"] = f"Gespeichert: {entity_id}"
+        _navigate_back_after_review()
         st.rerun()
     if case["operation"] == "merge":
         st.caption(
@@ -1055,7 +1146,7 @@ def _decision_buttons(
         )
     if case["operation"] != "merge" and target_choice not in {None, "choose", "new"} and not can_create:
         reason = (
-            " · ".join(new_preview["blocked"])
+            " · ".join(detail["message"] for detail in new_preview.get("blocked_details", []))
             if new_preview and new_preview["blocked"]
             else ("Für diesen Prüffall ist keine separate Neuanlage möglich.")
         )
@@ -1063,6 +1154,7 @@ def _decision_buttons(
     if keep_both:
         enqueue_keep_both(case_id, (new_preview or preview)["revision"], _actor())
         st.session_state["_flash"] = "Entscheidung wird im Hintergrund verarbeitet."
+        _navigate_back_after_review()
         st.rerun()
 
 
@@ -1072,7 +1164,7 @@ def _save_review(
     selected: list[str],
     assessment_choices: dict[str, str],
     use_left: bool,
-) -> object:
+) -> UUID:
     case_id = preview["case"]["id"]
     if not use_left and preview["case"]["operation"] == "merge":
         preview = st.session_state[f"reverse_{case_id}_{preview['revision']}"]
@@ -1151,15 +1243,120 @@ def _pending_case(case: dict) -> None:  # ruff: ignore[complex-structure]
     _decision_buttons(case_id, preview, target_choice, selected, assessment_choices, new_preview)
 
 
-def render_review_queue(kind: str | None = None) -> None:
-    """Render the same review workflow for every entity type and its management page."""
-    st.caption("Vorschläge sind Hinweise, keine automatischen Entscheidungen. Namen allein beweisen keine Identität.")
-    kind = kind or st.selectbox(
-        "Typ filtern",
-        ["all", *KINDS],
-        format_func=lambda k: "Alle Typen" if k == "all" else KINDS[k],
-        key="review_kind",
+def _review_undo_banner() -> None:
+    token_ids = st.session_state.get("review_merge_undo_batch", [])
+    if token_ids:
+        st.success(f"{len(token_ids)} Zusammenführungen gespeichert. Der gesamte Schnellstapel ist rückgängig machbar.")
+        if st.button(
+            "Schnellstapel rückgängig",
+            icon=":material/undo:",
+            key="undo_review_merge_batch",
+            width="stretch",
+        ):
+            try:
+                undo_merge_batch(token_ids, actor_id=_actor())
+            except (TypeError, ValueError, SQLAlchemyError) as exc:
+                st.error(f"Rückgängig machen fehlgeschlagen: {exc}")
+            else:
+                st.session_state.pop("review_merge_undo_batch", None)
+                st.session_state["_flash"] = "Schnellstapel rückgängig gemacht."
+                st.rerun()
+        return
+    token_id = st.session_state.get("review_merge_undo")
+    if not token_id:
+        return
+    st.success("Zusammenführung gespeichert. Änderungen können sofort vollständig rückgängig gemacht werden.")
+    if st.button("Zusammenführung rückgängig", icon=":material/undo:", key="undo_review_merge", width="stretch"):
+        try:
+            undo_merge(token_id, actor_id=_actor())
+        except (TypeError, ValueError, SQLAlchemyError) as exc:
+            st.error(f"Rückgängig machen fehlgeschlagen: {exc}")
+        else:
+            st.session_state.pop("review_merge_undo", None)
+            st.session_state["_flash"] = "Zusammenführung rückgängig gemacht."
+            st.rerun()
+
+
+def _return_review_link() -> tuple[str, str] | None:
+    return_tab = st.query_params.get("return_tab")
+    return_case = st.query_params.get("return_case")
+    return (return_tab, return_case) if return_tab and return_case else None
+
+
+def _render_return_review_link() -> None:
+    target = _return_review_link()
+    if target is None:
+        return
+    tab, case_id = target
+    st.info(f"Nach dieser Prüfung zurück zu: {tab}")
+    st.link_button(
+        "Zur ursprünglichen Produktion zurück",
+        url="?tab=" + quote(tab) + "&case=" + case_id,
+        icon=":material/arrow_back:",
+        width="content",
     )
+
+
+def _navigate_back_after_review() -> None:
+    target = _return_review_link()
+    if target is None:
+        return
+    tab, case_id = target
+    st.query_params["tab"] = tab
+    st.query_params["case"] = case_id
+    st.query_params.pop("return_tab", None)
+    st.query_params.pop("return_case", None)
+
+
+def _select_review_case(selector_key: str, case_id: str | None = None) -> None:
+    selected = case_id if case_id is not None else st.session_state.get(selector_key)
+    if selected:
+        st.session_state[selector_key] = selected
+        st.query_params["case"] = selected
+
+
+def _quick_text_merge_panel(kind: str) -> None:
+    if kind != "text":
+        return
+    with st.expander("Schnellstapel für eindeutige Textduplikate"):
+        st.caption(
+            "Nur gleicher Titel, vollständig gleiche Autor:innen und keine widersprüchlichen Felder. "
+            "Der gesamte Stapel ist atomar und direkt rückgängig machbar."
+        )
+        if st.button("Sichere Textduplikate vorbereiten", key="prepare_quick_text_merges"):
+            st.session_state["quick_text_merge_plans"] = quick_text_merge_cases(limit=30)
+        plans = st.session_state.get("quick_text_merge_plans", [])
+        if not plans:
+            st.caption("Noch kein Schnellstapel vorbereitet.")
+            return
+        selected = st.multiselect(
+            "Bestätigen und zusammenführen",
+            list(range(len(plans))),
+            default=list(range(len(plans))),
+            format_func=lambda index: (
+                f"{plans[index]['title']} · {', '.join(plans[index]['authors'])} · {plans[index]['duplicate_id'][:8]}"
+            ),
+            key="quick_text_merge_selection",
+        )
+        if st.button(
+            f"{len(selected)} Textduplikate jetzt zusammenführen",
+            type="primary",
+            disabled=not selected,
+            key="apply_quick_text_merges",
+            width="stretch",
+        ):
+            try:
+                tokens = approve_quick_text_merges([plans[index] for index in selected], actor_id=_actor())
+            except (TypeError, ValueError, SQLAlchemyError) as exc:
+                st.error(f"Schnellstapel fehlgeschlagen: {exc}")
+            else:
+                st.session_state.pop("quick_text_merge_plans", None)
+                st.session_state["review_merge_undo_batch"] = tokens
+                st.session_state["_flash"] = f"{len(tokens)} Textduplikate zusammengeführt."
+                st.rerun()
+
+
+def _queue_filters(kind: str) -> tuple[str, str, int, int, bool]:
     with st.expander("Suche und Verlauf"):
         status = st.selectbox(
             "Status",
@@ -1169,19 +1366,53 @@ def render_review_queue(kind: str | None = None) -> None:
         query = st.text_input("Prüffälle suchen (Name, Titel, Grund oder Fall-UUID)", type="search", live="500ms")
         total = sum(count_cases(status=status, kind=None if kind == "all" else kind).values())
         page = st.number_input("Seite", min_value=1, value=1, step=1) if total > 200 else 1
-    cases = list_cases(
-        status=status,
-        kind=None if kind == "all" else kind,
-        query=query,
-        offset=(page - 1) * 200,
+        mergeable_only = st.toggle(
+            "Nur genehmigungsfähige Produktionen",
+            value=st.query_params.get("mergeable") == "1",
+            key=f"mergeable_{kind}_{status}",
+            disabled=kind != "production" or status != "pending",
+        )
+        if mergeable_only:
+            st.query_params["mergeable"] = "1"
+        else:
+            st.query_params.pop("mergeable", None)
+    return status, query, page, total, mergeable_only
+
+
+def render_review_queue(kind: str | None = None) -> None:  # ruff: ignore[complex-structure]
+    """Render the same review workflow for every entity type and its management page."""
+    _review_undo_banner()
+    _render_return_review_link()
+    _quick_text_merge_panel(kind or st.session_state.get("review_kind", "all"))
+    st.caption("Vorschläge sind Hinweise, keine automatischen Entscheidungen. Namen allein beweisen keine Identität.")
+    kind = kind or st.selectbox(
+        "Typ filtern",
+        ["all", *KINDS],
+        format_func=lambda k: "Alle Typen" if k == "all" else KINDS[k],
+        key="review_kind",
+    )
+    status, query, page, total, mergeable_only = _queue_filters(kind)
+    cases = (
+        list_mergeable_cases(kind="production", query=query)
+        if mergeable_only
+        else list_cases(
+            status=status,
+            kind=None if kind == "all" else kind,
+            query=query,
+            offset=(page - 1) * 200,
+        )
     )
     if not cases:
         st.info("Keine Prüffälle für diesen Filter.")
         return
     by_id = {case["id"]: case for case in cases}
     st.caption(
-        f"{total} {REVIEW_STATUS_LABELS[status].lower()} · "
-        "Nach dem Speichern folgt der nächste Fall. Abhängige Personen zuerst prüfen."
+        (
+            f"{len(cases)} genehmigungsfähige Produktionsfälle (maximal 200)"
+            if mergeable_only
+            else f"{total} {REVIEW_STATUS_LABELS[status].lower()}"
+        )
+        + " · Nach dem Speichern folgt der nächste Fall. Abhängige Personen zuerst prüfen."
     )
     case_labels = _unique(
         {
@@ -1192,21 +1423,28 @@ def render_review_queue(kind: str | None = None) -> None:
     )
     case_ids = list(by_id)
     selector_key = f"review_case_{kind}_{status}"
+    requested_case = st.query_params.get("case")
+    if requested_case in case_ids and st.session_state.get(selector_key) != requested_case:
+        st.session_state[selector_key] = requested_case
     selector, previous, following = st.columns([5, 2, 2], vertical_alignment="bottom")
     case_id = selector.selectbox(
         "Prüffall auswählen",
         case_ids,
         format_func=case_labels.__getitem__,
         key=selector_key,
+        on_change=_select_review_case,
+        args=(selector_key,),
     )
     if case_id is None:
         return
+    if st.query_params.get("case") != case_id:
+        st.query_params["case"] = case_id
     position = case_ids.index(case_id)
     previous.button(
         "Zurück",
         icon=":material/arrow_back:",
         disabled=position == 0,
-        on_click=st.session_state.__setitem__,
+        on_click=_select_review_case,
         args=(selector_key, case_ids[max(position - 1, 0)]),
         key=f"review_previous_{kind}_{status}",
         width="stretch",
@@ -1215,7 +1453,7 @@ def render_review_queue(kind: str | None = None) -> None:
         "Nächster",
         icon=":material/arrow_forward:",
         disabled=position == len(case_ids) - 1,
-        on_click=st.session_state.__setitem__,
+        on_click=_select_review_case,
         args=(selector_key, case_ids[min(position + 1, len(case_ids) - 1)]),
         key=f"review_next_{kind}_{status}",
         width="stretch",
@@ -1252,6 +1490,22 @@ def _review_progress(processing: int) -> None:
     st.info(f"{current} Entscheidung(en) warten auf den Hintergrund-Worker oder werden gerade verarbeitet.")
 
 
+def _reconciliation_tab_name(label: str) -> str:
+    return label.split(" (", maxsplit=1)[0]
+
+
+def _sync_reconciliation_tab_url() -> None:
+    selected = st.session_state.get("reconciliation_tab")
+    if not selected:
+        return
+    name = _reconciliation_tab_name(selected)
+    if name == KINDS["production"]:
+        st.query_params.pop("tab", None)
+    else:
+        st.query_params["tab"] = name
+    st.session_state["_reconciliation_tab_url"] = st.query_params.get("tab")
+
+
 def _render_tabs() -> None:
     counts = count_cases()
     processing = sum(count_cases(status="processing").values())
@@ -1270,14 +1524,22 @@ def _render_tabs() -> None:
     ]
     st.caption(f"{sum(counts.values())} insgesamt offen · Jeder Typ zeigt seine gesamte Prüfwarteschlange.")
     key = "reconciliation_tab"
-    selected = st.session_state.get(key, labels[0])
+    url_tab = st.query_params.get("tab")
+    previous_url_tab = st.session_state.get("_reconciliation_tab_url")
+    requested = (
+        url_tab
+        if url_tab and url_tab != previous_url_tab
+        else _reconciliation_tab_name(st.session_state.get(key, labels[0]))
+    )
+    selected = next((label for label in labels if _reconciliation_tab_name(label) == requested), labels[0])
     if st.session_state.pop("show_import_tab", False):
         selected = IMPORT_TAB
     elif selected not in labels:
         selected = next((label for label in labels if label.split(" (")[0] == selected.split(" (")[0]), labels[0])
     if st.session_state.get(key) != selected:
         st.session_state[key] = selected
-    for index, tab in enumerate(st.tabs(labels, key=key, on_change="rerun")):
+    _sync_reconciliation_tab_url()
+    for index, tab in enumerate(st.tabs(labels, key=key, on_change=_sync_reconciliation_tab_url)):
         if tab.open:
             with tab:
                 if index < len(kinds):

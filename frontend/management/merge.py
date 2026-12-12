@@ -7,7 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend.config import ENTITY_LABELS, FIELD_STATUS, ROW_COLORS
 from backend.date_precision import DatePrecision, format_date, parse_date
-from backend.reconciliation import merge_entities, preview_entity_merge
+from backend.reconciliation import latest_merge_undo, merge_entities, preview_entity_merge, undo_merge
 
 FIELD_LABELS = {
     "name": "Name",
@@ -76,7 +76,7 @@ def _labels(preview: dict) -> dict[str, str]:
 
 
 def _complete(kind: str, preview: dict, actor: str, choices: dict[str, str]) -> None:
-    merge_entities(
+    target_id = merge_entities(
         kind,
         [state["record"]["id"] for state in preview["records"]],
         target_id=preview["target_id"],
@@ -84,12 +84,37 @@ def _complete(kind: str, preview: dict, actor: str, choices: dict[str, str]) -> 
         actor_id=actor,
         choices=choices,
     )
+    token = latest_merge_undo(kind, target_id)
+    st.session_state[f"merge_undo_{kind}"] = token["id"] if token else None
     st.session_state.pop(f"merge_preview_{kind}", None)
     # Merged-away records must vanish from every cached picker and filter.
     st.cache_data.clear()
     st.session_state[f"table_epoch_{kind}"] = st.session_state.get(f"table_epoch_{kind}", 0) + 1
     st.session_state["_flash"] = f"{len(preview['records'])} {ENTITY_LABELS[kind]} zusammengeführt."
     st.rerun()
+
+
+def _undo_banner(kind: str, actor: str) -> None:
+    token_id = st.session_state.get(f"merge_undo_{kind}")
+    if not token_id:
+        return
+    st.success("Zusammenführung gespeichert. Der vollständige vorherige Stand kann noch rückgängig gemacht werden.")
+    if st.button(
+        "Zusammenführung rückgängig",
+        icon=":material/undo:",
+        key=f"undo_merge_{kind}",
+        width="stretch",
+    ):
+        try:
+            undo_merge(token_id, actor_id=actor)
+        except ERRORS as exc:
+            st.error(f"Rückgängig machen fehlgeschlagen: {exc}")
+        else:
+            st.cache_data.clear()
+            st.session_state.pop(f"merge_undo_{kind}", None)
+            st.session_state[f"table_epoch_{kind}"] = st.session_state.get(f"table_epoch_{kind}", 0) + 1
+            st.session_state["_flash"] = "Zusammenführung rückgängig gemacht."
+            st.rerun()
 
 
 def _comparison(preview: dict, choices: dict[str, str], labels: dict[str, str]) -> None:
@@ -211,6 +236,7 @@ def _merge_dialog(kind: str, actor: str) -> None:
 
 def render_merge_action(kind: str, rows: list[dict], actor: str | None, *, confirm: bool = False) -> None:
     """Merge a native table selection immediately or show a conflict dialog; confirm always asks."""
+    _undo_banner(kind, actor or "management-ui")
     ids = [row["id"] for row in rows]
     key = f"merge_preview_{kind}"
     preview = st.session_state.get(key)
