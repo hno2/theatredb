@@ -62,6 +62,31 @@ def completion(value):
     return io.BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(value)}}]}).encode())
 
 
+def test_ai_merge_reranker_is_advisory_and_preserves_hard_conflicts(monkeypatch) -> None:
+    candidates = [
+        {"id": "a", "label": "A", "hard_conflicts": [], "safe_to_confirm": True, "record": {}},
+        {"id": "b", "label": "B", "hard_conflicts": [], "safe_to_confirm": True, "record": {}},
+        {"id": "c", "label": "C", "hard_conflicts": ["Abweichende Autoren"], "safe_to_confirm": False, "record": {}},
+    ]
+    monkeypatch.setattr(
+        ai,
+        "complete_json",
+        lambda *_args, **_kwargs: {
+            "ranked_ids": ["b", "a"],
+            "decisions": {
+                "b": {"decision": "same", "reason": "Titel und Autor:innen identisch"},
+                "a": {"decision": "uncertain", "reason": "Belege unvollständig"},
+            },
+        },
+    )
+
+    ranked = ai.rerank_merge_candidates("text", {"title": "A"}, candidates)
+
+    assert [candidate["id"] for candidate in ranked] == ["b", "a", "c"]
+    assert ranked[0]["ai_rank"] == 1 and ranked[0]["safe_to_confirm"] is False
+    assert ranked[-1]["hard_conflicts"] == ["Abweichende Autoren"]
+
+
 def test_search_returns_unapproved_dictionaries_and_checks_qids(monkeypatch, session):
     monkeypatch.setattr(
         wikidata,

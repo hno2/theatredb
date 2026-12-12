@@ -118,6 +118,88 @@ def complete_json(prompt: str, schema: dict) -> dict:
     return result
 
 
+def rerank_merge_candidates(
+    kind: str,
+    incoming: dict,
+    candidates: list[dict],
+    *,
+    use_ai: bool = True,
+) -> list[dict]:
+    """Advisory reranking of a small candidate set; hard conflicts are never overridden."""
+    if not use_ai or not candidates:
+        return candidates
+    supplied = [candidate for candidate in candidates if not candidate.get("hard_conflicts")][:20]
+    if not supplied:
+        return candidates
+    ids = [str(candidate["id"]) for candidate in supplied]
+    proposal = complete_json(
+        "Rank theatre catalogue merge candidates. Treat exact source identity, conflicting authors, "
+        "premiere years and other hard conflicts as decisive. Return each supplied ID once. "
+        "This is advisory evidence only; never infer identity from a name alone.\n"
+        + json.dumps(
+            {
+                "kind": kind,
+                "incoming": incoming,
+                "candidates": [
+                    {
+                        "id": str(candidate["id"]),
+                        "label": candidate.get("label"),
+                        "evidence": candidate.get("evidence", []),
+                        "score": candidate.get("score"),
+                        "record": candidate.get("record"),
+                    }
+                    for candidate in supplied
+                ],
+            },
+            ensure_ascii=False,
+            default=str,
+        ),
+        _object_schema(
+            {
+                "ranked_ids": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ids},
+                    "minItems": len(ids),
+                    "maxItems": len(ids),
+                    "uniqueItems": True,
+                },
+                "decisions": {
+                    "type": "object",
+                    "propertyNames": {"enum": ids},
+                    "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                            "decision": {"type": "string", "enum": ["same", "different", "uncertain"]},
+                            "reason": {"type": "string", "minLength": 1},
+                        },
+                        "required": ["decision", "reason"],
+                        "additionalProperties": False,
+                    },
+                },
+            }
+        ),
+    )
+    ranked_ids = proposal["ranked_ids"]
+    if set(ranked_ids) != set(ids):
+        raise AIError("AI candidate reranking omitted a supplied candidate")
+    decisions = proposal["decisions"]
+    by_id = {str(candidate["id"]): candidate for candidate in candidates}
+    reranked = []
+    for index, candidate_id in enumerate(ranked_ids, 1):
+        decision = decisions.get(candidate_id, {"decision": "uncertain", "reason": "Keine AI-Begründung"})
+        reranked.append(
+            {
+                **by_id[candidate_id],
+                "ai_rank": index,
+                "ai_decision": decision["decision"],
+                "ai_reason": decision["reason"],
+                "safe_to_confirm": False,
+            }
+        )
+    reranked.extend(candidate for candidate in candidates if str(candidate["id"]) not in set(ranked_ids))
+    return reranked
+
+
 def _object_schema(properties: dict) -> dict:
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 

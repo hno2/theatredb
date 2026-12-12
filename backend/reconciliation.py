@@ -14,6 +14,7 @@ from contextlib import nullcontext
 from difflib import SequenceMatcher
 from itertools import batched
 from operator import itemgetter
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import Boolean, Integer, String, Uuid, and_, cast, func, literal, or_, tuple_, union_all, values
@@ -25,7 +26,7 @@ from sqlalchemy.sql.selectable import CTE
 from sqlmodel import Session, SQLModel, col, select
 from sqlmodel.sql.expression import Select, SelectOfScalar
 
-from backend.config import ENTITY_MODELS, LINK_IDENTITY_FIELDS, canonical_role, credit_role
+from backend.config import ENTITY_LABELS, ENTITY_MODELS, LINK_IDENTITY_FIELDS, canonical_role, credit_role
 from backend.data_quality import QUALITY_FIELDS
 from backend.date_precision import DatePrecision, date_interval, intervals_overlap, parse_date
 from backend.models import (
@@ -34,9 +35,12 @@ from backend.models import (
     EntitySource,
     EntityType,
     LibraryEntry,
+    LibraryVisit,
+    MergeUndo,
     Organization,
     OrganizationSeasonCheck,
     Person,
+    PlaylistItem,
     Production,
     ProductionMembership,
     ProductionText,
@@ -58,7 +62,7 @@ from backend.people import (
 )
 from backend.search_normalization import configure_search, contains_search, manual_search
 from backend.taxonomy import prepare_production_merge
-from backend.text_identity import duplicate_text_groups
+from backend.text_identity import duplicate_text_groups, text_title_key, text_title_keys
 from backend.user_management import get_session
 from backend.writes import (  # ruff: ignore[unused-import] -- compatibility exports
     EntityWriter,
@@ -74,6 +78,8 @@ type Entity = Organization | Person | Production | Text | Award
 EMPTY = (None, "", [], {})
 LOG = logging.getLogger(__name__)
 MENTION_OPERATION = "description_mention"
+TEXT_BLOCK_LIMIT = 80
+TEXT_CANDIDATE_LIMIT = 400
 
 
 def normalize(value: str) -> str:
@@ -259,6 +265,7 @@ def _candidate_evidence(
     incoming: dict,
     context: dict,
     related_names: dict[uuid.UUID, dict[str | None, set[str]]] | None = None,
+    related_title_keys: dict[uuid.UUID, set[str]] | None = None,
 ) -> tuple[list[str], list[str], bool]:
     evidence, conflicts = [], []
     strong = False
@@ -270,6 +277,10 @@ def _candidate_evidence(
         extra, conflicts, strong = _production_evidence(session, row, incoming, context, exact, related_names)
         evidence.extend(extra)
     elif isinstance(row, Text):
+        keys = (related_title_keys or {}).get(row.id, {text_title_key(row.title)})
+        if not exact and text_title_key(title) in keys:
+            evidence.append("Exakter normalisierter Titel in Aliastiteln")
+            exact = True
         authors = {normalize(name) for name in context.get("authors", [])}
         existing_authors = (
             _authors(session, row.id) if related_names is None else related_names.get(row.id, {}).get("author", set())
@@ -382,9 +393,17 @@ def _candidate_name_filters(session: Session, kind: EntityType, title: str) -> l
     return filters
 
 
-def _candidate_name_similarity(session: Session, row: Entity, title: str, context: dict) -> tuple[float, str | None]:
+def _candidate_name_similarity(
+    session: Session,
+    row: Entity,
+    title: str,
+    context: dict,
+    related_title_keys: dict[uuid.UUID, set[str]] | None = None,
+) -> tuple[float, str | None]:
     name = getattr(row, "title" if isinstance(row, Text) else "name")
     similarity = SequenceMatcher(None, normalize(title), normalize(name)).ratio()
+    if isinstance(row, Text) and text_title_key(title) in (related_title_keys or {}).get(row.id, set()):
+        similarity = 1.0
     if isinstance(row, Person):
         if person_matches(row, title):
             return 1.0, "Gleicher Name ohne Akzente, Bindestriche und Leerzeichen oder bekannter Zweitname"
@@ -397,6 +416,117 @@ def _candidate_name_similarity(session: Session, row: Entity, title: str, contex
     return similarity, None
 
 
+def _limited_text_block(statement: SelectOfScalar[Text], record_index: int, priority: int, block: str) -> Select:
+    limited = (
+        statement.with_only_columns(
+            literal(record_index).label("record_index"),
+            col(Text.id).label("candidate_id"),
+            literal(priority).label("block_priority"),
+            literal(block).label("block_name"),
+        )
+        .distinct()
+        .order_by(col(Text.id))
+        .limit(TEXT_BLOCK_LIMIT)
+        .subquery()
+    )
+    return select(
+        limited.c.record_index,
+        limited.c.candidate_id,
+        limited.c.block_priority,
+        limited.c.block_name,
+    )
+
+
+def _matching_author_ids(session: Session, contexts: Sequence[dict]) -> list[set[uuid.UUID]]:
+    requested = [
+        {normalize(name) for name in context.get("authors", []) if name and name.strip()} for context in contexts
+    ]
+    needles = set().union(*requested)
+    if not needles:
+        return [set() for _ in contexts]
+    rows = session.exec(select(Person.id, Person.name).where(func.lower(col(Person.name)).in_(needles))).all()
+    by_normalized: dict[str, set[uuid.UUID]] = {}
+    for person_id, name in rows:
+        by_normalized.setdefault(normalize(name), set()).add(person_id)
+    return [set().union(*(by_normalized.get(name, set()) for name in names)) for names in requested]
+
+
+def _text_candidate_statement(
+    records: Sequence[dict],
+    contexts: Sequence[dict],
+    author_ids: Sequence[set[uuid.UUID]],
+    *,
+    fuzzy: bool = False,
+) -> Select[Text, int]:
+    """Generate bounded, independently ranked title/alias/author/token blocks."""
+    branches = []
+    for index, (record, _context) in enumerate(zip(records, contexts, strict=True)):
+        title = record.get("title", "")
+        if not title:
+            raise ValueError("A name/title is required for matching")
+        normalized_title = normalize(title)
+        alias_match = col(TextTitle.normalized) == normalized_title
+        exact_title = col(Text.title) == title
+        title_tokens = sorted(normalize(title).split(), key=len, reverse=True)[:4]
+        primary_token_matches = [col(Text.title).icontains(token, autoescape=True) for token in title_tokens]
+        alias_token_matches = [col(TextTitle.title).icontains(token, autoescape=True) for token in title_tokens]
+        branches.extend(
+            [
+                _limited_text_block(select(Text).where(exact_title), index, 0, "primary_exact"),
+                _limited_text_block(
+                    select(Text).join(TextTitle, col(TextTitle.text_id) == col(Text.id)).where(alias_match),
+                    index,
+                    0,
+                    "normalized_alias",
+                ),
+            ]
+        )
+        if author_ids[index]:
+            author_match = col(TextContribution.person_id).in_(author_ids[index])
+            base = select(Text).join(TextContribution, col(TextContribution.text_id) == col(Text.id))
+            branches.append(
+                _limited_text_block(
+                    base.join(TextTitle, col(TextTitle.text_id) == col(Text.id)).where(author_match, alias_match),
+                    index,
+                    0,
+                    "author_title",
+                )
+            )
+            branches.extend(
+                _limited_text_block(base.where(author_match, token_match), index, 1, "author_token")
+                for token_match in primary_token_matches[:1]
+            )
+        branches.extend(
+            _limited_text_block(select(Text).where(token_match), index, 2, "primary_token")
+            for token_match in primary_token_matches
+        )
+        branches.extend(
+            _limited_text_block(
+                select(Text).join(TextTitle, col(TextTitle.text_id) == col(Text.id)).where(token_match),
+                index,
+                3,
+                "alias_token",
+            )
+            for token_match in alias_token_matches
+        )
+        if fuzzy:
+            branches.extend(
+                _limited_text_block(
+                    select(Text).where(contains_search(col(Text.title), token, fuzzy=True)),
+                    index,
+                    4,
+                    "fuzzy_primary",
+                )
+                for token in title_tokens
+            )
+    blocks = union_all(*branches).subquery("text_candidate_blocks")
+    return (
+        select(Text, blocks.c.record_index)
+        .join(blocks, col(Text.id) == blocks.c.candidate_id)
+        .order_by(blocks.c.record_index, blocks.c.block_priority, col(Text.title), col(Text.id))
+    )
+
+
 def _candidates(  # ruff: ignore[complex-structure]
     session: Session,
     kind: EntityType,
@@ -406,6 +536,7 @@ def _candidates(  # ruff: ignore[complex-structure]
     *,
     candidate_rows: Sequence[Entity] | None = None,
     related_names: dict[uuid.UUID, dict[str | None, set[str]]] | None = None,
+    related_title_keys: dict[uuid.UUID, set[str]] | None = None,
     manual_discovery: bool = False,
 ) -> list[dict]:
     model = ENTITY_MODELS[kind]
@@ -414,44 +545,92 @@ def _candidates(  # ruff: ignore[complex-structure]
     if not title:
         raise ValueError("A name/title is required for matching")
     linked = _source_matches(session, kind, source_id, context) if source_id else set()
+    rows: list[Entity]
     if candidate_rows is None:
-        stmt = select(model)
-        # Query a bounded candidate pool. Missing organization must never enable automatic production matching.
-        organization_id = incoming.get("organization_id")
-        if kind == EntityType.PRODUCTION and organization_id:
-            stmt = stmt.where(Production.organization_id == uuid.UUID(str(organization_id)))
-        filters = _candidate_name_filters(session, kind, title)
-        ordering = []
-        if manual_discovery and session.get_bind().dialect.name == "postgresql":
+        if kind == EntityType.TEXT:
+            author_ids = _matching_author_ids(session, [context])
+            rows_by_id = {
+                row.id: row
+                for row, _index in session.exec(
+                    _text_candidate_statement(
+                        [incoming],
+                        [context],
+                        author_ids,
+                        fuzzy=manual_discovery and session.get_bind().dialect.name == "postgresql",
+                    )
+                ).all()
+            }
+            text_rows: list[Entity] = []
+            text_rows.extend(list(rows_by_id.values())[:TEXT_CANDIDATE_LIMIT])
+            rows = text_rows
+        else:
+            stmt = select(model)
+            # Query a bounded candidate pool. Missing organization must never enable automatic production matching.
+            organization_id = incoming.get("organization_id")
+            if kind == EntityType.PRODUCTION and organization_id:
+                stmt = stmt.where(Production.organization_id == uuid.UUID(str(organization_id)))
+            filters = _candidate_name_filters(session, kind, title)
+            ordering = []
+            if manual_discovery and session.get_bind().dialect.name == "postgresql":
+                if filters:
+                    ordering.append(sql_case((or_(*filters), 0), else_=1))
+                filters.extend(
+                    contains_search(label, token, fuzzy=True)
+                    for token in sorted(normalize(title).split(), key=len, reverse=True)[:3]
+                )
+            if linked:
+                filters.append(col(model.id).in_(linked))
             if filters:
-                ordering.append(sql_case((or_(*filters), 0), else_=1))
-            filters.extend(
-                contains_search(label, token, fuzzy=True)
-                for token in sorted(normalize(title).split(), key=len, reverse=True)[:3]
-            )
-        if linked:
-            filters.append(col(model.id).in_(linked))
-        if filters:
-            stmt = stmt.where(or_(*filters))
-        rows = list(session.exec(stmt.order_by(*ordering, label, col(model.id)).limit(200)).all())
+                stmt = stmt.where(or_(*filters))
+            rows = list(session.exec(stmt.order_by(*ordering, label, col(model.id)).limit(200)).all())
         # Source identities must not disappear behind the name-search limit or organization filter.
         known_ids = {row.id for row in rows}
         rows.extend(_get(session, kind, identity) for identity in linked - known_ids)
     else:
-        rows = candidate_rows
+        rows = list(candidate_rows)
     if kind == EntityType.TEXT and related_names is None:
         related_names = _discovery_related_names(session, kind, {row.id for row in rows})
-    results = []
+    if kind == EntityType.TEXT and related_title_keys is None:
+        related_title_keys = text_title_keys(session, [row for row in rows if isinstance(row, Text)])
+    results: list[dict[str, Any]] = []
     for row in rows:
         name = getattr(row, "title" if kind == EntityType.TEXT else "name")
-        similarity, name_evidence = _candidate_name_similarity(session, row, title, context)
+        similarity, name_evidence = _candidate_name_similarity(session, row, title, context, related_title_keys)
         if similarity < 0.55 and row.id not in linked:
             continue
-        evidence, conflicts, strong = _candidate_evidence(session, row, incoming, context, related_names)
+        evidence, conflicts, strong = _candidate_evidence(
+            session, row, incoming, context, related_names, related_title_keys
+        )
         if name_evidence:
             evidence.append(name_evidence)
         if row.id in linked:
             evidence.append("Bereits verknüpfte Quellidentität")
+        recommendation = (
+            "linked" if row.id in linked and not conflicts else "strong" if strong and not conflicts else "review"
+        )
+        score_components = {
+            "title_similarity": round(similarity * 50, 2),
+            "exact_title": 20.0
+            if "Exakter normalisierter Titel/Name" in evidence
+            or "Exakter normalisierter Titel in Aliastiteln" in evidence
+            else 0.0,
+            "author_match": 20.0 if "Gleiche Autoren" in evidence else 0.0,
+            "supporting_evidence": float(
+                5
+                * sum(
+                    item
+                    not in {
+                        "Exakter normalisierter Titel/Name",
+                        "Exakter normalisierter Titel in Aliastiteln",
+                        "Gleiche Autoren",
+                    }
+                    for item in evidence
+                )
+            ),
+            "source_identity": 30.0 if row.id in linked else 0.0,
+            "hard_conflict_penalty": -100.0 * len(conflicts),
+        }
+        score = round(max(0.0, min(100.0, sum(score_components.values()))), 2)
         results.append(
             {
                 "id": str(row.id),
@@ -459,17 +638,29 @@ def _candidates(  # ruff: ignore[complex-structure]
                 "similarity": round(similarity, 4),
                 "evidence": evidence,
                 "conflicts": conflicts,
-                "recommendation": "linked"
-                if row.id in linked and not conflicts
-                else "strong"
-                if strong and not conflicts
-                else "review",
+                "hard_conflicts": list(conflicts),
+                "score": score,
+                "score_components": score_components,
+                "recommendation": recommendation,
                 "record": entity_snapshot(row),
             }
         )
-    results.sort(
-        key=lambda c: (c["recommendation"] == "linked", c["recommendation"] == "strong", c["similarity"]), reverse=True
-    )
+    results.sort(key=lambda c: (c["score"], c["recommendation"] != "review"), reverse=True)
+    for index, candidate in enumerate(results):
+        next_score = results[index + 1]["score"] if index + 1 < len(results) else 0.0
+        candidate["rank"] = index + 1
+        candidate["margin"] = round(candidate["score"] - next_score, 2)
+        candidate["confidence_band"] = (
+            "high"
+            if candidate["score"] >= 85 and not candidate["hard_conflicts"]
+            else "medium"
+            if candidate["score"] >= 55 and not candidate["hard_conflicts"]
+            else "low"
+        )
+        candidate["safe_to_confirm"] = candidate["confidence_band"] == "high" and (
+            candidate["recommendation"] == "linked"
+            or (candidate["recommendation"] == "strong" and candidate["rank"] == 1 and candidate["margin"] >= 10)
+        )
     return results
 
 
@@ -669,6 +860,7 @@ def queue_duplicate(
     reason: str,
     actor_id: str | None = None,
     session: Session | None = None,
+    candidate: dict | None = None,
 ) -> ReconciliationCase:
     """Submit an existing duplicate pair manually or programmatically for review."""
     kind = _kind(kind)
@@ -693,6 +885,7 @@ def queue_duplicate(
             duplicate_id=duplicate.id,
             reason=reason.strip(),
             actor_id=actor_id,
+            context={"candidate_match": candidate} if candidate is not None else {},
             incoming={
                 "title" if kind == EntityType.TEXT else "name": getattr(
                     duplicate, "title" if kind == EntityType.TEXT else "name"
@@ -821,29 +1014,58 @@ def _sqlite_candidate_statement(kind: EntityType, records: list[dict]) -> Select
 
 def _batch_duplicate_candidates(
     session: Session, kind: EntityType, records: list[dict]
-) -> tuple[dict[int, list[Entity]], dict[uuid.UUID, dict[str | None, set[str]]] | None]:
-    stmt = (
-        _postgres_candidate_statement(kind, records)
-        if session.get_bind().dialect.name == "postgresql"
-        else _sqlite_candidate_statement(kind, records)
-    )
+) -> tuple[
+    dict[int, list[Entity]],
+    dict[uuid.UUID, dict[str | None, set[str]]] | None,
+    dict[uuid.UUID, set[str]] | None,
+]:
+    record_ids = {uuid.UUID(record["id"]) for record in records}
+    seed_names = _discovery_related_names(session, kind, record_ids)
+    if kind == EntityType.TEXT:
+        contexts = [
+            {"authors": sorted((seed_names or {}).get(uuid.UUID(record["id"]), {}).get("author", set()))}
+            for record in records
+        ]
+        stmt = _text_candidate_statement(
+            records,
+            contexts,
+            _matching_author_ids(session, contexts),
+            fuzzy=session.get_bind().dialect.name == "postgresql",
+        )
+    else:
+        stmt = (
+            _postgres_candidate_statement(kind, records)
+            if session.get_bind().dialect.name == "postgresql"
+            else _sqlite_candidate_statement(kind, records)
+        )
     candidate_rows = {index: [] for index in range(len(records))}
     candidate_entities = session.exec(stmt).all()
     for candidate, index in candidate_entities:
-        candidate_rows[index].append(candidate)
+        if all(row.id != candidate.id for row in candidate_rows[index]):
+            candidate_rows[index].append(candidate)
     name_field = "title" if kind == EntityType.TEXT else "name"
+    all_candidates = list({candidate.id: candidate for rows in candidate_rows.values() for candidate in rows}.values())
+    related_titles = (
+        text_title_keys(session, [candidate for candidate in all_candidates if isinstance(candidate, Text)])
+        if kind == EntityType.TEXT
+        else None
+    )
     for index, record in enumerate(records):
         title = record.get(name_field, "")
         candidate_rows[index] = [
             candidate
             for candidate in candidate_rows[index]
-            if SequenceMatcher(None, normalize(title), normalize(getattr(candidate, name_field))).ratio() >= 0.55
+            if (
+                SequenceMatcher(None, normalize(title), normalize(getattr(candidate, name_field))).ratio() >= 0.55
+                or (
+                    kind == EntityType.TEXT and text_title_key(title) in (related_titles or {}).get(candidate.id, set())
+                )
+            )
         ]
     candidate_ids = {candidate.id for rows in candidate_rows.values() for candidate in rows}
-    related_names = _discovery_related_names(
-        session, kind, candidate_ids | {uuid.UUID(record["id"]) for record in records}
-    )
-    return candidate_rows, related_names
+    candidate_names = _discovery_related_names(session, kind, candidate_ids)
+    related_names = {**(seed_names or {}), **(candidate_names or {})}
+    return candidate_rows, related_names or None, related_titles
 
 
 def _duplicate_context(
@@ -877,14 +1099,13 @@ def discover_duplicates(kind: EntityType | str, query: str = "", *, limit: int =
             entity_snapshot(row)
             for row in session.exec(_entity_search_statement(session, kind, query, limit=limit, offset=0)).all()
         ]
-        # Broad title/name pools did not benefit from batching on PostgreSQL.
-        batch_size = 5 if kind == EntityType.PRODUCTION else 1
+        batch_size = 5 if kind in {EntityType.PRODUCTION, EntityType.TEXT} else 1
         for start in range(0, len(records), batch_size):
             batch = records[start : start + batch_size]
-            if kind == EntityType.PRODUCTION:
-                candidate_rows, related_names = _batch_duplicate_candidates(session, kind, batch)
+            if kind in {EntityType.PRODUCTION, EntityType.TEXT}:
+                candidate_rows, related_names, related_titles = _batch_duplicate_candidates(session, kind, batch)
             else:
-                candidate_rows, related_names = {}, None
+                candidate_rows, related_names, related_titles = {}, None, None
             for index, record in enumerate(batch):
                 record_id = uuid.UUID(record["id"])
                 context = _duplicate_context(session, kind, record_id, related_names)
@@ -896,6 +1117,7 @@ def discover_duplicates(kind: EntityType | str, query: str = "", *, limit: int =
                     None,
                     candidate_rows=candidate_rows.get(index),
                     related_names=related_names,
+                    related_title_keys=related_titles,
                     manual_discovery=True,
                 ):
                     if candidate["id"] == record["id"]:
@@ -956,6 +1178,101 @@ def list_cases(
                 .limit(limit)
             ).all()
         ]
+
+
+def _blocked_case_details(session: Session, blocked_ids: Collection[str]) -> list[dict]:
+    identifiers, messages = set(), []
+    for value in blocked_ids:
+        try:
+            identifiers.add(uuid.UUID(value))
+        except ValueError:
+            messages.append(
+                {
+                    "case_id": None,
+                    "entity_type": None,
+                    "label": value,
+                    "message": value,
+                }
+            )
+    if not identifiers:
+        return messages
+    cases = {
+        str(case.id): case
+        for case in session.exec(
+            select(ReconciliationCase).where(col(ReconciliationCase.id).in_(identifiers))
+        ).all()
+    }
+    details = []
+    for identifier in sorted(identifiers):
+        raw_id = str(identifier)
+        case = cases.get(raw_id)
+        if case is None:
+            details.append(
+                {
+                    "case_id": raw_id,
+                    "entity_type": None,
+                    "label": "Unbekannter Prüffall",
+                    "message": "Zugehöriger Prüffall wurde gelöscht oder fehlt.",
+                }
+            )
+            continue
+        label = case.incoming.get("name") or case.incoming.get("title") or case.reason
+        state = {
+            "pending": "wartet auf Prüfung",
+            "processing": "wird gerade verarbeitet",
+            "rejected": "wurde abgelehnt",
+            "approved": "ist geprüft, hat aber kein Ziel",
+        }.get(case.status, "ist nicht abgeschlossen")
+        details.append(
+            {
+                "case_id": raw_id,
+                "entity_type": case.entity_type.value,
+                "label": label,
+                "message": f"{ENTITY_LABELS.get(case.entity_type.value, case.entity_type.value)} „{label}“ {state}.",
+            }
+        )
+    return [*details, *messages]
+
+
+def list_mergeable_cases(
+    *,
+    kind: EntityType | str,
+    status: str = "pending",
+    query: str = "",
+    limit: int = 200,
+) -> list[dict]:
+    """Return the first approved/reviewable cases whose preview has no blockers."""
+    if status != "pending":
+        return list_cases(status=status, kind=kind, query=query, limit=limit)
+    with get_session() as session:
+        stmt = select(ReconciliationCase).where(
+            ReconciliationCase.status == status,
+            ReconciliationCase.entity_type == _kind(kind),
+            ReconciliationCase.operation != MENTION_OPERATION,
+        )
+        if query.strip():
+            try:
+                identity = uuid.UUID(query.strip())
+            except ValueError:
+                stmt = stmt.where(
+                    or_(
+                        col(ReconciliationCase.reason).icontains(query.strip(), autoescape=True),
+                        cast(col(ReconciliationCase.incoming), String).icontains(query.strip(), autoescape=True),
+                    )
+                )
+            else:
+                stmt = stmt.where(ReconciliationCase.id == identity)
+        cases = session.exec(stmt.order_by(col(ReconciliationCase.created_at), col(ReconciliationCase.id))).all()
+        result = []
+        for case in cases:
+            _, blocked = _dependencies(session, case)
+            if blocked:
+                continue
+            if not _preview(session, case, None)["blocked"]:
+                result.append(entity_snapshot(case))
+                if len(result) == limit:
+                    break
+        return result
 
 
 def count_cases(*, status: str = "pending", kind: EntityType | str | None = None) -> dict[str, int]:
@@ -1029,6 +1346,421 @@ def _state(session: Session, kind: EntityType, entity: Entity) -> dict:
         "sources": sorted((entity_snapshot(row) for row in sources), key=itemgetter("id")),
         "source_records": sorted((entity_snapshot(row) for row in mappings), key=itemgetter("id")),
     }
+
+
+def _library_merge_state(session: Session, kind: EntityType, entity_ids: set[uuid.UUID]) -> dict:
+    if kind not in {EntityType.TEXT, EntityType.PRODUCTION}:
+        return {}
+    column = LibraryEntry.text_id if kind == EntityType.TEXT else LibraryEntry.production_id
+    entries = list(session.exec(select(LibraryEntry).where(col(column).in_(entity_ids))).all())
+    entry_ids = {entry.id for entry in entries}
+    visits = (
+        session.exec(select(LibraryVisit).where(col(LibraryVisit.entry_id).in_(entry_ids))).all() if entry_ids else []
+    )
+    items = (
+        session.exec(select(PlaylistItem).where(col(PlaylistItem.entry_id).in_(entry_ids))).all() if entry_ids else []
+    )
+    return {
+        "entries": sorted((entity_snapshot(row) for row in entries), key=itemgetter("id")),
+        "visits": sorted((entity_snapshot(row) for row in visits), key=itemgetter("id")),
+        "items": sorted((entity_snapshot(row) for row in items), key=itemgetter("id")),
+    }
+
+
+def _merge_undo_state(
+    session: Session,
+    kind: EntityType,
+    states: Sequence[dict],
+) -> dict:
+    ids = {uuid.UUID(state["record"]["id"]) for state in states}
+    redirects = session.exec(
+        select(EntityRedirect).where(
+            EntityRedirect.entity_type == kind,
+            or_(col(EntityRedirect.old_id).in_(ids), col(EntityRedirect.target_id).in_(ids)),
+        )
+    ).all()
+    return {
+        "records": states,
+        "redirects": sorted((entity_snapshot(row) for row in redirects), key=itemgetter("id")),
+        "library": _library_merge_state(session, kind, ids),
+    }
+
+
+def _current_merge_undo_state(session: Session, kind: EntityType, entity_ids: Sequence[str]) -> dict:
+    ids = {uuid.UUID(value) for value in entity_ids}
+    model = ENTITY_MODELS[kind]
+    records = [
+        _state(session, kind, entity) for entity in session.exec(select(model).where(col(model.id).in_(ids))).all()
+    ]
+    records.sort(key=lambda state: state["record"]["id"])
+    return _merge_undo_state(session, kind, records)
+
+
+def _record_merge_undo(
+    session: Session,
+    kind: EntityType,
+    states: Sequence[dict],
+    case_ids: Collection[uuid.UUID],
+    actor_id: str | None,
+) -> MergeUndo:
+    before = _merge_undo_state(session, kind, states)
+    ids = [state["record"]["id"] for state in states]
+    session.flush()
+    event = MergeUndo(
+        entity_type=kind,
+        target_id=uuid.UUID(states[0]["record"]["id"]),
+        entity_ids=ids,
+        case_ids=[str(value) for value in case_ids],
+        before=before,
+        after_revision="",
+        actor_id=actor_id,
+    )
+    session.add(event)
+    session.flush()
+    return event
+
+
+def _finish_merge_undo(
+    session: Session,
+    event: MergeUndo,
+) -> None:
+    after = _current_merge_undo_state(session, event.entity_type, event.entity_ids)
+    event.after_revision = stable_digest(after)
+    session.add(event)
+    session.flush()
+
+
+def latest_merge_undo(
+    kind: EntityType | str,
+    target_id: uuid.UUID | str,
+) -> dict | None:
+    """Return latest not-undone merge token for immediate UI recovery."""
+    with get_session() as session:
+        event = session.exec(
+            select(MergeUndo)
+            .where(
+                MergeUndo.entity_type == _kind(kind),
+                MergeUndo.target_id == uuid.UUID(str(target_id)),
+                col(MergeUndo.undone_at).is_(None),
+            )
+            .order_by(col(MergeUndo.created_at).desc(), col(MergeUndo.id).desc())
+            .limit(1)
+        ).first()
+        if event is None:
+            return None
+        unchanged = (
+            stable_digest(_current_merge_undo_state(session, event.entity_type, event.entity_ids))
+            == event.after_revision
+        )
+        return {
+            "id": str(event.id),
+            "entity_type": event.entity_type.value,
+            "target_id": str(event.target_id),
+            "entity_ids": event.entity_ids,
+            "created_at": event.created_at.isoformat(),
+            "can_undo": unchanged,
+        }
+
+
+def _models_by_table() -> dict[str, type[SQLModel]]:
+    return {
+        mapper.class_.__tablename__: mapper.class_
+        for mapper in sa_inspect(Organization, raiseerr=True).registry.mappers
+        if hasattr(mapper.class_, "__tablename__")
+    }
+
+
+def _restore_model_rows(
+    writes: EntityWriter,
+    model: type[SQLModel],
+    current: Sequence[SQLModel],
+    snapshots: Sequence[dict],
+    *,
+    delete_extras: bool = True,
+) -> None:
+    expected = {str(snapshot["id"]): snapshot for snapshot in snapshots}
+    by_id = {str(row.model_dump()["id"]): row for row in current}
+    if delete_extras:
+        for row_id, row in by_id.items():
+            if row_id not in expected:
+                writes.record(row, "delete")
+                writes.session.delete(row)
+        writes.session.flush()
+    for row_id, snapshot in expected.items():
+        if row := by_id.get(row_id):
+            validated = model.model_validate(snapshot)
+            writes.track(row)
+            for field in model.model_fields:
+                setattr(row, field, getattr(validated, field))
+            writes.session.add(row)
+        else:
+            writes.create(model, snapshot)
+    writes.session.flush()
+
+
+def _current_reference_rows(
+    session: Session,
+    kind: EntityType,
+    entity_ids: Collection[uuid.UUID],
+) -> dict[str, dict[str, SQLModel]]:
+    result: dict[str, dict[str, SQLModel]] = {}
+    for entity_id in entity_ids:
+        for model, _, rows in _references(session, kind, entity_id):
+            bucket = result.setdefault(model.__tablename__, {})
+            bucket.update({str(row.model_dump()["id"]): row for row in rows})
+    return result
+
+
+def _undo_case_states(session: Session, case_ids: Collection[str], actor_id: str) -> None:
+    for raw_id in case_ids:
+        case = session.get(ReconciliationCase, uuid.UUID(raw_id), with_for_update=True)
+        if case is None or case.status != "approved":
+            continue
+        case.status = "rejected"
+        case.actor_id = actor_id
+        case.decided_at = dt.datetime.now(dt.UTC)
+        case.decision_note = "Zusammenführung rückgängig gemacht."
+        session.add(case)
+
+
+def undo_merge_in_session(
+    session: Session,
+    undo_id: uuid.UUID | str,
+    *,
+    actor_id: str,
+) -> uuid.UUID:
+    """Restore one exact merge graph, rejecting any intervening edit."""
+    event = session.get(MergeUndo, uuid.UUID(str(undo_id)), with_for_update=True)
+    if event is None:
+        raise ValueError("Merge undo token does not exist")
+    if event.undone_at is not None:
+        raise ValueError("This merge has already been undone")
+    if stable_digest(_current_merge_undo_state(session, event.entity_type, event.entity_ids)) != event.after_revision:
+        raise ValueError("Merge data changed after the merge. Review and correct the records manually.")
+    if not actor_id.strip():
+        raise ValueError("An actor is required to undo a merge")
+    ids = {uuid.UUID(value) for value in event.entity_ids}
+    model = ENTITY_MODELS[event.entity_type]
+    writes = EntityWriter(session, actor_id)
+    before = event.before
+
+    entity_states = before["records"]
+    current_entities = session.exec(select(model).where(col(model.id).in_(ids)).with_for_update()).all()
+    _restore_model_rows(writes, model, current_entities, [state["record"] for state in entity_states])
+
+    models = _models_by_table()
+    original_refs: dict[str, dict[str, dict]] = {}
+    for state in entity_states:
+        for reference, snapshots in state["references"].items():
+            table, _ = reference.split(".", 1)
+            original_refs.setdefault(table, {}).update({str(snapshot["id"]): snapshot for snapshot in snapshots})
+    current_refs = _current_reference_rows(session, event.entity_type, ids)
+    for table, snapshots in original_refs.items():
+        _restore_model_rows(
+            writes,
+            models[table],
+            list(current_refs.get(table, {}).values()),
+            list(snapshots.values()),
+        )
+    for table, current in current_refs.items():
+        if table not in original_refs:
+            _restore_model_rows(writes, models[table], list(current.values()), [])
+
+    current_sources = session.exec(
+        select(EntitySource).where(
+            EntitySource.entity_type == event.entity_type,
+            col(EntitySource.entity_id).in_(ids),
+        )
+    ).all()
+    original_sources = [source for state in entity_states for source in state["sources"]]
+    _restore_model_rows(writes, EntitySource, current_sources, original_sources)
+    current_source_records = session.exec(
+        select(SourceRecord).where(
+            SourceRecord.entity_type == event.entity_type,
+            col(SourceRecord.entity_id).in_(ids),
+        )
+    ).all()
+    original_source_records = [record for state in entity_states for record in state["source_records"]]
+    _restore_model_rows(writes, SourceRecord, current_source_records, original_source_records)
+
+    current_redirects = session.exec(
+        select(EntityRedirect).where(
+            EntityRedirect.entity_type == event.entity_type,
+            or_(col(EntityRedirect.old_id).in_(ids), col(EntityRedirect.target_id).in_(ids)),
+        )
+    ).all()
+    _restore_model_rows(writes, EntityRedirect, current_redirects, before["redirects"])
+
+    library = before.get("library") or {}
+    current_library = _library_merge_state(session, event.entity_type, ids)
+    current_visits = list(
+        session.exec(
+            select(LibraryVisit).where(
+                col(LibraryVisit.id).in_([uuid.UUID(row["id"]) for row in current_library.get("visits", [])])
+            )
+        ).all()
+    )
+    current_items = list(
+        session.exec(
+            select(PlaylistItem).where(
+                col(PlaylistItem.id).in_([uuid.UUID(row["id"]) for row in current_library.get("items", [])])
+            )
+        ).all()
+    )
+    _restore_model_rows(writes, LibraryVisit, current_visits, [])
+    _restore_model_rows(writes, PlaylistItem, current_items, [])
+    current_entries = [
+        entry
+        for row in current_library.get("entries", [])
+        if (entry := session.get(LibraryEntry, uuid.UUID(str(row["id"])))) is not None
+    ]
+    _restore_model_rows(writes, LibraryEntry, current_entries, library.get("entries", []))
+
+    # Child rows deleted with merged private entries are restored only after their entries.
+    _restore_model_rows(writes, LibraryVisit, [], library.get("visits", []), delete_extras=False)
+    _restore_model_rows(writes, PlaylistItem, [], library.get("items", []), delete_extras=False)
+
+    _undo_case_states(session, event.case_ids, actor_id)
+    event.undone_at = dt.datetime.now(dt.UTC)
+    event.undone_by = actor_id
+    session.add(event)
+    writes.finish()
+    return event.target_id
+
+
+def undo_merge(undo_id: uuid.UUID | str, *, actor_id: str) -> uuid.UUID:
+    """Undo one unchanged merge atomically."""
+    with get_session() as session:
+        target_id = undo_merge_in_session(session, undo_id, actor_id=actor_id)
+        session.commit()
+        return target_id
+
+
+def _is_quick_text_merge(preview: dict) -> bool:
+    case = preview["case"]
+    if case["entity_type"] != EntityType.TEXT.value or case["operation"] != "merge" or preview["blocked"]:
+        return False
+    if preview.get("assessment_conflicts") or any(
+        field.get("conflict", field.get("current") != field.get("incoming")) for field in preview["fields"]
+    ):
+        return False
+    left = preview["target_state"]["record"]
+    right = preview["duplicate_state"]["record"]
+    if normalize(left.get("title", "")) != normalize(right.get("title", "")):
+        return False
+    authors = set(preview.get("text_credits", {}).get("author", []))
+    duplicate_authors = set(preview.get("duplicate_text_credits", {}).get("author", []))
+    return bool(authors) and authors == duplicate_authors
+
+
+def quick_text_merge_cases(*, limit: int = 30) -> list[dict]:
+    """Find a bounded, homogeneous set of exact-title and exact-author text merges."""
+    if limit < 1 or limit > 100:
+        raise ValueError("Quick merge limit must be between 1 and 100")
+    with get_session() as session:
+        result = []
+        used_ids: set[uuid.UUID] = set()
+        cursor: tuple[dt.datetime, uuid.UUID] | None = None
+        scanned = 0
+        while len(result) < limit and scanned < 2_000:
+            filters: list[ColumnElement[bool]] = [
+                col(ReconciliationCase.status) == "pending",
+                col(ReconciliationCase.entity_type) == EntityType.TEXT,
+                col(ReconciliationCase.operation) == "merge",
+            ]
+            if cursor is not None:
+                filters.append(tuple_(ReconciliationCase.created_at, ReconciliationCase.id) > cursor)
+            cases = session.exec(
+                select(ReconciliationCase)
+                .where(*filters)
+                .order_by(col(ReconciliationCase.created_at), col(ReconciliationCase.id))
+                .limit(100)
+            ).all()
+            if not cases:
+                break
+            scanned += len(cases)
+            cursor = (cases[-1].created_at, cases[-1].id)
+            for case in cases:
+                preview = _preview(session, case, None)
+                pair = {
+                    uuid.UUID(preview["target_id"]),
+                    uuid.UUID(preview["duplicate_state"]["record"]["id"]),
+                }
+                if _is_quick_text_merge(preview) and pair.isdisjoint(used_ids):
+                    result.append(
+                        {
+                            "id": str(case.id),
+                            "revision": preview["revision"],
+                            "target_id": preview["target_id"],
+                            "duplicate_id": preview["duplicate_state"]["record"]["id"],
+                            "title": preview["current"]["title"],
+                            "authors": preview["text_credits"].get("author", []),
+                        }
+                    )
+                    used_ids.update(pair)
+                    if len(result) == limit:
+                        break
+        return result
+
+
+def approve_quick_text_merges(
+    plans: Sequence[dict],
+    *,
+    actor_id: str,
+) -> list[str]:
+    """Apply bounded preflighted exact text merges in one transaction."""
+    if not plans or len(plans) > 100:
+        raise ValueError("Select between 1 and 100 quick merges")
+    with get_session() as session:
+        tokens = []
+        for plan in plans:
+            case = session.get(ReconciliationCase, uuid.UUID(str(plan["id"])), with_for_update=True)
+            if case is None or case.status != "pending":
+                raise ValueError("A quick-merge case is missing or already decided")
+            preview = _preview(session, case, None)
+            if preview["revision"] != plan["revision"] or not _is_quick_text_merge(preview):
+                raise ValueError("A quick-merge case changed or no longer meets the safe criteria")
+            target_id = approve_case_in_session(
+                session,
+                case.id,
+                revision=preview["revision"],
+                actor_id=actor_id,
+                note="Schnellbestätigung: gleicher Titel, gleiche Autoren, keine Konflikte.",
+            )
+            token = latest_merge_undo_in_session(session, EntityType.TEXT, target_id)
+            if token is None:
+                raise ValueError("Merged case did not create an undo token")
+            tokens.append(str(token.id))
+        session.commit()
+        return tokens
+
+
+def latest_merge_undo_in_session(
+    session: Session,
+    kind: EntityType | str,
+    target_id: uuid.UUID | str,
+) -> MergeUndo | None:
+    """Session-bound variant used by atomic batch operations."""
+    return session.exec(
+        select(MergeUndo)
+        .where(
+            MergeUndo.entity_type == _kind(kind),
+            MergeUndo.target_id == uuid.UUID(str(target_id)),
+            col(MergeUndo.undone_at).is_(None),
+        )
+        .order_by(col(MergeUndo.created_at).desc(), col(MergeUndo.id).desc())
+        .limit(1)
+    ).first()
+
+
+def undo_merge_batch(undo_ids: Sequence[uuid.UUID | str], *, actor_id: str) -> list[uuid.UUID]:
+    """Undo a whole quick-confirm batch; any stale member aborts all members."""
+    if not undo_ids or len(undo_ids) > 100:
+        raise ValueError("Select between 1 and 100 merge undo tokens")
+    with get_session() as session:
+        targets = [undo_merge_in_session(session, raw_id, actor_id=actor_id) for raw_id in reversed(undo_ids)]
+        session.commit()
+        return targets
 
 
 def _matching_context(session: Session, case: ReconciliationCase) -> dict:
@@ -1270,6 +2002,7 @@ def _preview(session: Session, case: ReconciliationCase, target_id: uuid.UUID | 
         "incoming": incoming,
         "fields": fields,
         "blocked": blocked,
+        "blocked_details": _blocked_case_details(session, blocked),
         "candidates": candidates,
         "credits": _credit_comparison(session, case, target),
         "revision": stable_digest(state),
@@ -2142,6 +2875,7 @@ def _apply_entity_merge(
 ) -> uuid.UUID:
     session, actor_id = writes.session, writes.actor_id
     kind = _kind(preview["kind"])
+    undo = _record_merge_undo(session, kind, preview["records"], (), actor_id)
     result = _merge_choices(preview, choices, require_choices=require_choices)
     target = session.get(ENTITY_MODELS[kind], uuid.UUID(preview["target_id"]))
     if target is None:
@@ -2172,6 +2906,7 @@ def _apply_entity_merge(
             col(ReconciliationCase.duplicate_id).in_(review_ids),
         )
     ).all()
+    undo_case_ids: list[uuid.UUID] = []
     excluded = {"id"} | QUALITY_FIELDS
     writes.update(target, {field: result[field] for field in result.keys() - excluded})
     for duplicate in preview["records"][1:]:
@@ -2198,6 +2933,7 @@ def _apply_entity_merge(
             **case.context,
             "decision": {"before": before, "after": entity_snapshot(target), "duplicate": duplicate},
         }
+        undo_case_ids.append(case.id)
         merge_entity(
             writes,
             kind,
@@ -2221,6 +2957,11 @@ def _apply_entity_merge(
                 },
             }
             session.add(case)
+            undo_case_ids.append(case.id)
+    undo.case_ids = [str(value) for value in dict.fromkeys(undo_case_ids)]
+    session.add(undo)
+    session.flush()
+    _finish_merge_undo(session, undo)
     return target.id
 
 
@@ -2768,6 +3509,17 @@ def approve_case_in_session(
     for field in getattr(ENTITY_MODELS[case.entity_type], "date_fields", ()):
         if field in overrides:
             overrides[f"{field}_precision"] = parse_date(overrides[field])[1] if overrides[field] is not None else None
+    undo = (
+        _record_merge_undo(
+            session,
+            case.entity_type,
+            [preview["target_state"], preview["duplicate_state"]],
+            [case.id],
+            actor_id,
+        )
+        if case.operation == "merge"
+        else None
+    )
     writes = EntityWriter(session, actor_id)
     entity = _apply_review_entity(writes, case, preview, selected, overrides, allow_create)
     _apply_review_links(writes, case, preview, entity, assessment_choices)
@@ -2785,6 +3537,8 @@ def approve_case_in_session(
     case.decided_at = dt.datetime.now(dt.UTC)
     session.add(case)
     writes.finish()
+    if undo is not None:
+        _finish_merge_undo(session, undo)
     return entity.id
 
 

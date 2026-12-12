@@ -21,10 +21,14 @@ from backend.models import (
     EntitySource,
     EntityType,
     LibraryEntry,
+    LibraryVisit,
     LineageRelation,
+    MergeUndo,
     Organization,
     OrganizationMembership,
     Person,
+    Playlist,
+    PlaylistItem,
     Production,
     ProductionMembership,
     ProductionTag,
@@ -36,17 +40,21 @@ from backend.models import (
     TextContribution,
     TextLineage,
     TextTitle,
+    User,
 )
 from backend.reconciliation import (
     ENTITY_MODELS,
     approve_case,
     approve_case_in_session,
+    approve_quick_text_merges,
     canonical_role,
     count_cases,
     decide_case,
     discover_duplicates,
     find_candidates,
+    latest_merge_undo,
     list_cases,
+    list_mergeable_cases,
     merge_entities,
     merge_entities_in_session,
     merge_people,
@@ -58,10 +66,13 @@ from backend.reconciliation import (
     propose_record,
     queue_credit,
     queue_duplicate,
+    quick_text_merge_cases,
     resolve_id,
     search_entities,
     search_people_for_merge,
     split_all_credit_cases,
+    undo_merge,
+    undo_merge_batch,
     union_values,
 )
 from backend.reconciliation_jobs import execute_keep_both
@@ -344,7 +355,36 @@ def test_older_source_snapshot_is_blocked(db, source) -> None:
     with pytest.raises(ValueError, match="Quellstand"):
         approve(old, identity, fields=["name"])
     undated = propose_record("person", {"name": "Undated"}, source_id=source.id, external_id="1")
-    assert preview_case(undated.id, target_id=identity)["blocked"]
+    preview = preview_case(undated.id, target_id=identity)
+    assert preview["blocked"]
+    assert all(str(case.id) not in detail["message"] for detail in preview["blocked_details"] for case in [undated])
+
+
+def test_mergeable_production_filter_excludes_pending_dependencies(db, source) -> None:
+    org_case = propose_record(
+        "organization", {"name": "New Theatre"}, source_id=source.id, external_id="organization"
+    )
+    person_case = propose_record("person", {"name": "Actor"}, source_id=source.id, external_id="person")
+    blocked = propose_record(
+        "production",
+        {"name": "Blocked"},
+        source_id=source.id,
+        external_id="blocked",
+        context={
+            "dependencies": [{"case_id": str(org_case.id), "field": "organization_id"}],
+            "credits": [{"case_id": str(person_case.id), "role": "actor"}],
+        },
+    )
+    ready = propose_record("production", {"name": "Ready"}, source_id=source.id, external_id="ready")
+
+    preview = preview_case(blocked.id)
+    assert {detail["case_id"] for detail in preview["blocked_details"]} == {
+        str(org_case.id),
+        str(person_case.id),
+    }
+    assert {detail["entity_type"] for detail in preview["blocked_details"]} == {"organization", "person"}
+    assert all(detail["case_id"] not in detail["message"] for detail in preview["blocked_details"])
+    assert [case["id"] for case in list_mergeable_cases(kind="production")] == [str(ready.id)]
 
 
 @pytest.mark.parametrize("kind", list(ENTITY_MODELS))
@@ -1177,6 +1217,83 @@ def test_review_ui_merges_only_after_explicit_confirmation(db) -> None:
     assert not app.exception
     assert count(db, Person) == 1
     assert list_cases(status="approved")[0]["id"] == str(case.id)
+
+
+def test_reconciliation_tab_round_trips_stable_url_name(db) -> None:
+    app = AppTest.from_string("from frontend.management.reconciliation import render\nrender()")
+    app.query_params["tab"] = "Texte"
+    app.run()
+    assert not app.exception
+    assert app.session_state["reconciliation_tab"] == "Texte (0)"
+    assert app.query_params["tab"] == "Texte"
+
+    app.query_params.pop("tab")
+    app.session_state["reconciliation_tab"] = "Duplikate suchen / melden"
+    app.run()
+    assert not app.exception
+    assert app.query_params["tab"] == "Duplikate suchen / melden"
+
+    app.query_params.pop("tab")
+    app.session_state["reconciliation_tab"] = "Produktionen (0)"
+    app.run()
+    assert not app.exception
+    assert "tab" not in app.query_params
+
+
+def test_blocked_review_link_deep_links_dependency_and_returns(db, source) -> None:
+    person_case = propose_record("person", {"name": "Required actor"}, source_id=source.id, external_id="person")
+    production_case = propose_record(
+        "production",
+        {"name": "Blocked production"},
+        source_id=source.id,
+        external_id="production",
+        context={"credits": [{"case_id": str(person_case.id), "role": "actor"}]},
+    )
+    app = AppTest.from_file(str(REVIEW_APP))
+    app.session_state["reconciliation_tab"] = "Produktionen (1)"
+    app.run()
+    assert not app.exception
+    assert not any(str(person_case.id) in warning.value for warning in app.warning)
+    link = next(button for button in app.get("link_button") if "Required actor" in button.label)
+    assert f"case={person_case.id}" in link.url
+    assert f"return_case={production_case.id}" in link.url
+
+    app.query_params.update(
+        tab="Personen",
+        case=str(person_case.id),
+        return_tab="Produktionen",
+        return_case=str(production_case.id),
+    )
+    app.run()
+    assert app.session_state["reconciliation_tab"] == "Personen (1)"
+    assert any("ursprünglichen Produktion" in button.label for button in app.get("link_button"))
+    app.selectbox(key=f"target_{person_case.id}").set_value("new").run()
+    app.button(key=f"right_{person_case.id}").click().run()
+    assert not app.exception
+    assert "tab" not in app.query_params
+    assert app.query_params["case"] == str(production_case.id)
+    assert "return_case" not in app.query_params
+
+
+def test_text_review_quick_confirm_offers_immediate_undo(db) -> None:
+    author = save(db, Person(name="Author"))[0]
+    left, right = save(db, Text(title="Same"), Text(title="Same"))
+    save(
+        db,
+        TextContribution(text_id=left.id, person_id=author.id, role="author"),
+        TextContribution(text_id=right.id, person_id=author.id, role="author"),
+    )
+    case = queue_duplicate("text", left.id, right.id, reason="Same work")
+    app = AppTest.from_file(str(REVIEW_APP))
+    app.session_state["reconciliation_tab"] = "Texte (1)"
+    app.run()
+    assert not app.exception
+    assert not any(box.label.startswith("Identität") for box in app.checkbox)
+    app.button(key=f"left_{case.id}").click().run()
+    assert count(db, Text) == 1
+    app.button(key="undo_review_merge").click().run()
+    assert not app.exception
+    assert count(db, Text) == 2
 
 
 def test_text_review_shows_equal_identity_and_other_candidate_authors(db, source) -> None:
@@ -2191,7 +2308,8 @@ def test_organization_table_merge_preserves_tags_and_production(db) -> None:
     with Session(db) as session:
         survivor = session.exec(select(Organization)).one()
         assert set(survivor.tags) == {"Oper", "Tanz"}
-        assert session.get(Production, production.id).organization_id == survivor.id
+        linked = session.get(Production, production.id)
+        assert linked and linked.organization_id == survivor.id
 
 
 def test_organization_table_merge_rejects_conflicting_quality_assessments(db) -> None:
@@ -2299,6 +2417,146 @@ def test_text_merge_rewires_productions_contributions_lineages_and_sources(db, s
         assert survivor is not None and survivor.languages == ["de"]
     assert count(db, Text) == 3
     assert count(db, SCD2History) > 0
+
+
+def test_text_merge_undo_restores_records_graph_sources_and_redirects(db, source) -> None:
+    target, duplicate = save(db, Text(title="Hamlet"), Text(title="Hamlet"))
+    author, production = save(db, Person(name="Author"), Production(name="Show"))
+    contribution = save(db, TextContribution(text_id=duplicate.id, person_id=author.id, role="author"))[0]
+    link = save(db, ProductionText(production_id=production.id, text_id=duplicate.id))[0]
+    entity_source = save(
+        db,
+        EntitySource(source_id=source.id, entity_type=EntityType.TEXT, entity_id=duplicate.id, external_id="dup"),
+    )[0]
+    alias = save(db, EntityRedirect(entity_type=EntityType.TEXT, old_id=uuid.uuid4(), target_id=duplicate.id))[0]
+    preview = preview_entity_merge("text", [target.id, duplicate.id], target_id=target.id)
+    merge_entities(
+        "text",
+        [target.id, duplicate.id],
+        target_id=target.id,
+        revision=preview["revision"],
+        actor_id="editor",
+    )
+    token = latest_merge_undo("text", target.id)
+    assert token and token["can_undo"] and token["entity_ids"] == [str(target.id), str(duplicate.id)]
+    assert count(db, Text) == 1
+
+    undo_merge(token["id"], actor_id="editor")
+
+    with Session(db) as session:
+        assert session.get(Text, target.id) is not None
+        assert session.get(Text, duplicate.id) is not None
+        restored_contribution = session.get(TextContribution, contribution.id)
+        restored_link = session.get(ProductionText, link.id)
+        restored_source = session.get(EntitySource, entity_source.id)
+        restored_alias = session.exec(select(EntityRedirect).where(EntityRedirect.old_id == alias.old_id)).one()
+        assert restored_contribution and restored_contribution.text_id == duplicate.id
+        assert restored_link and restored_link.text_id == duplicate.id
+        assert restored_source and restored_source.entity_id == duplicate.id
+        assert restored_alias.target_id == duplicate.id
+        assert session.exec(select(MergeUndo)).one().undone_at is not None
+        assert session.exec(select(ReconciliationCase)).one().status == "rejected"
+
+
+def test_text_merge_undo_rejects_intervening_edit(db) -> None:
+    target, duplicate = save(db, Text(title="Hamlet"), Text(title="Hamlet"))
+    preview = preview_entity_merge("text", [target.id, duplicate.id], target_id=target.id)
+    merge_entities(
+        "text",
+        [target.id, duplicate.id],
+        target_id=target.id,
+        revision=preview["revision"],
+        actor_id="editor",
+    )
+    with Session(db) as session:
+        row = session.get(Text, target.id)
+        assert row is not None
+        row.subtitle = "Edited later"
+        session.add(row)
+        session.commit()
+    token = latest_merge_undo("text", target.id)
+    assert token and not token["can_undo"]
+    with pytest.raises(ValueError, match="changed after the merge"):
+        undo_merge(token["id"], actor_id="editor")
+    with Session(db) as session:
+        assert session.get(Text, target.id) is not None
+        undo = session.get(MergeUndo, uuid.UUID(token["id"]))
+        assert undo and undo.undone_at is None
+
+
+def test_text_merge_undo_restores_private_library_graph(db) -> None:
+    user = save(db, User(username="reader", display_name="Reader"))[0]
+    target, duplicate = save(db, Text(title="Hamlet"), Text(title="Hamlet"))
+    target_entry, duplicate_entry, playlist = save(
+        db,
+        LibraryEntry(user_id=user.id, text_id=target.id, rating=5, review="Target"),
+        LibraryEntry(user_id=user.id, text_id=duplicate.id, want_to_see=True, review="Duplicate"),
+        Playlist(user_id=user.id, name="Reading list"),
+    )
+    visit, item = save(
+        db,
+        LibraryVisit(entry_id=duplicate_entry.id, kind="read"),
+        PlaylistItem(playlist_id=playlist.id, entry_id=duplicate_entry.id),
+    )
+    preview = preview_entity_merge("text", [target.id, duplicate.id], target_id=target.id)
+    merge_entities(
+        "text",
+        [target.id, duplicate.id],
+        target_id=target.id,
+        revision=preview["revision"],
+        actor_id="editor",
+    )
+    token = latest_merge_undo("text", target.id)
+    assert token
+
+    undo_merge(token["id"], actor_id="editor")
+
+    with Session(db) as session:
+        restored_target = session.get(LibraryEntry, target_entry.id)
+        restored_duplicate = session.get(LibraryEntry, duplicate_entry.id)
+        assert restored_target and (restored_target.rating, restored_target.review) == (5, "Target")
+        assert restored_duplicate and restored_duplicate.text_id == duplicate.id
+        assert restored_duplicate.want_to_see and restored_duplicate.review == "Duplicate"
+        restored_visit = session.get(LibraryVisit, visit.id)
+        restored_item = session.get(PlaylistItem, item.id)
+        assert restored_visit and restored_visit.entry_id == duplicate_entry.id
+        assert restored_item and restored_item.entry_id == duplicate_entry.id
+
+
+def test_quick_text_batch_requires_exact_authors_and_undos_atomically(db) -> None:
+    author = save(db, Person(name="Author"))[0]
+    targets = save(
+        db,
+        Text(title="One"),
+        Text(title="One"),
+        Text(title="Two"),
+        Text(title="Two"),
+        Text(title="Ambiguous"),
+        Text(title="Ambiguous"),
+    )
+    for text in targets:
+        save(db, TextContribution(text_id=text.id, person_id=author.id, role="author"))
+    queue_duplicate("text", targets[0].id, targets[1].id, reason="Same text")
+    queue_duplicate("text", targets[2].id, targets[3].id, reason="Same text")
+    unsafe = queue_duplicate("text", targets[4].id, targets[5].id, reason="Check authors")
+    with Session(db) as session:
+        session.delete(session.exec(select(TextContribution).where(TextContribution.text_id == targets[5].id)).one())
+        session.commit()
+
+    plans = quick_text_merge_cases()
+    assert {plan["title"] for plan in plans} == {"One", "Two"}
+    tokens = approve_quick_text_merges(plans, actor_id="editor")
+    assert count(db, Text) == 4
+    assert len(tokens) == 2
+
+    undo_merge_batch(tokens, actor_id="editor")
+    assert count(db, Text) == 6
+    with Session(db) as session:
+        unsafe_case = session.get(ReconciliationCase, unsafe.id)
+        assert unsafe_case and unsafe_case.status == "pending"
+        assert all(
+            case.status == "rejected" for case in session.exec(select(ReconciliationCase)).all() if case.id != unsafe.id
+        )
 
 
 @pytest.mark.parametrize("kind,model,label", [("person", Person, "name"), ("text", Text, "title")])

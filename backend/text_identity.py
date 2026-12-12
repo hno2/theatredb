@@ -4,8 +4,10 @@ import re
 import unicodedata
 import uuid
 from collections import defaultdict
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from itertools import batched
+from typing import TypedDict
 
 from sqlmodel import Session, col, select
 
@@ -13,6 +15,16 @@ from backend.config import canonical_role
 from backend.models import Text, TextContribution, TextTitle
 
 _ARTICLE = re.compile(r"^(?:der|die|das|den|dem|des|ein|eine|einen|einem|einer|eines|a|an|the)\s+")
+
+
+class EvaluationDetail(TypedDict):
+    """One labeled candidate-generation evaluation result."""
+
+    expected: list[str]
+    predicted: list[str]
+    precision: float
+    recall: float
+    reciprocal_rank: float
 
 
 @lru_cache(maxsize=16384)
@@ -75,3 +87,74 @@ def duplicate_text_groups(session: Session, texts: list[Text]) -> list[set[uuid.
             frontier = set().union(*(neighbors.pop(identity, set()) for identity in frontier)) - group
         groups.append(group)
     return groups
+
+
+def synthetic_text_identity_fixtures(size: int = 250) -> tuple[list[dict], list[dict]]:
+    """Build crowded, deterministic title records and labeled matching probes."""
+    if size < 3:
+        raise ValueError("size must be at least 3")
+    records = [
+        {
+            "id": f"common-{index}",
+            "title": "The Common Work",
+            "authors": [f"Author {index}"],
+        }
+        for index in range(size)
+    ]
+    records.extend(
+        {
+            "id": f"prefix-{index}",
+            "title": f"Common prefix family {index:04d}",
+            "authors": ["Shared Author"],
+        }
+        for index in range(size)
+    )
+    probes = [
+        {
+            "incoming": {"title": "Common Work"},
+            "context": {"authors": [f"Author {size - 1}"]},
+            "expected_ids": [f"common-{size - 1}"],
+        },
+        {
+            "incoming": {"title": f"Common prefix family {size - 1:04d}"},
+            "context": {"authors": ["Shared Author"]},
+            "expected_ids": [f"prefix-{size - 1}"],
+        },
+    ]
+    return records, probes
+
+
+def evaluate_candidate_generation(
+    probes: Sequence[dict],
+    finder: Callable[[dict, dict], Sequence[dict]],
+    *,
+    cutoff: int = 20,
+) -> dict:
+    """Measure bounded candidate recall and precision; probes may come from local labeled data."""
+    if cutoff < 1:
+        raise ValueError("cutoff must be positive")
+    if not probes:
+        return {"cases": 0, "precision": 0.0, "recall": 0.0, "mean_reciprocal_rank": 0.0, "details": []}
+    details: list[EvaluationDetail] = []
+    for probe in probes:
+        expected = set(probe["expected_ids"])
+        candidates = finder(probe["incoming"], probe.get("context", {}))[:cutoff]
+        predicted = [str(candidate["id"]) for candidate in candidates]
+        relevant = expected.intersection(predicted)
+        ranks = [index for index, candidate_id in enumerate(predicted, 1) if candidate_id in expected]
+        details.append(
+            {
+                "expected": sorted(expected),
+                "predicted": predicted,
+                "precision": len(relevant) / len(predicted) if predicted else 0.0,
+                "recall": len(relevant) / len(expected) if expected else 1.0,
+                "reciprocal_rank": 1 / ranks[0] if ranks else 0.0,
+            }
+        )
+    return {
+        "cases": len(details),
+        "precision": sum(row["precision"] for row in details) / len(details),
+        "recall": sum(row["recall"] for row in details) / len(details),
+        "mean_reciprocal_rank": sum(row["reciprocal_rank"] for row in details) / len(details),
+        "details": details,
+    }

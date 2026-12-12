@@ -327,7 +327,17 @@ class SourceMixin:
 class ReconciliationCase(SQLModel, table=True):
     """Persistent proposals for importing records or merging existing duplicates."""
 
-    __table_args__ = (Index("ix_reconciliationcase_status_created_id", "status", "created_at", "id"),)
+    __table_args__ = (
+        Index("ix_reconciliationcase_status_created_id", "status", "created_at", "id"),
+        Index(
+            "ix_reconciliationcase_status_type_operation_created",
+            "status",
+            "entity_type",
+            "operation",
+            "created_at",
+            "id",
+        ),
+    )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid7, primary_key=True)
     key: str = Field(unique=True, index=True)
@@ -346,6 +356,22 @@ class ReconciliationCase(SQLModel, table=True):
     decided_at: dt.datetime | None = None
     actor_id: str | None = None
     decision_note: str | None = None
+
+
+class MergeUndo(SQLModel, table=True):
+    """A reversible merge with an exact post-merge state guard."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid7, primary_key=True)
+    entity_type: EntityType = Field(index=True)
+    target_id: uuid.UUID = Field(index=True)
+    entity_ids: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    case_ids: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    before: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    after_revision: str
+    actor_id: str | None = None
+    created_at: dt.datetime = Field(default_factory=lambda: dt.datetime.now(dt.UTC), index=True)
+    undone_at: dt.datetime | None = None
+    undone_by: str | None = None
 
 
 class SourceRecord(SQLModel, table=True):
@@ -898,7 +924,10 @@ class LineageRelation(StrEnum):
 class TextContribution(SQLModel, table=True):
     """A person's contribution to a text; source authors belong to source texts."""
 
-    __table_args__ = (Index("ix_textcontribution_person_text", "person_id", "text_id"),)
+    __table_args__ = (
+        Index("ix_textcontribution_person_text", "person_id", "text_id"),
+        Index("ix_textcontribution_person_role", "person_id", "role"),
+    )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     text_id: uuid.UUID = Field(foreign_key="text.id", index=True)
