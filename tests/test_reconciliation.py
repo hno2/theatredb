@@ -752,6 +752,7 @@ def test_organization_merge_comparison_displays_recorded_names(db) -> None:
     app.run()
     assert not app.exception
     result = app.dataframe[0].value.set_index("Feld").loc["Weitere Namen", "Ergebnis"]
+    assert isinstance(result, str)
     assert "Old One" in result and "M2" in result
 
 
@@ -779,7 +780,9 @@ def test_import_review_can_record_dated_source_name_atomically(db, source) -> No
             organization_name={**details, "start_date": "1900"},
         )
     with Session(db) as session:
-        assert session.get(ReconciliationCase, case.id).status == "pending"
+        pending = session.get(ReconciliationCase, case.id)
+        assert pending is not None
+        assert pending.status == "pending"
         assert not session.exec(select(OrganizationName)).all()
     approve_case(
         case.id,
@@ -794,8 +797,12 @@ def test_import_review_can_record_dated_source_name_atomically(db, source) -> No
         assert name.organization_id == target.id and name.name == "Altes Theater"
         assert name.start_date_precision == name.end_date_precision == "year"
         assert name.evidence == "Archiv"
-        assert session.get(Organization, target.id).name == "Heutiges Theater"
-        assert session.get(ReconciliationCase, case.id).context["decision"]["organization_name_id"] == str(name.id)
+        saved_target = session.get(Organization, target.id)
+        saved_case = session.get(ReconciliationCase, case.id)
+        assert saved_target is not None
+        assert saved_case is not None
+        assert saved_target.name == "Heutiges Theater"
+        assert saved_case.context["decision"]["organization_name_id"] == str(name.id)
         assert (
             session.exec(select(SCD2History).where(SCD2History.entity_name == "organizationname")).one().actor_id
             == "editor"
@@ -838,7 +845,9 @@ def test_general_organization_review_ui_saves_selected_source_name(db, source) -
         name = session.exec(select(OrganizationName)).one()
         assert name.name == "Historical" and name.kind == "historical" and name.evidence == "Archiv"
         assert name.start_date_precision == name.end_date_precision == "year"
-        assert session.get(Organization, target.id).name == "Modern"
+        saved_target = session.get(Organization, target.id)
+        assert saved_target is not None
+        assert saved_target.name == "Modern"
 
 
 def test_person_discovery_and_merge_retain_spelling_variants(db) -> None:
@@ -1394,9 +1403,9 @@ def test_blocked_review_link_deep_links_dependency_and_returns(db, source) -> No
     app.run()
     assert not app.exception
     assert not any(str(person_case.id) in warning.value for warning in app.warning)
-    link = next(button for button in app.get("link_button") if "Required actor" in button.label)
-    assert f"case={person_case.id}" in link.url
-    assert f"return_case={production_case.id}" in link.url
+    link = next(button for button in app.get("link_button") if "Required actor" in button.proto.label)
+    assert f"case={person_case.id}" in link.proto.url
+    assert f"return_case={production_case.id}" in link.proto.url
 
     app.query_params.update(
         tab="Personen",
@@ -1406,7 +1415,7 @@ def test_blocked_review_link_deep_links_dependency_and_returns(db, source) -> No
     )
     app.run()
     assert app.session_state["reconciliation_tab"] == "Personen (1)"
-    assert any("ursprünglichen Produktion" in button.label for button in app.get("link_button"))
+    assert any("ursprünglichen Produktion" in button.proto.label for button in app.get("link_button"))
     app.selectbox(key=f"target_{person_case.id}").set_value("new").run()
     app.button(key=f"right_{person_case.id}").click().run()
     assert not app.exception

@@ -489,9 +489,7 @@ def test_text_production_quality_migration_round_trips() -> None:
         connection.execute(text("ALTER TABLE text DROP COLUMN quality_verified_at"))
         connection.execute(text("ALTER TABLE production DROP COLUMN quality_verified_at"))
         for table in ("text", "production"):
-            assert "quality_verified_at" not in {
-                column["name"] for column in inspect(connection).get_columns(table)
-            }
+            assert "quality_verified_at" not in {column["name"] for column in inspect(connection).get_columns(table)}
         migration = user_management.alembic_config(connection)
         command.stamp(migration, "0027")
         command.upgrade(migration, "0028")
@@ -501,7 +499,5 @@ def test_text_production_quality_migration_round_trips() -> None:
         assert connection.execute(text("SELECT name FROM production")).scalar_one() == "Existing production"
         command.downgrade(migration, "0027")
         for table in ("text", "production"):
-            assert "quality_verified_at" not in {
-                column["name"] for column in inspect(connection).get_columns(table)
-            }
+            assert "quality_verified_at" not in {column["name"] for column in inspect(connection).get_columns(table)}
     engine.dispose()

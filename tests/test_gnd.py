@@ -302,7 +302,13 @@ def test_wikipedia_links_appear_on_each_entity_edit_screen(tmp_path, monkeypatch
         wikidata,
         "search",
         lambda query, entity_kind: [
-            {"id": qid, "label": "Test", "description": "", "url": f"https://www.wikidata.org/wiki/{qid}", "record": record}
+            {
+                "id": qid,
+                "label": "Test",
+                "description": "",
+                "url": f"https://www.wikidata.org/wiki/{qid}",
+                "record": record,
+            }
         ],
     )
     requested = []
@@ -310,8 +316,7 @@ def test_wikipedia_links_appear_on_each_entity_edit_screen(tmp_path, monkeypatch
         wikidata,
         "fetch_wikipedia_pages",
         lambda selected_qid: (
-            requested.append(selected_qid)
-            or {"de": {"title": "Test", "url": "https://de.wikipedia.org/wiki/Test"}}
+            requested.append(selected_qid) or {"de": {"title": "Test", "url": "https://de.wikipedia.org/wiki/Test"}}
         ),
     )
     with Session(engine) as db:

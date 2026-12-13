@@ -45,7 +45,9 @@ def test_migrate_reports_upgrade_versions(monkeypatch, capsys) -> None:
     config = user_management.alembic_config()
     scripts = ScriptDirectory.from_config(config)
     head = scripts.get_current_head()
+    assert head is not None
     previous = scripts.get_revision(head).down_revision
+    assert previous is not None
     with engine.begin() as connection:
         connection.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
         connection.exec_driver_sql("INSERT INTO alembic_version VALUES (?)", (previous,))

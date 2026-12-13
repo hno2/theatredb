@@ -2,10 +2,11 @@ import json
 from collections.abc import Iterator
 from datetime import datetime as dt
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import Engine, event, update
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, SQLModel, col, create_engine, select
 from streamlit.testing.v1 import AppTest
 
 from backend import user_management
@@ -771,7 +772,9 @@ def test_organization_editor_rejects_duplicate_venues(db) -> None:
     assert not app.exception
     assert any("eindeutige" in error.value for error in app.error), [error.value for error in app.error]
     with Session(db) as session:
-        assert session.get(Organization, identifier).venues == {"Studio": 100}
+        saved = session.get(Organization, identifier)
+        assert saved is not None
+        assert saved.venues == {"Studio": 100}
 
 
 def test_organization_table_edits_and_deletes_selected_record(db) -> None:
@@ -786,7 +789,9 @@ def test_organization_table_edits_and_deletes_selected_record(db) -> None:
     app.run()
     assert not app.exception and not app.error
     with Session(db) as session:
-        assert session.get(Organization, identifier).address_locality == "Bonn"
+        saved = session.get(Organization, identifier)
+        assert saved is not None
+        assert saved.address_locality == "Bonn"
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
     app.run()
@@ -804,8 +809,8 @@ def test_organization_editor_handles_legacy_venue_list(db) -> None:
         identifier = theater.id
         session.exec(
             update(Organization)
-            .where(Organization.id == identifier)
-            .values(venues=[{"Großes Haus": "500"}, {"Studio": ""}])
+            .where(col(Organization.id) == identifier)
+            .values(venues=cast(Any, [{"Großes Haus": "500"}, {"Studio": ""}]))
         )
         session.commit()
     app = AppTest.from_file(str(PRODUCTION_APP.with_name("organizations.py"))).run()
@@ -820,7 +825,9 @@ def test_organization_editor_handles_legacy_venue_list(db) -> None:
     next(button for button in app.button if button.label == "Save").click().run()
     assert not app.exception and not app.error
     with Session(db) as session:
-        assert session.get(Organization, identifier).venues == {"Großes Haus": 500, "Studio": None}
+        saved = session.get(Organization, identifier)
+        assert saved is not None
+        assert saved.venues == {"Großes Haus": 500, "Studio": None}
 
 
 def test_person_table_starts_with_name_type_and_life_dates(db) -> None:

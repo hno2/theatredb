@@ -69,7 +69,9 @@ def _production_cards(app: AppTest) -> list[str]:
 
 
 def _map_points(app: AppTest, key: str) -> list[dict]:
-    element = next(element for element in app.get("bidi_component") if element.key.startswith(key))
+    element = next(
+        element for element in app.get("bidi_component") if element.key is not None and element.key.startswith(key)
+    )
     return json.loads(element.proto.json)["points"]
 
 
@@ -170,7 +172,9 @@ def test_text_detail_keeps_catalog_metadata_and_personal_actions(catalog_db):
     assert any("Anmelden, damit" in element.value for element in app.caption)
     html = "\n".join(item.proto.body for item in app.get("html"))
     assert f"detail?kind=person&amp;id={person_id}" in html
-    assert not any(element.key.startswith("text_map_") for element in app.get("bidi_component"))
+    assert not any(
+        element.key is not None and element.key.startswith("text_map_") for element in app.get("bidi_component")
+    )
     assert any("Noch keine Theaterkoordinaten" in element.value for element in app.caption)
 
 
