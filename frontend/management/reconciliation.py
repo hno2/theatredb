@@ -57,10 +57,11 @@ from backend.reconciliation import (
 from backend.reconciliation_jobs import enqueue_keep_both
 from backend.texts import TEXT_METADATA_FIELDS
 from frontend.management.mentions import render as render_mentions
-from frontend.management.merge import FIELD_LABELS
+from frontend.management.merge import FIELD_LABELS, format_organization_names
 from frontend.management.merge import format_value as _format
 from frontend.management.merge import styled as _styled
 from frontend.management.review_shortcuts import review_shortcut as _review_shortcut
+from frontend.management.theatertexte_mapping import organization_name_fields
 from frontend.management.theatertexte_mapping import render as render_theatertexte_mapping
 from frontend.management.uifactory import _actor_id
 from frontend.views.helpers import theatre_city, theatre_label
@@ -882,6 +883,18 @@ def _comparison_rows(case: dict, preview: dict) -> tuple[list[dict], list[str]]:
         "new" if row["current"] in (None, "", [], {}) else "extended" if isinstance(row["value"], list) else "conflict"
         for row in rows
     ]
+    if case["entity_type"] == "organization":
+        current = (preview["target_state"] or {}).get("references", {}).get("organizationname.organization_id", [])
+        incoming = (preview["duplicate_state"] or {}).get("references", {}).get("organizationname.organization_id", [])
+        if current or incoming:
+            compared.append(
+                {
+                    "Feld": "Weitere Namen",
+                    "Links": format_organization_names(current),
+                    "Rechts": format_organization_names(incoming),
+                }
+            )
+            statuses.append("extended" if incoming else "unchanged")
     if case["entity_type"] == "text":
         if not any(row["field"] == "title" for row in rows):
             compared.insert(
@@ -1054,6 +1067,7 @@ def _decision_buttons(
     selected: list[str],
     assessment_choices: dict[str, str],
     new_preview: dict | None = None,
+    organization_name: dict | None = None,
 ) -> None:
     case = preview["case"]
     quick_text = (
@@ -1127,7 +1141,7 @@ def _decision_buttons(
     ) or (shortcut == "both" and can_keep_both)
     st.caption("Tastatur: ← links · → rechts · ↑ beide behalten (nicht bei fokussierten Bedienelementen).")
     if use_left or use_right:
-        entity_id = _save_review(preview, target_choice, selected, assessment_choices, use_left)
+        entity_id = _save_review(preview, target_choice, selected, assessment_choices, use_left, organization_name)
         token = latest_merge_undo(case["entity_type"], entity_id) if case["operation"] == "merge" else None
         st.session_state["review_merge_undo"] = token["id"] if token else None
         load_organization_profile.clear()
@@ -1164,6 +1178,7 @@ def _save_review(
     selected: list[str],
     assessment_choices: dict[str, str],
     use_left: bool,
+    organization_name: dict | None = None,
 ) -> UUID:
     case_id = preview["case"]["id"]
     if not use_left and preview["case"]["operation"] == "merge":
@@ -1172,6 +1187,8 @@ def _save_review(
     fields = (
         selected if use_left or preview["case"]["operation"] == "merge" else [row["field"] for row in preview["fields"]]
     )
+    if organization_name is not None:
+        fields = [field for field in fields if field != "name"]
     return approve_case(
         case_id,
         revision=preview["revision"],
@@ -1181,6 +1198,7 @@ def _save_review(
         actor_id=_actor(),
         note="Links übernommen." if use_left else "Rechts übernommen.",
         assessment_choices=assessment_choices,
+        organization_name=organization_name,
     )
 
 
@@ -1233,6 +1251,11 @@ def _pending_case(case: dict) -> None:  # ruff: ignore[complex-structure]
             st.session_state[reverse_key] = reverse
     selected = _comparison(case, preview)
     assessment_choices = _assessment_choices(preview)
+    name = None
+    if case["entity_type"] == "organization" and case["operation"] == "import" and target_id:
+        name = organization_name_fields(f"review_{case_id}_{target_id}", case["incoming"]["name"])
+        if name is not None:
+            st.caption("Der bisherige Hauptname bleibt erhalten.")
     new_preview = None
     if (
         case["operation"] in {"import", "credit", "link_text"}
@@ -1240,7 +1263,7 @@ def _pending_case(case: dict) -> None:  # ruff: ignore[complex-structure]
         and not case["context"].get("pending_derived")
     ):
         new_preview = st.session_state.setdefault(f"new_preview_{case_id}", initial)
-    _decision_buttons(case_id, preview, target_choice, selected, assessment_choices, new_preview)
+    _decision_buttons(case_id, preview, target_choice, selected, assessment_choices, new_preview, name)
 
 
 def _review_undo_banner() -> None:

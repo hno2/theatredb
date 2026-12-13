@@ -6,7 +6,7 @@ from streamlit.testing.v1 import AppTest
 
 from backend import user_management
 from backend.ingestion.theatertexte import Work, import_works
-from backend.models import EntityType, Organization, ReconciliationCase, Source, SourceRecord
+from backend.models import EntityType, Organization, OrganizationName, ReconciliationCase, Source, SourceRecord
 from backend.reconciliation import _dependencies, propose_record
 from backend.theatertexte_mapping import apply_mappings, organization_groups, organization_key, organization_mappings
 from backend.writes import entity_snapshot
@@ -274,6 +274,58 @@ def test_admin_ui_search_requires_explicit_choice_then_remembers_whole_group(db)
     assert any("Kein Reset oder Reimport nötig" in item.value for item in app.info)
     with Session(db) as session:
         assert not organization_groups(session)
+
+
+def test_admin_ui_maps_and_saves_historical_name_with_dates(db):
+    with Session(db) as session:
+        source = Source(name="theatertexte.de")
+        target = Organization(name="Moderne Bühne", address_locality="Berlin")
+        session.add_all([source, target])
+        session.flush()
+        case, _ = _legacy(session, source, "Historische Bühne")
+        session.commit()
+        target_id, case_id = str(target.id), case.id
+    app = _app().run()
+    key = organization_key("Historische Bühne")
+    app.text_input(key=f"tt_mapping_search_{key}").set_value("Moderne").run()
+    app.selectbox[1].set_value(target_id).run()
+    app.checkbox(key=f"name_capture_tt_{key}").check().run()
+    app.text_input(key=f"name_start_tt_{key}").set_value("1747")
+    app.text_input(key=f"name_end_tt_{key}").set_value("1850")
+    app.text_input(key=f"name_evidence_tt_{key}").set_value("Archiv")
+    app.button(key="tt_mapping_apply").click().run()
+    assert not app.exception and not app.error
+    with Session(db) as session:
+        name = session.exec(select(OrganizationName)).one()
+        assert name.name == "Historische Bühne" and name.kind == "historical"
+        assert name.start_date_precision == name.end_date_precision == "year"
+        assert name.evidence == "Archiv" and str(name.organization_id) == target_id
+        case = session.get(ReconciliationCase, case_id)
+        target = session.get(Organization, uuid.UUID(target_id))
+        assert case and case.status == "approved"
+        assert target and target.name == "Moderne Bühne"
+
+
+def test_invalid_historical_name_rolls_back_group_mapping(db):
+    with Session(db) as session:
+        source = Source(name="theatertexte.de")
+        target = Organization(name="Modern")
+        session.add_all([source, target])
+        session.flush()
+        case, _ = _legacy(session, source, "Historical")
+        session.commit()
+        group = organization_groups(session)[0]
+        choice = {
+            **_choice(group, target),
+            "organization_name": {"kind": "historical", "start_date": "1900", "end_date": "1800"},
+        }
+        with pytest.raises(ValueError):
+            apply_mappings(session, [choice], actor_id="admin")
+        session.rollback()
+        saved = session.get(ReconciliationCase, case.id)
+        assert saved and saved.status == "pending"
+        assert not session.exec(select(OrganizationName)).all()
+        assert not session.exec(select(SourceRecord)).all()
 
 
 @pytest.mark.parametrize("user", [None, Principal(uuid.uuid4(), "Reader", False)])

@@ -26,6 +26,7 @@ from backend.models import (
     MergeUndo,
     Organization,
     OrganizationMembership,
+    OrganizationName,
     Person,
     Playlist,
     PlaylistItem,
@@ -44,6 +45,7 @@ from backend.models import (
 )
 from backend.reconciliation import (
     ENTITY_MODELS,
+    add_reviewed_organization_name,
     approve_case,
     approve_case_in_session,
     approve_quick_text_merges,
@@ -361,9 +363,7 @@ def test_older_source_snapshot_is_blocked(db, source) -> None:
 
 
 def test_mergeable_production_filter_excludes_pending_dependencies(db, source) -> None:
-    org_case = propose_record(
-        "organization", {"name": "New Theatre"}, source_id=source.id, external_id="organization"
-    )
+    org_case = propose_record("organization", {"name": "New Theatre"}, source_id=source.id, external_id="organization")
     person_case = propose_record("person", {"name": "Actor"}, source_id=source.id, external_id="person")
     blocked = propose_record(
         "production",
@@ -699,6 +699,146 @@ def test_search_manual_pair_with_different_names_and_discovery(db) -> None:
     assert "Abweichend: address_locality" in pairs[0]["right"]["conflicts"]
     case = queue_duplicate("organization", left.id, right.id, reason="Manual investigation")
     assert case.status == "pending"
+
+
+def test_organization_discovery_and_import_candidates_consider_both_sides_names(db) -> None:
+    first, second, unrelated = save(
+        db, Organization(name="Modern One"), Organization(name="Modern Two"), Organization(name="Unrelated")
+    )
+    save(
+        db,
+        OrganizationName(organization_id=first.id, name="Landestheater", kind="historical"),
+        OrganizationName(organization_id=second.id, name="Landestheater", kind="alternative"),
+    )
+    candidates = find_candidates("organization", {"name": "Landestheater"})
+    assert {candidate["id"] for candidate in candidates} >= {str(first.id), str(second.id)}
+    assert all(not candidate["safe_to_confirm"] for candidate in candidates)
+    pairs = discover_duplicates("organization", "Modern One")
+    pair = next(pair for pair in pairs if pair["right"]["id"] == str(second.id))
+    assert pair["right"]["similarity"] == 1
+    assert any("Weiterer Name" in evidence for evidence in pair["right"]["evidence"])
+    assert all(pair["right"]["id"] != str(unrelated.id) for pair in pairs)
+    assert discover_duplicates("organization", "Modern Two")[0]["right"]["id"] == str(first.id)
+
+
+def test_organization_merge_comparison_displays_recorded_names(db) -> None:
+    first, second = save(db, Organization(name="Modern One"), Organization(name="Modern Two"))
+    save(
+        db,
+        OrganizationName.model_validate(
+            {
+                "organization_id": first.id,
+                "name": "Old One",
+                "kind": "historical",
+                "start_date": "1747",
+                "end_date": "1850",
+                "evidence": "Archiv",
+            }
+        ),
+        OrganizationName(organization_id=second.id, name="M2", kind="alternative"),
+    )
+    case = queue_duplicate("organization", first.id, second.id, reason="Manual")
+    preview = preview_case(case.id, target_id=first.id)
+    rows, _ = review_ui._comparison_rows(preview["case"], preview)
+    names = next(row for row in rows if row["Feld"] == "Weitere Namen")
+    assert "Old One" in names["Links"] and "ab 1747" in names["Links"] and "Archiv" in names["Links"]
+    assert "M2" in names["Rechts"] and "alternativ" in names["Rechts"]
+    merge_preview = preview_entity_merge("organization", [first.id, second.id], target_id=first.id)
+    app = AppTest.from_string(
+        "import streamlit as st\nfrom frontend.management.merge import _comparison, _labels\n"
+        "_comparison(st.session_state.preview, {}, _labels(st.session_state.preview))"
+    )
+    app.session_state.preview = merge_preview
+    app.run()
+    assert not app.exception
+    result = app.dataframe[0].value.set_index("Feld").loc["Weitere Namen", "Ergebnis"]
+    assert "Old One" in result and "M2" in result
+
+
+def test_import_review_can_record_dated_source_name_atomically(db, source) -> None:
+    target = save(db, Organization(name="Heutiges Theater"))[0]
+    case = propose_record("organization", {"name": "Altes Theater"}, source_id=source.id, external_id="old")
+    preview = preview_case(case.id, target_id=target.id)
+    details = {"kind": "historical", "start_date": "1747", "end_date": "1850", "evidence": "Archiv"}
+    with pytest.raises(ValueError, match="Hauptname"):
+        approve_case(
+            case.id,
+            revision=preview["revision"],
+            target_id=target.id,
+            fields=["name"],
+            actor_id="editor",
+            organization_name=details,
+        )
+    with pytest.raises(ValueError):
+        approve_case(
+            case.id,
+            revision=preview["revision"],
+            target_id=target.id,
+            fields=[],
+            actor_id="editor",
+            organization_name={**details, "start_date": "1900"},
+        )
+    with Session(db) as session:
+        assert session.get(ReconciliationCase, case.id).status == "pending"
+        assert not session.exec(select(OrganizationName)).all()
+    approve_case(
+        case.id,
+        revision=preview["revision"],
+        target_id=target.id,
+        fields=[],
+        actor_id="editor",
+        organization_name=details,
+    )
+    with Session(db) as session:
+        name = session.exec(select(OrganizationName)).one()
+        assert name.organization_id == target.id and name.name == "Altes Theater"
+        assert name.start_date_precision == name.end_date_precision == "year"
+        assert name.evidence == "Archiv"
+        assert session.get(Organization, target.id).name == "Heutiges Theater"
+        assert session.get(ReconciliationCase, case.id).context["decision"]["organization_name_id"] == str(name.id)
+        assert (
+            session.exec(select(SCD2History).where(SCD2History.entity_name == "organizationname")).one().actor_id
+            == "editor"
+        )
+
+
+def test_reviewed_name_reuses_exact_duplicate_but_keeps_distinct_evidence(db) -> None:
+    target = save(db, Organization(name="Theater"))[0]
+    with Session(db) as session:
+        org = session.get(Organization, target.id)
+        assert org is not None
+        writes = EntityWriter(session, "editor")
+        first = add_reviewed_organization_name(writes, org, "Landestheater", {"kind": "historical", "evidence": "A"})
+        same = add_reviewed_organization_name(writes, org, "Landestheater", {"kind": "historical", "evidence": "A"})
+        other = add_reviewed_organization_name(writes, org, "Landestheater", {"kind": "historical", "evidence": "B"})
+        writes.finish()
+        session.commit()
+        assert first.id == same.id and first.id != other.id
+        assert len(session.exec(select(OrganizationName)).all()) == 2
+        assert len(session.exec(select(SCD2History).where(SCD2History.entity_name == "organizationname")).all()) == 2
+
+
+def test_general_organization_review_ui_saves_selected_source_name(db, source) -> None:
+    target = save(db, Organization(name="Modern"))[0]
+    case = propose_record("organization", {"name": "Historical"}, source_id=source.id, external_id="old")
+    app = AppTest.from_file(str(REVIEW_APP), default_timeout=10)
+    app.session_state["reconciliation_tab"] = "Organisationen (1)"
+    app.run()
+    assert not app.exception
+    app.text_input(key=f"target_query_{case.id}").set_value("Modern").run()
+    app.selectbox(key=f"target_{case.id}").set_value(str(target.id)).run()
+    key = f"review_{case.id}_{target.id}"
+    app.checkbox(key=f"name_capture_{key}").check().run()
+    app.text_input(key=f"name_start_{key}").set_value("1750")
+    app.text_input(key=f"name_end_{key}").set_value("1850")
+    app.text_input(key=f"name_evidence_{key}").set_value("Archiv")
+    app.button(key=f"right_{case.id}").click().run()
+    assert not app.exception and not app.error
+    with Session(db) as session:
+        name = session.exec(select(OrganizationName)).one()
+        assert name.name == "Historical" and name.kind == "historical" and name.evidence == "Archiv"
+        assert name.start_date_precision == name.end_date_precision == "year"
+        assert session.get(Organization, target.id).name == "Modern"
 
 
 def test_person_discovery_and_merge_retain_spelling_variants(db) -> None:
@@ -2310,6 +2450,36 @@ def test_organization_table_merge_preserves_tags_and_production(db) -> None:
         assert set(survivor.tags) == {"Oper", "Tanz"}
         linked = session.get(Production, production.id)
         assert linked and linked.organization_id == survivor.id
+
+
+def test_organization_merge_and_undo_preserve_names_and_evidence(db) -> None:
+    target, duplicate = save(db, Organization(name="Theater"), Organization(name="Theater"))
+    alias = save(
+        db,
+        OrganizationName.model_validate(
+            {
+                "organization_id": duplicate.id,
+                "name": "Landestheater",
+                "kind": "historical",
+                "start_date": "1747",
+                "end_date": "1850",
+                "evidence": "Archiv",
+            }
+        ),
+    )[0]
+    preview = preview_entity_merge("organization", [target.id, duplicate.id], target_id=target.id)
+    merge_entities(
+        "organization", [target.id, duplicate.id], target_id=target.id, revision=preview["revision"], actor_id="editor"
+    )
+    with Session(db) as session:
+        moved = session.get(OrganizationName, alias.id)
+        assert moved and moved.organization_id == target.id and moved.evidence == "Archiv"
+    token = latest_merge_undo("organization", target.id)
+    assert token and token["can_undo"]
+    undo_merge(token["id"], actor_id="editor")
+    with Session(db) as session:
+        restored = session.get(OrganizationName, alias.id)
+        assert restored and restored.organization_id == duplicate.id and restored.start_date_precision == "year"
 
 
 def test_organization_table_merge_rejects_conflicting_quality_assessments(db) -> None:

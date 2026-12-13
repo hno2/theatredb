@@ -130,8 +130,10 @@ translated or matched by language guesses.
 Under **Datenabgleich & Duplikate → Theatertexte: Theater zuordnen**, admins can
 map all pending cases for a source theatre name and city in one step. Only
 remembered mappings and unique exact name+city matches are preselected; fuzzy
-matches require an explicit choice. Mappings retain their audit decisions, do
-not change theatre metadata, and are reused by later imports. Use **Vorschläge
+matches require an explicit choice. Mappings retain their audit decisions and
+are reused by later imports. A reviewer may additionally save the source name
+as an alternative or historical name, with optional dates and evidence; dates
+are never inferred from performances. Use **Vorschläge
 aktualisieren** after importing organizations; no queue reset or reimport is
 needed. Reimport also preserves existing performance cases instead of creating
 new ones when their organization match changes.

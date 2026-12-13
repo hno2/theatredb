@@ -56,6 +56,20 @@ def format_value(field: str, value: object, precision: str | None = None) -> str
     return str(value)
 
 
+def format_organization_names(names: list[dict]) -> str:
+    """Display aliases with their recorded kind, dates and evidence."""
+    formatted = []
+    for name in names:
+        details = ["historisch" if name["kind"] == "historical" else "alternativ"]
+        for field, label in (("start_date", "ab"), ("end_date", "bis")):
+            if name.get(field):
+                details.append(f"{label} {format_value(field, name[field], name.get(f'{field}_precision'))}")
+        if name.get("evidence"):
+            details.append(f"Beleg: {name['evidence']}")
+        formatted.append(f"{name['name']} ({'; '.join(details)})")
+    return format_value("names", formatted)
+
+
 def styled(frame: pd.DataFrame, statuses: list[str]) -> Styler:
     """Color comparison rows using the existing reconciliation status palette."""
     styles = pd.DataFrame(
@@ -149,6 +163,20 @@ def _comparison(preview: dict, choices: dict[str, str], labels: dict[str, str]) 
             }
         )
         statuses.append(status)
+    if any(state["references"].get("organizationname.organization_id") for state in preview["records"]):
+        names = {
+            labels[state["record"]["id"]]: state["references"].get("organizationname.organization_id", [])
+            for state in preview["records"]
+        }
+        rows.append(
+            {
+                "Feld": "Weitere Namen",
+                **{label: format_organization_names(values) for label, values in names.items()},
+                "Ergebnis": format_organization_names([name for values in names.values() for name in values]),
+                "Status": FIELD_STATUS["extended"],
+            }
+        )
+        statuses.append("extended")
     st.dataframe(styled(pd.DataFrame(rows), statuses), hide_index=True, width="stretch")
     counts: dict[str, int] = {}
     for state in preview["records"][1:]:

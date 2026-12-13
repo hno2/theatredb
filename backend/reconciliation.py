@@ -61,7 +61,7 @@ from backend.people import (
     person_name_filter,
     person_production_ids,
 )
-from backend.search_normalization import configure_search, contains_search, manual_search
+from backend.search_normalization import configure_search, contains_search, fold_search, manual_search
 from backend.taxonomy import prepare_production_merge
 from backend.text_identity import duplicate_text_groups, text_title_key, text_title_keys
 from backend.user_management import get_session
@@ -399,6 +399,13 @@ def _candidate_name_filters(session: Session, kind: EntityType, title: str) -> l
     ]
     if kind == EntityType.PERSON:
         filters.append(person_name_filter(session, title))
+    elif kind == EntityType.ORGANIZATION:
+        filters.extend(
+            col(Organization.id).in_(
+                select(OrganizationName.organization_id).where(contains_search(col(OrganizationName.name), token))
+            )
+            for token in tokens
+        )
     return filters
 
 
@@ -578,8 +585,26 @@ def _candidates(  # ruff: ignore[complex-structure]
             organization_id = incoming.get("organization_id")
             if kind == EntityType.PRODUCTION and organization_id:
                 stmt = stmt.where(Production.organization_id == uuid.UUID(str(organization_id)))
-            filters = _candidate_name_filters(session, kind, title)
+            names = [title, *context.get("organization_names", [])] if kind == EntityType.ORGANIZATION else [title]
+            filters = [item for name in names for item in _candidate_name_filters(session, kind, name)]
             ordering = []
+            if kind == EntityType.ORGANIZATION:
+                folded = [fold_search(name) for name in names]
+                exact_aliases = select(OrganizationName.organization_id).where(
+                    func.search_fold(col(OrganizationName.name)).in_(folded)
+                )
+                ordering.append(
+                    sql_case(
+                        (
+                            or_(
+                                func.search_fold(col(Organization.name)).in_(folded),
+                                col(Organization.id).in_(exact_aliases),
+                            ),
+                            0,
+                        ),
+                        else_=1,
+                    )
+                )
             if manual_discovery and session.get_bind().dialect.name == "postgresql":
                 if filters:
                     ordering.append(sql_case((or_(*filters), 0), else_=1))
@@ -601,10 +626,25 @@ def _candidates(  # ruff: ignore[complex-structure]
         related_names = _discovery_related_names(session, kind, {row.id for row in rows})
     if kind == EntityType.TEXT and related_title_keys is None:
         related_title_keys = text_title_keys(session, [row for row in rows if isinstance(row, Text)])
+    organization_names: dict[uuid.UUID, list[str]] = {}
+    if kind == EntityType.ORGANIZATION and rows:
+        for org_id, name in session.exec(
+            select(OrganizationName.organization_id, OrganizationName.name).where(
+                col(OrganizationName.organization_id).in_([row.id for row in rows])
+            )
+        ):
+            organization_names.setdefault(org_id, []).append(name)
     results: list[dict[str, Any]] = []
     for row in rows:
         name = getattr(row, "title" if kind == EntityType.TEXT else "name")
         similarity, name_evidence = _candidate_name_similarity(session, row, title, context, related_title_keys)
+        if isinstance(row, Organization):
+            for incoming_name in [title, *context.get("organization_names", [])]:
+                for candidate_name in [row.name, *organization_names.get(row.id, [])]:
+                    score = SequenceMatcher(None, normalize(incoming_name), normalize(candidate_name)).ratio()
+                    if score > similarity:
+                        similarity = score
+                        name_evidence = f"Weiterer Name: {incoming_name} ↔ {candidate_name}"
         if similarity < 0.55 and row.id not in linked:
             continue
         evidence, conflicts, strong = _candidate_evidence(
@@ -1095,6 +1135,12 @@ def _duplicate_context(
         }
     if kind == EntityType.PERSON:
         return {"production_ids": person_production_ids(session, record_id)}
+    if kind == EntityType.ORGANIZATION:
+        return {
+            "organization_names": list(
+                session.exec(select(OrganizationName.name).where(OrganizationName.organization_id == record_id))
+            )
+        }
     return {}
 
 
@@ -1207,9 +1253,7 @@ def _blocked_case_details(session: Session, blocked_ids: Collection[str]) -> lis
         return messages
     cases = {
         str(case.id): case
-        for case in session.exec(
-            select(ReconciliationCase).where(col(ReconciliationCase.id).in_(identifiers))
-        ).all()
+        for case in session.exec(select(ReconciliationCase).where(col(ReconciliationCase.id).in_(identifiers))).all()
     }
     details = []
     for identifier in sorted(identifiers):
@@ -3448,6 +3492,40 @@ def _apply_review_links(
         _apply_credits(writes, case, entity)
 
 
+def add_reviewed_organization_name(
+    writes: EntityWriter, organization: Organization, source_name: str, details: dict
+) -> OrganizationName:
+    """Keep an explicitly reviewed source name without overwriting existing evidence."""
+    if set(details) - {"kind", "start_date", "end_date", "evidence"}:
+        raise ValueError("Unbekannte Angaben zum weiteren Namen.")
+    proposed = OrganizationName.model_validate({**details, "organization_id": organization.id, "name": source_name})
+    for existing in writes.session.exec(
+        select(OrganizationName).where(OrganizationName.organization_id == organization.id)
+    ):
+        if normalize(existing.name) == normalize(proposed.name) and all(
+            getattr(existing, field) == getattr(proposed, field)
+            for field in ("kind", "start_date", "start_date_precision", "end_date", "end_date_precision", "evidence")
+        ):
+            return existing
+    return writes.create(OrganizationName, proposed.model_dump())
+
+
+def _record_reviewed_organization_name(
+    writes: EntityWriter,
+    case: ReconciliationCase,
+    entity: Entity,
+    target_id: uuid.UUID | str | None,
+    details: dict | None,
+) -> OrganizationName | None:
+    if details is None:
+        return None
+    if case.entity_type != EntityType.ORGANIZATION or case.operation != "import" or not target_id:
+        raise ValueError("Ein weiterer Name erfordert die Zuordnung zu einem bestehenden Theater.")
+    if not isinstance(entity, Organization):
+        raise TypeError("Ein weiterer Name erfordert ein Theater.")
+    return add_reviewed_organization_name(writes, entity, case.incoming["name"], details)
+
+
 def approve_case(
     case_id: uuid.UUID | str,
     *,
@@ -3459,6 +3537,7 @@ def approve_case(
     note: str = "",
     assessment_choices: dict[str, str] | None = None,
     overrides: dict | None = None,
+    organization_name: dict | None = None,
 ) -> uuid.UUID:
     """Apply exactly reviewed fields atomically; creation always requires explicit opt-in.
 
@@ -3477,12 +3556,13 @@ def approve_case(
             note=note,
             assessment_choices=assessment_choices,
             overrides=overrides,
+            organization_name=organization_name,
         )
         session.commit()
         return entity_id
 
 
-def approve_case_in_session(
+def approve_case_in_session(  # ruff: ignore[complex-structure]
     session: Session,
     case_id: uuid.UUID | str,
     *,
@@ -3494,6 +3574,7 @@ def approve_case_in_session(
     note: str = "",
     assessment_choices: dict[str, str] | None = None,
     overrides: dict | None = None,
+    organization_name: dict | None = None,
 ) -> uuid.UUID:
     """Apply a reviewed proposal with history, never committing the caller's session."""
     case = session.get(ReconciliationCase, uuid.UUID(str(case_id)), with_for_update=True)
@@ -3515,6 +3596,8 @@ def approve_case_in_session(
     if set(overrides or {}) - options.keys():
         raise ValueError("Edited fields are not in the preview")
     overrides = dict(overrides or {})
+    if organization_name is not None and ("name" in selected or "name" in overrides):
+        raise ValueError("Der Hauptname muss erhalten bleiben, wenn der Quellname als weiterer Name gespeichert wird.")
     for field in getattr(ENTITY_MODELS[case.entity_type], "date_fields", ()):
         if field in overrides:
             overrides[f"{field}_precision"] = parse_date(overrides[field])[1] if overrides[field] is not None else None
@@ -3532,6 +3615,7 @@ def approve_case_in_session(
     writes = EntityWriter(session, actor_id)
     entity = _apply_review_entity(writes, case, preview, selected, overrides, allow_create)
     _apply_review_links(writes, case, preview, entity, assessment_choices)
+    name = _record_reviewed_organization_name(writes, case, entity, target_id, organization_name)
     case.context = {
         **case.context,
         "decision": {
@@ -3539,6 +3623,7 @@ def approve_case_in_session(
             "after": entity_snapshot(entity),
             "fields": selected,
             "duplicate": preview["duplicate_state"],
+            **({"organization_name_id": str(name.id)} if name else {}),
         },
     }
     case.target_id = entity.id

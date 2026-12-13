@@ -30,12 +30,34 @@ def _label(record: dict) -> str:
     return f"{record['name']} · {record.get('address_locality') or 'Ort unbekannt'} · {record['id'][:8]}"
 
 
+def organization_name_fields(key: str, name: str) -> dict | None:
+    """Optionally capture the reviewed source name and its known period."""
+    if not st.checkbox("Quellnamen als weiteren Theaternamen speichern", key=f"name_capture_{key}"):
+        return None
+    st.caption(f"Quellname: {name}. Zeitraum und Beleg nur eintragen, wenn bekannt.")
+    kind = st.selectbox(
+        "Namensart",
+        ["historical", "alternative"],
+        format_func={"historical": "Historischer Name", "alternative": "Alternativname / Abkürzung"}.__getitem__,
+        key=f"name_kind_{key}",
+    )
+    start = st.text_input("Gültig ab", key=f"name_start_{key}", help="YYYY, YYYY-MM oder YYYY-MM-DD")
+    end = st.text_input("Gültig bis", key=f"name_end_{key}", help="YYYY, YYYY-MM oder YYYY-MM-DD")
+    evidence = st.text_input("Quelle / Beleg für den Namen oder Zeitraum", key=f"name_evidence_{key}")
+    return {
+        "kind": kind,
+        "start_date": start.strip() or None,
+        "end_date": end.strip() or None,
+        "evidence": evidence.strip() or None,
+    }
+
+
 def _save(choices: list[dict], actor_id: str) -> None:
     try:
         with get_session() as session, st.spinner("Theatergruppen werden zugeordnet …"):
             count = apply_mappings(session, choices, actor_id=actor_id)
             session.commit()
-    except (ValueError, SQLAlchemyError) as exc:
+    except (ValueError, TypeError, SQLAlchemyError) as exc:
         st.error(f"Zuordnung nicht gespeichert: {exc}")
         return
     _refresh()
@@ -86,7 +108,7 @@ def _safe_matches(groups: list[dict], actor_id: str) -> None:
 
 
 def render() -> None:
-    """Map each source alias once, without creating or changing canonical theatres."""
+    """Map source theatres and optionally record reviewed names."""
     user = principal()
     if user is None or not user.is_admin:
         st.error("Nur Administratoren dürfen Theatertexte-Zuordnungen bearbeiten.")
@@ -94,7 +116,8 @@ def render() -> None:
     st.subheader("Theatertexte: Theater zuordnen")
     st.caption(
         "Einmal je Quellname und Ort entscheiden; gilt für alle offenen Aufführungen und künftige Importe. "
-        "Theaterdaten werden nicht überschrieben. Personen und Produktionen bleiben separat in Prüfung."
+        "Theaterdaten werden nicht überschrieben; weitere Namen können ausdrücklich ergänzt werden. "
+        "Personen und Produktionen bleiben separat in Prüfung."
     )
     if notice := st.session_state.pop("tt_mapping_notice", None):
         st.success(notice)
@@ -146,8 +169,12 @@ def render() -> None:
     conflicts = next((candidate["conflicts"] for candidate in candidates if candidate["id"] == target_id), [])
     if conflicts:
         st.warning("Abweichende Angaben: " + " · ".join(conflicts))
+    name = organization_name_fields(f"tt_{key}", group["incoming"]["name"]) if target_id is not None else None
     if (
         st.button("Gruppe zuordnen und weiter", type="primary", disabled=target_id is None, key="tt_mapping_apply")
         and target_id is not None
     ):
-        _save([{"key": key, "revision": group["revision"], "target": options[target_id]}], str(user.id))
+        _save(
+            [{"key": key, "revision": group["revision"], "target": options[target_id], "organization_name": name}],
+            str(user.id),
+        )

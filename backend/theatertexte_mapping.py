@@ -11,13 +11,14 @@ from sqlmodel import Session, col, select
 from backend.models import EntityType, Organization, ReconciliationCase, Source, SourceRecord
 from backend.reconciliation import (
     _preview,
+    add_reviewed_organization_name,
     approve_case_in_session,
     normalize,
     propose_record,
     save_source_record,
     stable_digest,
 )
-from backend.writes import entity_snapshot, resolve_id
+from backend.writes import EntityWriter, entity_snapshot, resolve_id
 
 
 def organization_key(name: str, city: str | None = None) -> str:
@@ -147,8 +148,19 @@ def organization_groups(session: Session) -> list[dict]:
     )
 
 
+def _apply_group_name(session: Session, choice: dict, group: dict, target: Organization, actor_id: str) -> None:
+    details = choice.get("organization_name")
+    if details is None:
+        return
+    if not isinstance(details, dict):
+        raise TypeError("Ungültige Angaben zum weiteren Namen.")
+    writes = EntityWriter(session, actor_id)
+    add_reviewed_organization_name(writes, target, group["incoming"]["name"], details)
+    writes.finish()
+
+
 def apply_mappings(session: Session, choices: Sequence[dict], *, actor_id: str) -> int:
-    """Approve only reviewed groups atomically in the caller's transaction; never edit theatre metadata."""
+    """Approve reviewed mappings and any explicitly requested name in the caller's transaction."""
     if not actor_id.strip() or not choices:
         raise ValueError("Bearbeiter und mindestens eine Zuordnung sind erforderlich.")
     if len({choice["key"] for choice in choices}) != len(choices):
@@ -205,4 +217,5 @@ def apply_mappings(session: Session, choices: Sequence[dict], *, actor_id: str) 
                 context={"actor_id": actor_id, "case_ids": group["case_ids"], "evidence_urls": group["evidence_urls"]},
                 captured_at=None,
             )
+        _apply_group_name(session, choice, group, target, actor_id)
     return count
