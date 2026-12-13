@@ -21,6 +21,7 @@ from backend import search_normalization  # ruff: ignore[unused-import]
 from backend.date_precision import (
     DatePrecision,
     PerformanceVenues,
+    date_interval,
     normalize_dates,
     normalize_performance_venues,
     performance_date,
@@ -467,6 +468,7 @@ class Organization(SourceMixin, DomainModel, table=True):
     description: str | None = None
     productions: list[Production] = Relationship(back_populates="organization")
     memberships: list[OrganizationMembership] = Relationship(back_populates="organization")
+    alternative_names: list[OrganizationName] = Relationship(back_populates="organization")
     founded: dt.datetime | None = Field(default=None, sa_type=DateTime)
     founded_precision: DatePrecision | None = None
     closed: dt.datetime | None = Field(default=None, sa_type=DateTime)
@@ -676,6 +678,61 @@ class Person(SourceMixin, DomainModel, table=True):
             if value["gender"] not in {None, *PERSON_GENDERS}:
                 raise ValueError(f"Gender must be one of {', '.join(PERSON_GENDERS)}")
         return value
+
+
+def _validate_organization_name_dates(
+    start: dt.datetime | None, end: dt.datetime | None, precision: DatePrecision | None
+) -> None:
+    if start and end:
+        end_exclusive = date_interval(end, precision or DatePrecision.MINUTE)[1]
+        if end_exclusive is not None and start >= end_exclusive:
+            raise ValueError("End date must not precede start date")
+
+
+class OrganizationName(DomainModel, table=True):
+    """An alternative or historical name, with optional dated evidence."""
+
+    date_fields: ClassVar[tuple[str, ...]] = ("start_date", "end_date")
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    organization_id: uuid.UUID = Field(foreign_key="organization.id", index=True)
+    name: str = Field(min_length=1)
+    kind: str = "alternative"
+    start_date: dt.datetime | None = Field(default=None, sa_type=DateTime)
+    start_date_precision: DatePrecision | None = None
+    end_date: dt.datetime | None = Field(default=None, sa_type=DateTime)
+    end_date_precision: DatePrecision | None = None
+    evidence: str | None = Field(default=None, sa_type=SQLText)
+
+    organization: Organization = Relationship(back_populates="alternative_names")
+
+    __table_args__ = (
+        CheckConstraint("length(trim(name)) > 0", name="ck_organizationname_name"),
+        CheckConstraint("kind IN ('alternative', 'historical')", name="ck_organizationname_kind"),
+    )
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        """Reject blank names."""
+        value = value.strip()
+        if not value:
+            raise ValueError("Name must not be blank")
+        return value
+
+    @field_validator("kind")
+    @classmethod
+    def validate_kind(cls, value: str) -> str:
+        """Distinguish historical names from other aliases."""
+        if value not in {"alternative", "historical"}:
+            raise ValueError("Invalid organization name kind")
+        return value
+
+    @model_validator(mode="after")
+    def validate_dates(self) -> OrganizationName:
+        """Reject reversed periods."""
+        _validate_organization_name_dates(self.start_date, self.end_date, self.end_date_precision)
+        return self
 
 
 class OrganizationMembership(DomainModel, table=True):
@@ -1149,6 +1206,8 @@ def _normalize_domain_row(_mapper: object, _connection: object, target: DomainMo
         raise TypeError("Expected normalized date fields")
     for key, value in normalized.items():
         setattr(target, key, value)
+    if isinstance(target, OrganizationName):
+        _validate_organization_name_dates(target.start_date, target.end_date, target.end_date_precision)
     if isinstance(target, Production):
         target.performance_dates = list(dict.fromkeys(performance_date(value) for value in target.performance_dates))
         target.performance_venues = normalize_performance_venues(target.performance_venues)
@@ -1157,12 +1216,13 @@ def _normalize_domain_row(_mapper: object, _connection: object, target: DomainMo
         target.alt_names = [name for name in Person.validate_alt_names(target.alt_names or []) if name != target.name]
 
 
-for _model in (Organization, Person, OrganizationMembership, Text, Production, AwardNomination):
+for _model in (Organization, OrganizationName, Person, OrganizationMembership, Text, Production, AwardNomination):
     event.listen(_model, "before_insert", _normalize_domain_row)
     event.listen(_model, "before_update", _normalize_domain_row)
 
 for _search_model, _search_fields in (
     (Organization, ("name", "address_locality", "address_country")),
+    (OrganizationName, ("name",)),
     (Production, ("name",)),
     (Person, ("name",)),
     (Text, ("title",)),

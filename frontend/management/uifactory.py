@@ -31,7 +31,17 @@ from backend.entity_management import (
     update_entities,
     update_entity,
 )
-from backend.models import Organization, Person, Production, Source, Text, TextContribution, TextLineage, TextTitle
+from backend.models import (
+    Organization,
+    OrganizationName,
+    Person,
+    Production,
+    Source,
+    Text,
+    TextContribution,
+    TextLineage,
+    TextTitle,
+)
 from backend.reconciliation import count_people_for_merge, search_people_for_merge, stable_digest
 from backend.search_normalization import configure_search, manual_search
 from backend.user_management import get_session
@@ -81,8 +91,16 @@ def _fk_entities[T: SQLModel](model_cls: type[T], display: str, query: str = "",
                 model_cls,
                 column,
                 query,
-                aliases=col(TextTitle.title) if model_cls is Text else None,
-                alias_id=col(TextTitle.text_id) if model_cls is Text else None,
+                aliases=col(TextTitle.title)
+                if model_cls is Text
+                else col(OrganizationName.name)
+                if model_cls is Organization
+                else None,
+                alias_id=col(TextTitle.text_id)
+                if model_cls is Text
+                else col(OrganizationName.organization_id)
+                if model_cls is Organization
+                else None,
             )
             configure_search(session, query)
             stmt = select(model_cls).where(match).order_by(rank, column, primary_key)
@@ -1386,9 +1404,7 @@ def _render_form_fields(
                             st.session_state[suggestions_key] = suggestions(title)
                         st.session_state[title_key] = title
                     items = (
-                        st.session_state.get(suggestions_key, [])
-                        if st.session_state.get(title_key) == title
-                        else []
+                        st.session_state.get(suggestions_key, []) if st.session_state.get(title_key) == title else []
                     )
                     for item in items:
                         st.form_submit_button(

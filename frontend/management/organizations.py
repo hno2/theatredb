@@ -1,6 +1,6 @@
 from backend.data_quality import QUALITY_FIELDS
 from backend.entity_management import get_unique_field_values
-from backend.models import EntityType, Organization, OrganizationMembership, Person
+from backend.models import EntityType, Organization, OrganizationMembership, OrganizationName, Person
 from frontend.management.authority import render_authority_panel
 from frontend.management.filters import field_value_options
 from frontend.management.quality import render_quality_editor
@@ -42,6 +42,27 @@ def main() -> None:
         trailing_tabs=[("Datenqualität", render_quality_editor, None)],
         inline_relations=[
             {
+                "model": OrganizationName,
+                "fk_field": "organization_id",
+                "title": "Weitere Namen",
+                "order_by": "name",
+                "field_overrides": {
+                    "name": {"label": "Name"},
+                    "kind": {
+                        "kind": "choice",
+                        "label": "Namensart",
+                        "options": ["alternative", "historical"],
+                        "option_labels": {
+                            "alternative": "Alternativname / Abkürzung",
+                            "historical": "Historischer Name",
+                        },
+                    },
+                    "start_date": {"label": "Gültig ab"},
+                    "end_date": {"label": "Gültig bis"},
+                    "evidence": {"label": "Quelle / Beleg"},
+                },
+            },
+            {
                 "model": OrganizationMembership,
                 "fk_field": "organization_id",
                 "title": "Leitung & Menschen",
@@ -62,7 +83,7 @@ def main() -> None:
                     },
                     "role": {"label": "Rolle"},
                 },
-            }
+            },
         ],
     )
 

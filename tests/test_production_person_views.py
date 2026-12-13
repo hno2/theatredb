@@ -14,7 +14,15 @@ from streamlit.testing.v1 import AppTest
 
 from backend import entity_management
 from backend.config import role_label
-from backend.models import Organization, Person, Production, ProductionMembership, Text, TextContribution
+from backend.models import (
+    Organization,
+    OrganizationName,
+    Person,
+    Production,
+    ProductionMembership,
+    Text,
+    TextContribution,
+)
 from frontend.views import organization, person, production
 from frontend.views.helpers import entity_link, production_people
 
@@ -167,6 +175,45 @@ def test_production_profile_shows_theatre_navigation_facts_and_cast_without_tabs
     assert not app.exception
     assert json.loads(app.json[0].value) == current
     assert app.get("download_button")[0].proto.label == "Open Repertoire (ORIF) herunterladen"
+
+
+def test_production_displays_dated_historical_name(credits) -> None:
+    current, *_ = credits
+    current["premiere"] = "1800"
+    current["premiere_precision"] = "year"
+    current["organization"]["alternative_names"] = [
+        {
+            "name": "Landestheater",
+            "kind": "historical",
+            "start_date": "1747",
+            "end_date": "1850",
+            "start_date_precision": "year",
+            "end_date_precision": "year",
+        }
+    ]
+    app = AppTest.from_string(PRODUCTION_SCRIPT)
+    app.session_state.profile = current
+    app.run()
+    assert not app.exception
+    assert "Landestheater (heute: Theater)" in app.markdown[0].value
+    current["premiere"] = "1850"
+    app.run()
+    assert "Landestheater" not in app.markdown[0].value
+
+
+def test_production_graph_includes_organization_names(monkeypatch) -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        theatre = Organization(name="Theater")
+        entry = Production(name="Stück", organization=theatre)
+        session.add_all([entry, OrganizationName(organization_id=theatre.id, name="BST", kind="alternative")])
+        session.commit()
+        entry_id = str(entry.id)
+    monkeypatch.setattr(entity_management, "get_session", lambda: Session(engine))
+    graph = entity_management.get_entity_graph(Production, entry_id)
+    assert graph["organization"]["alternative_names"][0]["name"] == "BST"
+    engine.dispose()
 
 
 def test_empty_production_omits_empty_sections_but_flags_invalid_data(credits) -> None:

@@ -13,6 +13,7 @@ from sqlmodel.sql.expression import SelectOfScalar
 
 from backend.models import (
     Organization,
+    OrganizationName,
     Person,
     Production,
     ProductionMembership,
@@ -150,7 +151,15 @@ def _theatre_filter(model: SearchModel, field: str, value: str) -> ColumnElement
         "city": Organization.address_locality,
         "country": Organization.address_country,
     }[field]
-    theatres = select(Organization.id).where(contains_search(col(column), value))
+    condition = contains_search(col(column), value)
+    if field == "theatre":
+        condition = or_(
+            condition,
+            col(Organization.id).in_(
+                select(OrganizationName.organization_id).where(contains_search(col(OrganizationName.name), value))
+            ),
+        )
+    theatres = select(Organization.id).where(condition)
     if model is Organization:
         return col(Organization.id).in_(theatres)
     productions = select(Production.id).where(col(Production.organization_id).in_(theatres))
@@ -190,13 +199,25 @@ def _term_filter(model: SearchModel, term: str) -> ColumnElement[bool]:
             contains_search(col(column), term)
             for column in (Organization.address_locality, Organization.address_country)
         )
+        matches.append(
+            col(Organization.id).in_(
+                select(OrganizationName.organization_id).where(
+                    contains_search(col(OrganizationName.name), term, fuzzy=True)
+                )
+            )
+        )
     if model is Production:
         theatres = select(Organization.id).where(
             or_(
                 *(
                     contains_search(col(column), term)
                     for column in (Organization.name, Organization.address_locality, Organization.address_country)
-                )
+                ),
+                col(Organization.id).in_(
+                    select(OrganizationName.organization_id).where(
+                        contains_search(col(OrganizationName.name), term, fuzzy=True)
+                    )
+                ),
             )
         )
         return col(Production.id).in_(

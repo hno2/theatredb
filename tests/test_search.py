@@ -11,7 +11,16 @@ from sqlmodel import Session, SQLModel, col, create_engine
 from streamlit.testing.v1 import AppTest
 
 from backend.entity_management import catalog_page, entity_page
-from backend.models import Organization, Person, Production, ProductionMembership, ProductionText, Text, TextTitle
+from backend.models import (
+    Organization,
+    OrganizationName,
+    Person,
+    Production,
+    ProductionMembership,
+    ProductionText,
+    Text,
+    TextTitle,
+)
 from backend.reconciliation import discover_duplicates, search_entities
 from backend.search import SearchError, catalog_search_params, parse_search
 from backend.search_normalization import fold_search
@@ -104,6 +113,25 @@ def test_search_alias_and_linked_filters_keep_entity_types_separate(search_db):
         assert total == 1
         assert rows[0]["id"] == str(entity.id)
     assert catalog_page(Production, "genre=play language=de", [col(Production.id) == first.id], limit=6)[1] == 1
+
+
+def test_organization_alternative_and_historical_names_are_searchable(search_db):
+    session, _, first, second, *_ = search_db
+    session.add_all(
+        [
+            OrganizationName(organization_id=first.organization_id, name="Landestheater", kind="historical"),
+            OrganizationName(organization_id=first.organization_id, name="BST", kind="alternative"),
+        ]
+    )
+    session.flush()
+    scope = [col(Organization.id) == first.organization_id]
+    for query in ("Landestheater", "BST"):
+        assert entity_page(Organization, query, filters=scope, limit=10, offset=0)[1] == 1
+        assert catalog_page(Organization, query, scope, limit=6)[1] == 1
+        assert catalog_page(Production, query, [col(Production.id).in_([first.id, second.id])], limit=6)[1] == 1
+        assert catalog_page(Production, f"theatre={query}", [col(Production.id) == first.id], limit=6)[1] == 1
+        assert any(row["id"] == str(first.organization_id) for row in search_entities("organization", query))
+        assert any(row.id == first.organization_id for row in uifactory._fk_entities(Organization, "name", query))
 
 
 def test_postgres_typo_and_normalization_agree_with_python(search_db):

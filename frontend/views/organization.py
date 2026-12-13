@@ -147,6 +147,33 @@ def domain_date_label(record: dict, field: str) -> str:
         return "Ungültiges Datum"
 
 
+def historical_organization_name(organization: dict, production: dict) -> str | None:
+    """Choose a historical name only when the complete premiere interval is certain."""
+    premiere = domain_date_interval(production, "premiere")
+    if not premiere or premiere[1] is None:
+        return None
+    names = set()
+    for name in organization.get("alternative_names") or []:
+        if name.get("kind") != "historical":
+            continue
+        start = domain_date_interval(name, "start_date")
+        end = domain_date_interval(name, "end_date")
+        if not start or not end:
+            continue
+        start_precision = name.get("start_date_precision") or parse_domain_date(name["start_date"])[1]
+        end_precision = name.get("end_date_precision") or parse_domain_date(name["end_date"])[1]
+        certain_start = start[1] if start_precision in ("year", "month") else start[0]
+        certain_end = end[0] if end_precision in ("year", "month") else end[1]
+        if (
+            certain_start is not None
+            and certain_end is not None
+            and certain_start <= premiere[0]
+            and premiere[1] <= certain_end
+        ):
+            names.add(name["name"])
+    return next(iter(names)) if len(names) == 1 else None
+
+
 def web_url(value: str | None) -> str | None:
     """Allow only absolute HTTP(S) links from source data."""
     if not value:
@@ -867,8 +894,24 @@ def render_quality_summary(data: dict) -> None:
                         st.text(evidence)
 
 
+def render_organization_names(names: list[dict]) -> None:
+    """Show alternative and historical names with their recorded evidence."""
+    if names:
+        st.subheader("Weitere Namen")
+        for name in names:
+            st.text(name["name"])
+            details = ["Historischer Name" if name["kind"] == "historical" else "Alternativname / Abkürzung"]
+            for field, label in (("start_date", "ab"), ("end_date", "bis")):
+                if name.get(field):
+                    details.append(f"{label} {domain_date_label(name, field)}")
+            st.caption(" · ".join(details))
+            if name.get("evidence"):
+                st.caption(f"Beleg: {name['evidence']}")
+
+
 def render_house(data: dict) -> None:
     """Show recorded venues and memberships without claiming current employment."""
+    render_organization_names(data.get("alternative_names") or [])
     venues = data.get("venues") or []
     if isinstance(venues, dict):
         venues = [venues]

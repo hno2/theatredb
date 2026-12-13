@@ -45,6 +45,7 @@ from .models import (
     LineageRelation,
     Organization,
     OrganizationMembership,
+    OrganizationName,
     OrganizationSeason,
     OrganizationSeasonCheck,
     Person,
@@ -220,8 +221,16 @@ def _matching_entities[ModelT: SQLModel](
                 label,
                 search,
                 fields=fields,
-                aliases=col(TextTitle.title) if model_cls is Text else None,
-                alias_id=col(TextTitle.text_id) if model_cls is Text else None,
+                aliases=col(TextTitle.title)
+                if model_cls is Text
+                else col(OrganizationName.name)
+                if model_cls is Organization
+                else None,
+                alias_id=col(TextTitle.text_id)
+                if model_cls is Text
+                else col(OrganizationName.organization_id)
+                if model_cls is Organization
+                else None,
                 filters=filters,
             )
             return stmt.where(match).order_by(rank, label, identifier)
@@ -513,6 +522,7 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False, foc
                 selectinload(cast(InstrumentedAttribute, Organization.memberships)).joinedload(
                     cast(InstrumentedAttribute, OrganizationMembership.person)
                 ),
+                selectinload(cast(InstrumentedAttribute, Organization.alternative_names)),
             )
         ).one_or_none()
         if organization is None:
@@ -578,6 +588,7 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False, foc
             ],
             "season_people": season_people,
             "season_productions": season_productions,
+            "alternative_names": [_snapshot(name) for name in organization.alternative_names],
             "productions": entries,
             "memberships": [
                 {**_snapshot(membership), "person": _snapshot(membership.person)}
@@ -1559,6 +1570,11 @@ def _delete_production_text_links(session: Session, entity: SQLModel, actor_id: 
         session.delete(link)
 
 
+def _check_organization_names(session: Session, entity: Organization) -> None:
+    if session.exec(select(OrganizationName.id).where(OrganizationName.organization_id == entity.id)).first():
+        raise ValueError("Weitere Namen zuerst entfernen, bevor dieses Theater gelöscht werden kann.")
+
+
 def delete_entity[ModelT: SQLModel](
     model_cls: type[ModelT],
     *,
@@ -1575,6 +1591,7 @@ def delete_entity[ModelT: SQLModel](
 
         references = []
         if isinstance(entity, Organization):
+            _check_organization_names(session, entity)
             references = [
                 select(SeasonPerson.id).where(SeasonPerson.organization_id == entity.id),
                 select(SeasonProduction.id).where(SeasonProduction.organization_id == entity.id),

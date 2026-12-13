@@ -14,6 +14,7 @@ from frontend.views.mentions import render_description
 from frontend.views.organization import (
     domain_date_interval,
     domain_date_label,
+    historical_organization_name,
     is_theapolis_url,
     premiere_label,
     render_sources,
@@ -287,9 +288,9 @@ def _render_text_credit(text: dict, production_title: str, cast_ids: set[str]) -
 
 def _render_heading(data: dict, organization: dict, memberships: list[dict]) -> None:
     if organization.get("id"):
-        back = _organization_anchor(
-            f"← {theatre_label(organization['name'], organization.get('address_locality'))}", organization
-        )
+        historical_name = historical_organization_name(organization, data)
+        name = f"{historical_name} (heute: {organization['name']})" if historical_name else organization["name"]
+        back = _organization_anchor(f"← {theatre_label(name, organization.get('address_locality'))}", organization)
         st.markdown(f"<p>{back}</p>", unsafe_allow_html=True)
     render_entity_title(
         data["name"],

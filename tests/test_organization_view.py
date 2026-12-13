@@ -17,6 +17,7 @@ from backend.models import (
     EntityType,
     Organization,
     OrganizationMembership,
+    OrganizationName,
     Person,
     Production,
     ProductionMembership,
@@ -48,6 +49,82 @@ ProfileFixture = tuple[AppTest, dict[str, Any], Mock]
 )
 def test_parse_date(raw: str | None, expected: date | None) -> None:
     assert organization.parse_date(raw) == expected
+
+
+def test_historical_name_requires_unambiguous_covered_dates() -> None:
+    historic = {
+        "name": "Landestheater",
+        "kind": "historical",
+        "start_date": "1747-01-01T00:00:00",
+        "start_date_precision": "year",
+        "end_date": "1850-01-01T00:00:00",
+        "end_date_precision": "year",
+    }
+    alternative = {**historic, "name": "BST", "kind": "alternative"}
+    theatre = {"alternative_names": [historic, alternative]}
+    assert (
+        organization.historical_organization_name(theatre, {"premiere": "1800", "premiere_precision": "year"})
+        == "Landestheater"
+    )
+    assert (
+        organization.historical_organization_name(theatre, {"premiere": "1747", "premiere_precision": "year"}) is None
+    )
+    assert (
+        organization.historical_organization_name(theatre, {"premiere": "1850", "premiere_precision": "year"}) is None
+    )
+    assert (
+        organization.historical_organization_name(
+            {"alternative_names": [{"name": "Alt", "kind": "historical", "start_date": "1747", "end_date": "1850"}]},
+            {"premiere": "1747"},
+        )
+        is None
+    )
+    assert organization.historical_organization_name(theatre, {}) is None
+    assert (
+        organization.historical_organization_name(
+            {"alternative_names": [{**historic, "end_date": None}]}, {"premiere": "1800"}
+        )
+        is None
+    )
+    assert (
+        organization.historical_organization_name(
+            {"alternative_names": [historic, {**historic, "name": "Other"}]}, {"premiere": "1800"}
+        )
+        is None
+    )
+
+
+def test_organization_name_validates_periods_and_name() -> None:
+    values = {"organization_id": uuid4(), "name": "  BST  ", "kind": "alternative"}
+    assert OrganizationName.model_validate(values).name == "BST"
+    with pytest.raises(ValueError):
+        OrganizationName.model_validate({**values, "name": "  "})
+    with pytest.raises(ValueError):
+        OrganizationName.model_validate({**values, "kind": "unknown"})
+    with pytest.raises(ValueError):
+        OrganizationName.model_validate({**values, "start_date": "1851", "end_date": "1850"})
+    assert OrganizationName.model_validate({**values, "start_date": "1747-12", "end_date": "1747"})
+
+
+def test_profile_displays_both_name_kinds_with_evidence(profile: ProfileFixture) -> None:
+    app, data, _ = profile
+    data["alternative_names"] = [
+        {"name": "BST", "kind": "alternative"},
+        {
+            "name": "Landestheater",
+            "kind": "historical",
+            "start_date": "1747",
+            "start_date_precision": "year",
+            "end_date": "1850",
+            "end_date_precision": "year",
+            "evidence": "Archiv",
+        },
+    ]
+    app.run()
+    assert not app.exception
+    assert {"BST", "Landestheater"} <= {element.value for element in app.text}
+    assert any("Historischer Name · ab 1747 · bis 1850" in element.value for element in app.caption)
+    assert any("Beleg: Archiv" in element.value for element in app.caption)
 
 
 def test_upcoming_performance_text_shows_two_future_dates_and_remaining_count() -> None:
@@ -647,6 +724,7 @@ def test_profile_batches_productions_and_credits_without_recursive_queries(monke
             )
             session.add(entry)
         session.add(OrganizationMembership(organization=theatre, person=member, role="director"))
+        session.add(OrganizationName(organization_id=theatre.id, name="Altes Theater", kind="historical"))
         session.add(Production(name="Anderes Haus", memberships=[ProductionMembership(person=author)]))
         session.flush()
         session.add(EntitySource(source_id=source.id, entity_type=EntityType.ORGANIZATION, entity_id=theatre.id))
@@ -658,10 +736,11 @@ def test_profile_batches_productions_and_credits_without_recursive_queries(monke
     event.listen(engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
     try:
         data = entity_management.get_organization_profile(theatre_id)
-        # Taxonomy and season entries are loaded in batches alongside the base profile.
-        assert len(statements) <= 13, statements
+        # Names, taxonomy and season entries are loaded in batches alongside the base profile.
+        assert len(statements) <= 14, statements
         assert len(data["productions"]) == count
         assert data["venues"] == {"Studio": 100}
+        assert data["alternative_names"][0]["name"] == "Altes Theater"
         assert len(data["sources"]) == 1
         assert data["memberships"][0]["person"]["name"] == "Hausmitglied"
         for production in data["productions"]:

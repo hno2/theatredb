@@ -38,6 +38,7 @@ from backend.models import (
     LibraryVisit,
     MergeUndo,
     Organization,
+    OrganizationName,
     OrganizationSeasonCheck,
     Person,
     PlaylistItem,
@@ -145,8 +146,16 @@ def _entity_search_statement(
                 label,
                 query,
                 fields=fields,
-                aliases=col(TextTitle.title) if kind == EntityType.TEXT else None,
-                alias_id=col(TextTitle.text_id) if kind == EntityType.TEXT else None,
+                aliases=col(TextTitle.title)
+                if kind == EntityType.TEXT
+                else col(OrganizationName.name)
+                if kind == EntityType.ORGANIZATION
+                else None,
+                alias_id=col(TextTitle.text_id)
+                if kind == EntityType.TEXT
+                else col(OrganizationName.organization_id)
+                if kind == EntityType.ORGANIZATION
+                else None,
                 filters=filters,
             )
             return stmt.where(match).order_by(rank, label, col(model.id)).offset(offset).limit(limit)

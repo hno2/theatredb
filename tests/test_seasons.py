@@ -13,6 +13,7 @@ from backend.entity_management import delete_entity, get_organization_profile
 from backend.models import (
     EntityType,
     Organization,
+    OrganizationName,
     OrganizationSeason,
     Person,
     Production,
@@ -223,6 +224,7 @@ def test_organization_tabs_bulk_add_and_remove(seasons):
     assert [tab.label for tab in app.tabs] == [
         "Allgemein",
         "Aktuelle Spielzeit :grey-badge[0]",
+        "Weitere Namen :grey-badge[0]",
         "Leitung & Menschen :grey-badge[0]",
         "Datenqualität",
     ]
@@ -249,6 +251,33 @@ def test_organization_tabs_bulk_add_and_remove(seasons):
     app.run()
     assert not app.exception
     assert any("Spielzeit" in button.label for button in app.button)
+
+
+def test_organization_editor_adds_historical_and_alternative_names(seasons):
+    engine, (house, _, _) = seasons
+    app = AppTest.from_file("../frontend/management/organizations.py")
+    app.session_state["_principal"] = Principal(UUID(int=7), "Editor", is_admin=True)
+    app.query_params["organization"] = str(house)
+    app.query_params["tab"] = "Weitere Namen"
+    app.run()
+    prefix = f"add_OrganizationName_{house}_field_"
+    for name, kind in (("Landestheater", "historical"), ("BST", "alternative")):
+        app.text_input(key=prefix + "name").set_value(name)
+        app.selectbox(key=prefix + "kind").select(kind)
+        if kind == "historical":
+            app.text_input(key=prefix + "start_date").set_value("1747")
+            app.text_input(key=prefix + "end_date").set_value("1850")
+            app.text_input(key=prefix + "evidence").set_value("Archiv")
+        next(button for button in app.button if button.label == "Add to Weitere Namen").click().run()
+        assert not app.exception and not app.error
+    with Session(engine) as session:
+        names = {row.name: row for row in session.exec(select(OrganizationName)).all()}
+        assert names["BST"].kind == "alternative"
+        assert names["Landestheater"].kind == "historical"
+        assert names["Landestheater"].start_date_precision == "year"
+        assert names["Landestheater"].evidence == "Archiv"
+    with pytest.raises(ValueError, match="Weitere Namen"):
+        delete_entity(Organization, entity_id=str(house), actor_id="editor")
 
 
 def test_migration_creates_season_tables():

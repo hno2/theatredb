@@ -32,6 +32,10 @@ management and private user collections.
   conflicting non-empty values and ambiguous identities require review.
 - Missing records in an export do not imply deletion. Theatre snapshots are
   scoped to a selected organization.
+- A theatre's historical names and other aliases belong to the same organization.
+  Record their type, known date precision and evidence separately; an approved
+  source-name mapping alone does not establish a name's period or type. Historical
+  production labels require an unambiguous, fully covered premiere interval.
 - A **text** is a specific language/version. Translation and adaptation links
   group related versions; `based_on` links separate works.
 - A **production** is a staging, not an individual performance. Premiere dates

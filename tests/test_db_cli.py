@@ -70,6 +70,25 @@ def test_performance_dates_migration_round_trip_sqlite() -> None:
         assert connection.execute(text("SELECT name FROM production")).scalar_one() == "Existing"
 
 
+def test_organization_name_migration_preserves_existing_organizations() -> None:
+    with create_engine("sqlite://", poolclass=NullPool).begin() as connection:
+        connection.execute(text("CREATE TABLE organization (id CHAR(32) PRIMARY KEY, name TEXT NOT NULL)"))
+        identifier = uuid.uuid4().hex
+        connection.execute(text("INSERT INTO organization VALUES (:id, 'Existing')"), {"id": identifier})
+        config = user_management.alembic_config(connection)
+        command.stamp(config, "0030")
+        command.upgrade(config, "0031")
+        assert "organizationname" in inspect(connection).get_table_names()
+        connection.execute(
+            text(
+                "INSERT INTO organizationname (id, organization_id, name, kind) VALUES (:id, :org, 'BST', 'alternative')"
+            ),
+            {"id": uuid.uuid4().hex, "org": identifier},
+        )
+        command.downgrade(config, "0030")
+        assert connection.execute(text("SELECT name FROM organization")).scalar_one() == "Existing"
+
+
 @pytest.fixture
 def fake_engine(monkeypatch) -> MagicMock:
     engine = MagicMock()

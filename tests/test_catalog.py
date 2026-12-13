@@ -930,6 +930,7 @@ def test_catalog_does_not_repeat_city_in_results(monkeypatch, kind):
 
     rows = [entry("Stadttheater Würzburg", "Würzburg"), entry("Thalia Theater", "Hamburg")]
     monkeypatch.setattr(catalog, "catalog_page", lambda *args, **kwargs: (rows, len(rows)))
+    monkeypatch.setattr(catalog, "catalog_theatre_locations", lambda *args, **kwargs: [])
     monkeypatch.setattr(catalog, "catalog_suggestions", lambda *args: [])
     monkeypatch.setattr(catalog, "_summary", lambda *args: [])
     monkeypatch.setattr(filters, "get_unique_field_values", lambda *args, **kwargs: [])
