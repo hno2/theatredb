@@ -1,4 +1,4 @@
-"""Local Streamlit launcher with optional whole-process reload."""
+"""Local Streamlit launcher with development-mode whole-process reload."""
 
 import os
 import sys
@@ -16,25 +16,22 @@ def _run_streamlit(arguments: tuple[str, ...]) -> None:
 
 
 def main() -> None:
-    """Read the local reload flag and launch Streamlit."""
+    """Launch Streamlit with process reload in development mode."""
     load_dotenv(ROOT / ".env", override=False)
-    reload = os.getenv("THEATERDB_DEV_RELOAD", "0")
-    if reload not in {"0", "1"}:
-        raise ValueError("THEATERDB_DEV_RELOAD must be 0 or 1")
     os.chdir(ROOT)
     arguments = tuple(sys.argv[1:])
-    if reload == "0":
-        _run_streamlit(arguments)
-    else:
+    if os.getenv("THEATERDB_ENV") == "development":
         from watchfiles import PythonFilter, run_process  # ruff: ignore[import-outside-top-level]
 
         run_process(
             ROOT / "backend",
             ROOT / "frontend",
             target=_run_streamlit,
-            args=((*arguments, "--server.fileWatcherType=none"),),
+            args=(("--server.address=127.0.0.1", *arguments, "--server.fileWatcherType=none"),),
             watch_filter=PythonFilter(),
         )
+    else:
+        _run_streamlit(arguments)
 
 
 if __name__ == "__main__":

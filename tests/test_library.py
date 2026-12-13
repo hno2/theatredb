@@ -249,21 +249,16 @@ def test_merge_target_coalesces_without_losing_private_data(session):
 
 
 @pytest.mark.parametrize(
-    ("env", "value", "flag"),
-    [("development", "0", False), ("development", "1", True), ("production", "0", False)],
+    ("env", "enabled"),
+    [("development", True), ("production", False), ("staging", False), (None, False)],
 )
-def test_dev_auth_flag(monkeypatch, env, value, flag):
-    monkeypatch.setenv("THEATERDB_ENV", env)
-    monkeypatch.setenv("THEATERDB_DEV_AUTH", value)
-    assert auth.dev_auth_enabled() is flag
-
-
-@pytest.mark.parametrize(("env", "value"), [("production", "1"), ("development", "yes")])
-def test_dev_auth_refuses_production_and_garbage(monkeypatch, env, value):
-    monkeypatch.setenv("THEATERDB_ENV", env)
-    monkeypatch.setenv("THEATERDB_DEV_AUTH", value)
-    with pytest.raises(RuntimeError):
-        auth.dev_auth_enabled()
+def test_dev_auth_requires_explicit_development(monkeypatch, env, enabled):
+    monkeypatch.setenv("THEATERDB_DEV_AUTH", "1")
+    if env is None:
+        monkeypatch.delenv("THEATERDB_ENV", raising=False)
+    else:
+        monkeypatch.setenv("THEATERDB_ENV", env)
+    assert auth.dev_auth_enabled() is enabled
 
 
 ACTIONS = """
@@ -508,15 +503,29 @@ st.session_state.who = current_user()
 """
 
 
-@pytest.mark.parametrize(("flag", "admin"), [("0", None), ("1", True)])
-def test_dev_flag_controls_local_admin(app_db, monkeypatch, flag, admin):
+@pytest.mark.parametrize(("environment", "admin"), [("production", None), ("development", True), (None, None)])
+def test_environment_controls_local_admin(app_db, monkeypatch, environment, admin):
     monkeypatch.setattr(auth, "get_session", lambda: Session(app_db))
-    monkeypatch.setenv("THEATERDB_ENV", "development")
-    monkeypatch.setenv("THEATERDB_DEV_AUTH", flag)
+    if environment is None:
+        monkeypatch.delenv("THEATERDB_ENV", raising=False)
+    else:
+        monkeypatch.setenv("THEATERDB_ENV", environment)
     app = AppTest.from_string(WHO).run()
     assert not app.exception
     who = app.session_state["who"]
     assert (who and who.is_admin) == admin
+
+
+def test_oidc_identity_wins_over_development_admin(app_db, monkeypatch):
+    monkeypatch.setattr(auth, "get_session", lambda: Session(app_db))
+    monkeypatch.setattr(auth.st, "user", {"is_logged_in": True, "iss": "issuer", "sub": "reader", "name": "Reader"})
+    monkeypatch.setenv("THEATERDB_ENV", "development")
+    app = AppTest.from_string(WHO).run()
+    assert not app.exception
+    who = app.session_state["who"]
+    assert who.name == "Reader"
+    assert not who.dev
+    assert not who.is_admin
 
 
 COLLECTION = """

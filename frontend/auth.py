@@ -27,13 +27,8 @@ class Principal:
 
 
 def dev_auth_enabled() -> bool:
-    """`THEATERDB_DEV_AUTH=1` signs everyone in as a local admin; refused when `THEATERDB_ENV=production`."""
-    value = os.getenv("THEATERDB_DEV_AUTH", "0")
-    if value not in {"0", "1"}:
-        raise RuntimeError("THEATERDB_DEV_AUTH must be 0 or 1")
-    if value == "1" and os.getenv("THEATERDB_ENV", "development") == "production":
-        raise RuntimeError("THEATERDB_DEV_AUTH=1 is not allowed with THEATERDB_ENV=production")
-    return value == "1"
+    """Only explicit development mode enables the local admin."""
+    return os.getenv("THEATERDB_ENV") == "development"
 
 
 def login_provider() -> str | bool | None:

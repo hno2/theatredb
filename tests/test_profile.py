@@ -27,7 +27,7 @@ def account_db(tmp_path, monkeypatch):
 
     SQLModel.metadata.create_all(engine)
     monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
-    monkeypatch.setenv("THEATERDB_DEV_AUTH", "0")
+    monkeypatch.setenv("THEATERDB_ENV", "production")
     with Session(engine) as session:
         owner = library.find_or_create_user(session, "oidc:issuer|owner", "Owner")
         other = library.find_or_create_user(session, "oidc:issuer|other", "Other")

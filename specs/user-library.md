@@ -26,8 +26,9 @@ mark that text as read or rate it.
 ## Identity and privacy
 
 Sign-in uses Streamlit OIDC. A user is identified by the provider's issuer and
-subject, never by email. `THEATERDB_DEV_AUTH=1` enables one local admin for
-development and is rejected in production. Management navigation is admin-only.
+subject, never by email. Explicit `THEATERDB_ENV=development` enables one
+shared development admin; production and unset environments do not.
+Management navigation is admin-only.
 
 Personal records are stored separately from catalogue facts and are scoped to
 their owner. Reviews are private and are not catalogue critiques. Catalogue
