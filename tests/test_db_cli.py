@@ -12,10 +12,10 @@ from alembic.script import ScriptDirectory
 from psycopg import sql
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.pool import NullPool
-from sqlmodel import col, create_engine, select
+from sqlmodel import Session, col, create_engine, select
 
-from backend import db, user_management
-from backend.models import Person
+from backend import db, social, user_management
+from backend.models import Person, User
 from backend.search_normalization import manual_search
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -146,6 +146,25 @@ def _assert_at_head_without_drift(engine: Engine) -> None:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() is not None
         assert connection.execute(text("SELECT to_regclass('procrastinate_jobs')")).scalar_one() is not None
         command.check(user_management.alembic_config(connection))
+
+
+def test_dev_seed_command_on_postgres(postgres, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("DATABASE_URL", postgres.url.set(drivername="postgresql").render_as_string(hide_password=False))
+    monkeypatch.delenv("THEATERDB_DATABASE_URL", raising=False)
+    monkeypatch.setenv("THEATERDB_ENV", "development")
+    name = postgres.url.database
+    assert db.main(["seed-dev", "--confirm-database", name]) == 1
+    assert "not at migration head" in capsys.readouterr().err
+    user_management.init_db()
+
+    assert db.main(["seed-dev", "--confirm-database", name]) == 0
+    monkeypatch.setenv("THEATERDB_DATABASE_URL", postgres.url.render_as_string(hide_password=False))
+    assert db.main(["seed-dev", "--confirm-database", name]) == 0
+    with Session(postgres) as session:
+        dev = session.exec(select(User).where(User.username == "dev:local")).one()
+        assert dev.is_admin
+        assert len(social.friend_ids(session, dev.id)) == 3
+        assert len([event for event in social.feed(session, dev.id) if event["kind"] == "watched"]) == 6
 
 
 def test_migrations_match_models(postgres) -> None:

@@ -20,7 +20,7 @@ fall back to the original.
 
 ## Local app reload
 
-Set `THEATERDB_DEV_RELOAD=1` in `.env`, then run:
+Set `THEATERDB_ENV=development` in `.env`, then run:
 
 ```bash
 uv run python -m frontend.dev
@@ -32,10 +32,10 @@ watcher is disabled in this mode: re-importing SQLModel models in the same
 process would register tables twice. Restarts reset in-memory session state.
 Schema changes still require migrations.
 
-With `THEATERDB_DEV_RELOAD=0` (default), the launcher runs Streamlit normally.
-Streamlit flags can be appended, for example `--server.port=8502`.
-Environment variables override `.env`. Docker and production keep their
-existing launch commands and do not use this development flag.
+The development launcher binds to `127.0.0.1` by default. Streamlit flags can
+be appended, for example `--server.port=8502`. With production or unset mode,
+the launcher runs Streamlit normally. Environment variables override `.env`.
+Docker and production keep their existing launch commands.
 
 ## Database
 
@@ -101,10 +101,31 @@ never select an account by display name or email:
 UPDATE "user" SET is_admin = true WHERE id = 'REPLACE_WITH_VERIFIED_USER_UUID';
 ```
 
-For local work without a provider, add `THEATERDB_DEV_AUTH=1` to `.env`. Every
-visitor then acts as one local admin (`dev:local`), marked **Dev-Zugang** in the
-sidebar. The app refuses to start with this flag when `THEATERDB_ENV=production`,
-which the production Compose override sets.
+For local work without a provider, set `THEATERDB_ENV=development`. Every
+visitor then acts as one admin (`dev:local`), marked **Dev-Zugang** in the
+sidebar. Never expose a development-mode app to untrusted users, including
+through Docker or a reverse proxy. Production and unset mode do not enable dev
+access; the production Compose override sets `THEATERDB_ENV=production`.
+
+For manual testing, use a **disposable local PostgreSQL database**. Set
+`DATABASE_URL` to its connection URL and `THEATERDB_ENV=development`,
+then run:
+
+```bash
+uv run python -m backend.db migrate
+uv run python -m backend.db seed-dev --confirm-database YOUR_DATABASE_NAME
+```
+
+The seed creates a fictional catalogue, `dev:local` if needed, and three sharing
+friends with recent visits. It leaves existing dev-account settings and fixture
+edits unchanged; partial fixtures or conflicting handles are errors. Start the
+app with `DATABASE_URL` set to the same URL and `THEATERDB_ENV=development`.
+Friends are not separately sign-in capable. Discard the database when finished.
+The seed requires explicit development mode and a loopback host; ensure
+localhost is not a tunnel to a remote database.
+If `THEATERDB_DATABASE_URL` is also set, it must select the same database.
+If a disposable database has the removed development-only revision `0033`,
+recreate it before running migrations.
 
 ## Private language suggestions
 

@@ -42,6 +42,18 @@ def _normalize_texts(args: argparse.Namespace) -> int:
     return 0
 
 
+def _seed_dev(args: argparse.Namespace) -> int:
+    from backend.dev_seed import seed_dev_database  # ruff: ignore[import-outside-top-level]
+
+    try:
+        created = seed_dev_database(args.confirm_database)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    print("Development fixtures created." if created else "Development fixtures already exist; nothing changed.")
+    return 0
+
+
 def _revision(args: argparse.Namespace) -> int:
     with user_management._get_engine().connect() as connection:
         config = user_management.alembic_config(connection)
@@ -115,6 +127,9 @@ def main(argv: list[str] | None = None) -> int:
     texts = commands.add_parser("normalize-texts", help="Preview equivalent-title merges with identical authors")
     texts.add_argument("--apply", action="store_true", help="Persist merges (default: dry run)")
     texts.set_defaults(run=_normalize_texts)
+    seed = commands.add_parser("seed-dev", help="Seed a disposable local PostgreSQL database")
+    seed.add_argument("--confirm-database", required=True, help="Exact name of the disposable database")
+    seed.set_defaults(run=_seed_dev)
     reset = commands.add_parser("reset", help="Drop all data and recreate the schema")
     reset.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
     reset.set_defaults(run=_reset)
