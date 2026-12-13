@@ -153,6 +153,17 @@ uv run --all-groups pytest
 uv run --all-groups prek --all-files
 ```
 
+For focused checks, select test nodes; when pytest-xdist is installed, use
+`-n 0 --durations=10` to measure without worker contention.
+Shared fixtures in `tests/conftest.py` build the
+SQLite schema once per worker and copy it per test. `db` enables foreign keys;
+`database` leaves them off for existing fixtures that require that behavior.
+Modules can override the session-scoped `database_template` with a seeded
+snapshot (see `tests/test_catalog.py` and `tests/test_focus.py`); never mutate
+the template in a test.
+Streamlit data caches are cleared between tests. Only its two expected
+bare-mode logging notices are filtered; other warnings remain visible.
+
 CI also runs PostgreSQL integration tests against a disposable PostgreSQL 19
 service. SQLite remains useful for fast, isolated tests and its explicit
 fallback paths; it cannot validate PostgreSQL migrations, search or the queue.

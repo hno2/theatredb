@@ -1,15 +1,14 @@
 import datetime as dt
 import json
 import uuid
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine, event, insert, update
-from sqlmodel import Session, SQLModel, col, create_engine, select
+from sqlalchemy import event, insert, update
+from sqlmodel import Session, col, select
 from streamlit.testing.v1 import AppTest
 
-from backend import library, user_management
+from backend import library
 from backend.db import main as db_main
 from backend.entity_management import get_entity_graph
 from backend.ingestion.publishers import ingest_text_metadata
@@ -86,20 +85,6 @@ from frontend.management import reconciliation as review_ui
 
 CAPTURE = dt.datetime(2026, 6, 7, tzinfo=dt.UTC)
 REVIEW_APP = Path(__file__).resolve().parents[1] / "frontend" / "management" / "reconciliation.py"
-
-
-@pytest.fixture
-def db(monkeypatch, tmp_path) -> Iterator[Engine]:
-    engine = create_engine(f"sqlite:///{tmp_path / 'reconciliation.db'}")
-
-    @event.listens_for(engine, "connect")
-    def enable_foreign_keys(connection, _) -> None:
-        connection.execute("PRAGMA foreign_keys=ON")
-
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
-    yield engine
-    engine.dispose()
 
 
 def save[*Entities](db, *entities: *Entities) -> tuple[*Entities]:

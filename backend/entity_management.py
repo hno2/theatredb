@@ -414,7 +414,11 @@ def _graph_loads(model: type[SQLModel], depth: int) -> list[Load]:
     if depth <= 0:
         return []
     return [
-        Load(model).selectinload(getattr(model, relation.key)).options(*_graph_loads(relation.mapper.class_, depth - 1))
+        (
+            Load(model).selectinload(getattr(model, relation.key))
+            if relation.uselist
+            else Load(model).joinedload(getattr(model, relation.key))
+        ).options(*_graph_loads(relation.mapper.class_, depth - 1))
         for relation in cast(Mapper[Any], sa_inspect(model)).relationships
     ]
 

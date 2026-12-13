@@ -3,11 +3,10 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import event
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 from streamlit.testing.v1 import AppTest
 
-from backend import ai, user_management, wikidata
+from backend import ai, wikidata
 from backend.models import (
     EntityType,
     LineageRelation,
@@ -30,12 +29,8 @@ PRODUCTION_APP = TEXT_APP.with_name("productions.py")
 
 
 @pytest.fixture
-def db(monkeypatch):
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
-    yield engine
-    engine.dispose()
+def db(database):
+    return database
 
 
 def test_text_picker_distinguishes_translations(db):

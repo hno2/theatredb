@@ -5,9 +5,8 @@ from uuid import uuid4
 
 import pytest
 import streamlit as st
-from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 from streamlit.testing.v1 import AppTest
 
 from backend import library, user_management
@@ -18,15 +17,8 @@ PRIVATE_TABLES = (User, LibraryEntry, LibraryVisit, Playlist, PlaylistItem)
 
 
 @pytest.fixture
-def account_db(tmp_path, monkeypatch):
-    engine = create_engine(f"sqlite:///{tmp_path / 'accounts.db'}")
-
-    @event.listens_for(engine, "connect")
-    def enable_foreign_keys(connection, _):
-        connection.execute("PRAGMA foreign_keys=ON")
-
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+def account_db(db, monkeypatch):
+    engine = db
     monkeypatch.setenv("THEATERDB_ENV", "production")
     with Session(engine) as session:
         owner = library.find_or_create_user(session, "oidc:issuer|owner", "Owner")
@@ -44,8 +36,7 @@ def account_db(tmp_path, monkeypatch):
                 library.add_to_playlist(session, user.id, playlist.id, kind, target)
             session.commit()
         owner_id, other_id = owner.id, other.id
-    yield engine, owner_id, other_id
-    engine.dispose()
+    return engine, owner_id, other_id
 
 
 def _snapshot(engine):

@@ -1,9 +1,10 @@
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, create_engine, select
 from streamlit.testing.v1 import AppTest
 
 from backend import library
@@ -32,11 +33,11 @@ from frontend.views import mentions as mention_view
 APP = Path(__file__).resolve().parents[1] / "frontend" / "app.py"
 
 
-@pytest.fixture
-def focus_db(monkeypatch, tmp_path):
-    engine = create_engine(f"sqlite:///{tmp_path / 'focus.db'}")
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr("backend.user_management._get_engine", lambda: engine)
+@pytest.fixture(scope="session")
+def database_template(database_schema, tmp_path_factory):
+    path = tmp_path_factory.mktemp("focus-seed") / "focus.db"
+    shutil.copyfile(database_schema, path)
+    engine = create_engine(f"sqlite:///{path}")
     theatre = Organization(name="Mixed")
     opera_theatre = Organization(name="Opera")
     actor = Person(name="Actor")
@@ -77,8 +78,20 @@ def focus_db(monkeypatch, tmp_path):
             ]
         )
         session.commit()
-    yield engine, theatre, actor, author, opera, text, opera_text
     engine.dispose()
+    return path
+
+
+@pytest.fixture
+def focus_db(database):
+    with Session(database, expire_on_commit=False) as session:
+        theatre = session.exec(select(Organization).where(Organization.name == "Mixed")).one()
+        actor = session.exec(select(Person).where(Person.name == "Actor")).one()
+        author = session.exec(select(Person).where(Person.name == "Author")).one()
+        opera = session.exec(select(Production).where(Production.name == "Young opera")).one()
+        text = session.exec(select(Text).where(Text.title == "Spoken text")).one()
+        opera_text = session.exec(select(Text).where(Text.title == "Opera text")).one()
+    return database, theatre, actor, author, opera, text, opera_text
 
 
 def test_focus_classification(focus_db):
@@ -148,7 +161,7 @@ def test_profile_focus_survives_page_changes_and_can_be_reversed(focus_db):
     app_test.switch_page("views/catalog_texts.py").run()
     assert not app_test.exception
     assert app_test.session_state["focus"]
-    text_cards = " ".join(item.value for item in app_test.markdown)
+    text_cards = " ".join(item.proto.body for item in app_test.get("html"))
     assert "Spoken text</a>" in text_cards and "Opera text</a>" not in text_cards
     app_test.switch_page("views/profile.py").run()
     assert app_test.toggle(key="focus").value

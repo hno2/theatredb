@@ -13,7 +13,7 @@ import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 from multidict import CIMultiDict, CIMultiDictProxy
 from sqlalchemy import event
-from sqlmodel import Session, SQLModel, col, create_engine, select
+from sqlmodel import Session, col, select
 from yarl import URL
 
 from backend import user_management
@@ -58,12 +58,8 @@ from frontend.views.organization import filter_productions, premiere_label, prod
 
 
 @pytest.fixture(autouse=True)
-def db(monkeypatch, tmp_path):
-    engine = create_engine(f"sqlite:///{tmp_path / 'theapolis.db'}")
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
-    yield engine
-    engine.dispose()
+def db(database):
+    return database
 
 
 @pytest.fixture
@@ -800,6 +796,10 @@ def test_thirty_thousand_people_avoid_full_json_per_batch(monkeypatch, tmp_path)
     ]
     calls = writes = 0
     original_write = theapolis._write_json
+    cache = theapolis._ProfileCache({})
+    # Cache persistence is covered separately; this stress test measures JSON checkpoints.
+    monkeypatch.setattr(theapolis._ProfileCache, "load", AsyncMock(return_value=cache))
+    monkeypatch.setattr(theapolis._ProfileCache, "_put", staticmethod(lambda entry: None))
 
     async def fetch(session, url):
         await asyncio.sleep(0)

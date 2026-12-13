@@ -2,10 +2,10 @@ import datetime as dt
 from uuid import UUID
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 from streamlit.testing.v1 import AppTest
 
-from backend import config, user_management
+from backend import config
 from backend.data_quality import apply_quality_action
 from backend.models import Organization, OrganizationSeasonCheck, ReconciliationCase
 from backend.reconciliation import queue_duplicate
@@ -23,10 +23,8 @@ render_quality_editor({"id": st.session_state.organization_id})
 
 
 @pytest.fixture
-def editor(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    engine = create_engine(f"sqlite:///{tmp_path / 'quality-ui.db'}")
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+def editor(database):
+    engine = database
     with Session(engine) as session:
         organization = Organization(
             name="Testtheater",
@@ -41,7 +39,6 @@ def editor(tmp_path, monkeypatch: pytest.MonkeyPatch):
     app.session_state["_principal"] = Principal(EDITOR, "Editor", is_admin=True)
     yield app, engine, organization_id
     load_organization_profile.clear()
-    engine.dispose()
 
 
 def _submit(app: AppTest, label: str) -> None:

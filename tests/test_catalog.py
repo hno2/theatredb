@@ -1,12 +1,13 @@
 import json
 import re
+import shutil
 from datetime import datetime, timedelta
 from html import unescape
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, create_engine, select
 from streamlit.proto.Block_pb2 import Block
 from streamlit.testing.v1 import AppTest
 
@@ -87,11 +88,11 @@ def _staging_titles(app: AppTest) -> list[str]:
     ]
 
 
-@pytest.fixture
-def catalog_db(monkeypatch, tmp_path):
-    engine = create_engine(f"sqlite:///{tmp_path / 'catalog.db'}")
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr("backend.user_management._get_engine", lambda: engine)
+@pytest.fixture(scope="session")
+def database_template(database_schema, tmp_path_factory):
+    path = tmp_path_factory.mktemp("catalog-seed") / "catalog.db"
+    shutil.copyfile(database_schema, path)
+    engine = create_engine(f"sqlite:///{path}")
     theatre = Organization(name="Z Bühne", address_locality="Wien", address_country="Österreich", tags=["Oper"])
     person = Person(name="Z Person")
     text = Text(title="Z Text", genre="play")
@@ -126,10 +127,13 @@ def catalog_db(monkeypatch, tmp_path):
             ]
         )
         session.commit()
-    field_value_options.clear()
-    yield
-    field_value_options.clear()
     engine.dispose()
+    return path
+
+
+@pytest.fixture
+def catalog_db(database):
+    return database
 
 
 def test_catalog_ranks_before_pagination_and_counts_each_production_once(catalog_db):
@@ -168,10 +172,18 @@ def test_text_detail_keeps_catalog_metadata_and_personal_actions(catalog_db):
     assert not app.exception
     assert app.title[0].value == "Z Text"
     assert "Schauspiel" in [element.value for element in app.text]
-    assert "Variante" in [element.value for element in app.text]
     assert any("Anmelden, damit" in element.value for element in app.caption)
     html = "\n".join(item.proto.body for item in app.get("html"))
     assert f"detail?kind=person&amp;id={person_id}" in html
+    assert "Variante" not in [element.value for element in app.text]
+    assert not _production_cards(app)
+    app.session_state[f"text_tabs_{text_id}"] = app.tabs[1].label
+    app.run()
+    assert not app.exception
+    assert "Variante" in [element.value for element in app.text]
+    app.session_state[f"text_tabs_{text_id}"] = app.tabs[2].label
+    app.run()
+    assert not app.exception
     assert not any(
         element.key is not None and element.key.startswith("text_map_") for element in app.get("bidi_component")
     )
@@ -455,6 +467,10 @@ def test_text_detail_shows_cast_rights_authors_and_unique_theatre_locations(cata
     assert "Rollenbuch vorhanden: Nein" in [item.value for item in app.text]
     assert "Auslandsrechte: Nein" not in [item.value for item in app.text]
     assert "Beim Verlag anfragen." in [item.value for item in app.markdown]
+    assert not _production_cards(app)
+    app.session_state[f"text_tabs_{text_id}"] = app.tabs[2].label
+    app.run()
+    assert not app.exception
     cards = _production_cards(app)
     assert any('<span class="production-card-premiere gray">01.06.2011</span>' in card for card in cards)
     assert "01.06.2011" not in [item.value for item in app.caption]
@@ -467,6 +483,7 @@ def test_text_detail_shows_cast_rights_authors_and_unique_theatre_locations(cata
     assert not points[0]["city"]
 
     app.session_state["_language_english"] = True
+    app.session_state[f"text_tabs_{text_id}"] = app.tabs[0].label
     app.run()
     assert not app.exception
     assert "Translation available." in [item.value for item in app.markdown]
@@ -520,6 +537,9 @@ def test_staging_browser_loads_ten_resets_on_filter_sort_and_keeps_all_map_locat
     app.query_params.update(kind="text", id=text_id)
     app.run()
     prefix = f"text_stagings_{text_id}"
+    assert not app.exception
+    app.session_state[f"text_tabs_{text_id}"] = app.tabs[2].label
+    app.run()
     assert not app.exception
     assert len(_staging_titles(app)) == 10
     assert _staging_titles(app)[0] == "Staging 24"
@@ -600,6 +620,9 @@ def test_staging_map_colors_prioritize_upcoming_and_recent_at_shared_theatres(ca
     app.query_params.update(kind="text", id=text_id)
     app.run()
     assert not app.exception
+    app.session_state[f"text_tabs_{text_id}"] = app.tabs[2].label
+    app.run()
+    assert not app.exception
     layer = _map_points(app, "text_map_")
     colors = {point["name"]: point["color"] for point in layer}
     assert [point["name"] for point in layer] == ["Undated", "Current", "Past", "Soon"]
@@ -640,6 +663,10 @@ def test_staging_cards_reuse_chevron_and_actions_hide_only_matching_title(catalo
     monkeypatch.setattr("frontend.views.organization.render_card_actions", actions.append)
     app = AppTest.from_file(VIEWS / "detail.py")
     app.query_params.update(kind="text", id=text_id)
+    app.run()
+    assert not app.exception
+    assert not actions
+    app.session_state[f"text_tabs_{text_id}"] = app.tabs[2].label
     app.run()
     assert not app.exception
     cards = _production_cards(app)
@@ -816,15 +843,23 @@ def test_text_detail_renders_shared_lineage_card_and_sources(catalog_db):
     root_app.query_params.update(kind="text", id=hamlet_id)
     root_app.run()
     assert not root_app.exception
+    root_app.session_state[f"text_tabs_{hamlet_id}"] = root_app.tabs[1].label
+    root_app.run()
+    assert not root_app.exception
     root_html = "\n".join(item.proto.body for item in root_app.get("html"))
     assert "August Wilhelm Schlegel" in root_html
     assert '>2</span><span class="text-card-stat-label">Produktionen gesamt</span>' in root_html
-    assert any("Quellen & Nachweise" in item.value for item in root_app.subheader)
+    root_app.session_state[f"text_tabs_{hamlet_id}"] = root_app.tabs[3].label
+    root_app.run()
+    assert not root_app.exception
     assert any("Theatertexte" in item.value for item in root_app.markdown)
 
     # Derived text detail: shows upstream origin + root header + Aktuell marker on self
     derived_app = AppTest.from_file(VIEWS / "detail.py")
     derived_app.query_params.update(kind="text", id=tr_id)
+    derived_app.run()
+    assert not derived_app.exception
+    derived_app.session_state[f"text_tabs_{tr_id}"] = derived_app.tabs[1].label
     derived_app.run()
     assert not derived_app.exception
     derived_html = "\n".join(item.proto.body for item in derived_app.get("html"))

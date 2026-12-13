@@ -51,6 +51,7 @@ def test_app_language_switch_preserves_default_and_translates_home(tmp_path, mon
 
 
 def test_text_page_uses_english_description(monkeypatch):
+    monkeypatch.setattr(text, "get_text_family_cards", lambda _: [])
     monkeypatch.setattr(text, "stagings", lambda _: [])
     monkeypatch.setattr(text, "source_author_links", lambda _: [])
     monkeypatch.setattr(text, "render_actions", lambda *_args: None)

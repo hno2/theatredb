@@ -1,17 +1,15 @@
 import datetime as dt
 import json
-from collections.abc import Iterator
 from importlib import import_module
 from pathlib import Path
 
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import ColumnElement, Engine, event
-from sqlmodel import Session, SQLModel, col, create_engine, select, update
+from sqlalchemy import ColumnElement, event
+from sqlmodel import Session, col, select, update
 from streamlit.testing.v1 import AppTest
 
-from backend import user_management
 from backend.import_status import scrape_overview, theatre_status
 from backend.ingestion.staged_to_db import import_staged_productions
 from backend.models import (
@@ -254,20 +252,6 @@ def test_database_rejects_invalid_performance_dates(db) -> None:
         session.add(Production(name="Play", performance_dates=["2026"]))
         with pytest.raises(ValueError, match="Performance dates"):
             session.commit()
-
-
-@pytest.fixture
-def db(monkeypatch, tmp_path) -> Iterator[Engine]:
-    engine = create_engine(f"sqlite:///{tmp_path / 'import.db'}")
-
-    @event.listens_for(engine, "connect")
-    def enable_foreign_keys(connection, _) -> None:
-        connection.execute("PRAGMA foreign_keys=ON")
-
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
-    yield engine
-    engine.dispose()
 
 
 def save[*Entities](db, *entities: *Entities) -> tuple[*Entities]:

@@ -1,15 +1,13 @@
 import json
-from collections.abc import Iterator
 from datetime import datetime as dt
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import Engine, event, update
-from sqlmodel import Session, SQLModel, col, create_engine, select
+from sqlalchemy import event, update
+from sqlmodel import Session, col, select
 from streamlit.testing.v1 import AppTest
 
-from backend import user_management
 from backend.entity_management import update_entities
 from backend.models import (
     Award,
@@ -32,20 +30,6 @@ from frontend.management.uifactory import _build_fields, _production_choices, _r
 
 PRODUCTION_APP = Path(__file__).resolve().parents[1] / "frontend" / "management" / "productions.py"
 PERSON_APP = PRODUCTION_APP.with_name("persons.py")
-
-
-@pytest.fixture
-def db(monkeypatch, tmp_path) -> Iterator[Engine]:
-    engine = create_engine(f"sqlite:///{tmp_path / 'production-management.db'}")
-
-    @event.listens_for(engine, "connect")
-    def enable_foreign_keys(connection, _) -> None:
-        connection.execute("PRAGMA foreign_keys=ON")
-
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
-    yield engine
-    engine.dispose()
 
 
 def test_selected_production_integer_field_is_rendered_without_decimal(db) -> None:
@@ -813,16 +797,19 @@ def test_organization_editor_handles_legacy_venue_list(db) -> None:
             .values(venues=cast(Any, [{"Großes Haus": "500"}, {"Studio": ""}]))
         )
         session.commit()
-    app = AppTest.from_file(str(PRODUCTION_APP.with_name("organizations.py"))).run()
+    with pytest.warns(UserWarning, match="(?s)Pydantic serializer warnings:.*field_name='venues'"):
+        app = AppTest.from_file(str(PRODUCTION_APP.with_name("organizations.py"))).run()
     key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
     app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
-    app.run()
+    with pytest.warns(UserWarning, match="(?s)Pydantic serializer warnings:.*field_name='venues'"):
+        app.run()
     assert not app.exception
     assert app.dataframe[1].value.to_dict("records") == [
         {"Name": "Großes Haus", "Plätze": "500"},
         {"Name": "Studio", "Plätze": ""},
     ]
-    next(button for button in app.button if button.label == "Save").click().run()
+    with pytest.warns(UserWarning, match="(?s)Pydantic serializer warnings:.*field_name='venues'"):
+        next(button for button in app.button if button.label == "Save").click().run()
     assert not app.exception and not app.error
     with Session(db) as session:
         saved = session.get(Organization, identifier)

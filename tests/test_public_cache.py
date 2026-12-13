@@ -4,7 +4,6 @@ from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
-import streamlit as st
 from sqlalchemy import JSON, event, literal
 from sqlmodel import Session, SQLModel, col, create_engine
 
@@ -15,10 +14,8 @@ from frontend.views import text as text_view
 
 
 @pytest.fixture
-def cache_db(monkeypatch, tmp_path):
-    engine = create_engine(f"sqlite:///{tmp_path / 'cache.db'}")
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+def cache_db(database):
+    engine = database
     with Session(engine) as session:
         people = [Person(name=name) for name in ("Alpha", "Beta", "Gamma")]
         session.add_all(people)
@@ -30,9 +27,7 @@ def cache_db(monkeypatch, tmp_path):
     def executed(*args: object):
         queries.append(args[2])
 
-    yield engine, ids, queries
-    st.cache_data.clear()
-    engine.dispose()
+    return engine, ids, queries
 
 
 def test_catalog_cache_keys_and_independent_snapshots(cache_db) -> None:

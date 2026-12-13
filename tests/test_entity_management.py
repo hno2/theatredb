@@ -1,3 +1,4 @@
+import pytest
 from sqlalchemy import event
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
@@ -28,7 +29,8 @@ def test_count_entities_many_uses_one_query(monkeypatch) -> None:
     engine.dispose()
 
 
-def test_graph_batches_relationships_and_sources_without_changing_shape(monkeypatch) -> None:
+@pytest.mark.parametrize("person_count", [1, 20, 40])
+def test_graph_batches_relationships_and_sources_without_changing_shape(monkeypatch, person_count) -> None:
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     SQLModel.metadata.create_all(engine)
     theatre = Organization(name="Theatre")
@@ -36,7 +38,7 @@ def test_graph_batches_relationships_and_sources_without_changing_shape(monkeypa
     source = Source(name="Archive")
     with Session(engine) as session:
         session.add_all([theatre, production, source])
-        for index in range(20):
+        for index in range(person_count):
             person = Person(name=f"Person {index}")
             session.add_all(
                 [

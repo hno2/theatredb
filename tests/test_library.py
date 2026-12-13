@@ -2,8 +2,7 @@ import datetime as dt
 import importlib
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 from streamlit.testing.v1 import AppTest
 
 from backend import library, user_management
@@ -30,12 +29,9 @@ def test_oidc_server_dependencies_are_available():
 
 
 @pytest.fixture
-def session():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as session:
+def session(database):
+    with Session(database) as session:
         yield session
-    engine.dispose()
 
 
 def _user(session, key="oidc:issuer|a"):
@@ -270,12 +266,9 @@ render_actions("text", st.session_state.target)
 
 
 @pytest.fixture
-def app_db(monkeypatch):
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(personal, "get_session", lambda: Session(engine))
-    yield engine
-    engine.dispose()
+def app_db(database, monkeypatch):
+    monkeypatch.setattr(personal, "get_session", lambda: Session(database))
+    return database
 
 
 def test_anonymous_actions_nudge_and_write_nothing(app_db):

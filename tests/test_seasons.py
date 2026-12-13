@@ -4,7 +4,7 @@ from uuid import UUID
 import pytest
 from alembic import command
 from sqlalchemy import inspect
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, create_engine, select
 from streamlit.testing.v1 import AppTest
 
 from backend import config, user_management
@@ -37,10 +37,8 @@ from frontend.views.organization import load_organization_profile
 
 
 @pytest.fixture
-def seasons(tmp_path, monkeypatch):
-    engine = create_engine(f"sqlite:///{tmp_path / 'seasons.db'}")
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+def seasons(database):
+    engine = database
     with Session(engine) as session:
         house = Organization(name="Theater")
         person = Person(name="Alex")
@@ -50,7 +48,6 @@ def seasons(tmp_path, monkeypatch):
         ids = house.id, person.id, production.id
     yield engine, ids
     load_organization_profile.clear()
-    engine.dispose()
 
 
 def test_season_records_are_explicit_audited_and_independent(seasons):
