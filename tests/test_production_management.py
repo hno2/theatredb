@@ -704,6 +704,7 @@ def test_organization_table_starts_with_name_and_clickable_websites(db) -> None:
     assert not app.exception
     table = app.dataframe[0]
     assert list(table.proto.column_order[:4]) == ["Auswahl", "name", "url", "url_plays"]
+    assert list(table.proto.column_order).count("Auswahl") == 1
     config = json.loads(table.proto.columns)
     assert config["url"]["type_config"]["type"] == "link"
     assert config["url_plays"]["type_config"]["type"] == "link"

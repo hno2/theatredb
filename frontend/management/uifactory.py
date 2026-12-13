@@ -1196,7 +1196,7 @@ def _render_inline_table(
         config["linked_texts"] = st.column_config.ListColumn("Verknüpfte Texte")
     if kind == "organization":
         config.update(_management_column_config(view, model_cls))
-        order = ["Auswahl", *(_management_column_order(view, model_cls) or [])]
+        order = _management_column_order(view, model_cls) or []
     dates = getattr(model_cls, "date_fields", ())
     for field in INLINE_FIELDS[kind]:
         config[field] = st.column_config.TextColumn(
@@ -1268,6 +1268,8 @@ def _management_column_order(df: pd.DataFrame, model_cls: type[SQLModel]) -> lis
         columns = ["name", "premiere", "organization", "text"]
     else:
         return None
+    if "Auswahl" in df.columns:
+        columns.insert(0, "Auswahl")
     return [*columns, *(column for column in df.columns if column not in columns)] if columns else None
 
 
