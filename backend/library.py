@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, delete, func, select
 
+from backend import social
 from backend.date_precision import date_interval, format_date
 from backend.models import (
     LibraryEntry,
@@ -60,6 +61,7 @@ def delete_account(session: Session, user_id: uuid.UUID) -> None:
     session.exec(delete(LibraryVisit).where(col(LibraryVisit.entry_id).in_(entries)))
     session.exec(delete(LibraryEntry).where(col(LibraryEntry.user_id) == user_id))
     session.exec(delete(Playlist).where(col(Playlist.user_id) == user_id))
+    social.delete_user_data(session, user_id)
     session.delete(user)
 
 

@@ -34,7 +34,10 @@ pages = {
             url_path="statistiken",
         ),
         st.Page("views/collection.py", title=_("My collection"), icon=":material/bookmarks:", url_path="sammlung"),
-        st.Page("views/profile.py", title=_("Profile"), icon=":material/person:", url_path="profil", visibility="hidden"),
+        st.Page("views/social.py", title=_("Friends"), icon=":material/group:", url_path="freunde"),
+        st.Page(
+            "views/profile.py", title=_("Profile"), icon=":material/person:", url_path="profil", visibility="hidden"
+        ),
         st.Page("views/detail.py", title=_("Details"), url_path="detail", visibility="hidden"),
         st.Page("views/legal.py", title="Impressum & Datenschutz", url_path="rechtliches", visibility="hidden"),
     ],
@@ -53,6 +56,7 @@ pages = {
         st.Page("management/productions.py", title=_("Productions"), icon=":material/local_activity:"),
         st.Page("management/texts.py", title=_("Texts"), icon=":material/menu_book:"),
         st.Page("management/awards.py", title=_("Awards"), icon=":material/trophy:"),
+        st.Page("management/achievements.py", title=_("Achievements"), icon=":material/emoji_events:"),
         st.Page("management/sources.py", title=_("Sources"), icon=":material/book:"),
     ],
 }

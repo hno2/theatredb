@@ -23,6 +23,7 @@ from frontend.views.organization import (
     web_url,
 )
 from frontend.views.personal import render_actions
+from frontend.views.together import render_together
 
 RELATED_LIMIT = 5
 
@@ -357,6 +358,7 @@ def render_production(data: dict) -> None:
     memberships = _named_credits(data.get("memberships") or [])
     _render_heading(data, organization, memberships)
     render_actions("production", data["id"])
+    render_together(data["id"])
     sources = list(data.get("sources") or [])
     for label, url in (("Offizielle Seite", data.get("url")), ("Theater-Website", organization.get("url"))):
         if (valid_url := web_url(url)) and is_theapolis_url(valid_url):

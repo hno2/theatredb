@@ -43,6 +43,30 @@ sign-in can create a new empty account. External provider accounts, backups
 and catalogue audit/provenance records are not deleted by this action;
 their retention remains an operational policy requirement.
 
+## Friends
+
+Social features are opt-in and live in `backend/social.py`. `User.username`
+stays the OIDC key; the public `handle` (`@name`) is separate and editable.
+Friendships are mutual and need an exact handle, so there is no people search.
+Friends see visits, stars, wishes and achievements only after the owner turns
+on sharing. Reviews are always private.
+
+- The feed is computed on demand from sharing friends' diaries (last 90 days,
+  finite list), not stored. It has no likes, counts or streaks.
+- "Demnächst" combines wishes and followed theatres with
+  `Production.performance_dates` in the next 60 days and names sharing friends
+  who wish for the same production.
+- Outings invite friends only. Only sharing friends' wishes are preselected
+  (matched by user ID). Removing a friend withdraws open invitations between
+  both users.
+- Admins define achievements in Verwaltung → Erfolge (metric: Sparten tags,
+  visits, theatres or cities, plus a threshold). Progress is derived from
+  watched visits. There are no leaderboards.
+
+Account deletion also removes friendships, follows, organised outings and
+invitations. Catalogue merges move follows and outings, but undoing a merge
+does not move them back.
+
 ## Limits
 
 - Theatre discovery is based on premiere dates, not confirmed performances.

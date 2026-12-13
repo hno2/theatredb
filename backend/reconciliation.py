@@ -38,8 +38,10 @@ from backend.models import (
     LibraryVisit,
     MergeUndo,
     Organization,
+    OrganizationFollow,
     OrganizationName,
     OrganizationSeasonCheck,
+    Outing,
     Person,
     PlaylistItem,
     Production,
@@ -1373,7 +1375,7 @@ def _references(session: Session, kind: EntityType, entity_id: uuid.UUID) -> lis
     # Inspect all registered domain FKs, including nominations, memberships and text lineage.
     for mapper in sa_inspect(Organization, raiseerr=True).registry.mappers:
         model = mapper.class_
-        if model is LibraryEntry:  # private; moved by backend.library.merge_target, never snapshotted
+        if model in (LibraryEntry, OrganizationFollow, Outing):  # private; moved by merge_target, never snapshotted
             continue
         for column in mapper.columns:
             if any(fk.column.table is target_table for fk in column.foreign_keys):
@@ -2592,9 +2594,11 @@ def merge_entity(
         _apply_organization_assessments(writes, target, duplicate, assessment_choices)
     _prepare_link_merge(writes, kind, target.id, duplicate.id)
     # Local import: backend.library imports texts, which imports this module.
+    from backend import social  # ruff: ignore[import-outside-top-level]
     from backend.library import merge_target  # ruff: ignore[import-outside-top-level]
 
     merge_target(session, kind.value, duplicate.id, target.id)
+    social.merge_target(session, kind.value, duplicate.id, target.id)
     touched = set()
     for model, field, rows in _references(session, kind, duplicate.id):
         for row in rows:

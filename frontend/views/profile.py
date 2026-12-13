@@ -3,10 +3,12 @@ import logging
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend import library
+from backend import library, social
+from backend.models import User
 from backend.user_management import get_session
 from frontend.auth import login_button, principal
 from frontend.i18n import gettext_text as _
+from frontend.views.personal import save
 from frontend.views.settings import render_verified_toggle
 
 logger = logging.getLogger(__name__)
@@ -22,9 +24,44 @@ with account:
         st.info(_("Sign in to manage your account and private collection."))
         login_button("profile_login")
     else:
-        st.text(user.name)
-        st.caption(_("Your collection, ratings and reviews are private."))
+        with get_session() as session:
+            account_row = session.get(User, user.id)
+        with st.form("profile_form", border=False):
+            handle = st.text_input(
+                "Nutzername",
+                value=account_row.handle or "" if account_row else "",
+                max_chars=31,
+                placeholder="z. B. theaterfan",
+                help="Öffentlich und eindeutig. Freundinnen und Freunde finden dich nur über den genauen Nutzernamen.",
+            )
+            display_name = st.text_input(
+                "Anzeigename",
+                value=account_row.display_name or "" if account_row else "",
+                max_chars=80,
+                help="So sehen dich deine Freundinnen und Freunde.",
+            )
+            share = st.toggle(
+                "Mit Freundinnen und Freunden teilen",
+                value=bool(account_row and account_row.share_with_friends),
+                help="Besuche, Sterne, Merkliste und Erfolge für bestätigte Freunde sichtbar machen. "
+                "Rezensionen bleiben immer privat.",
+            )
+            if st.form_submit_button("Profil speichern", icon=":material/save:"):
+                save(
+                    social.update_profile,
+                    user.id,
+                    handle,
+                    display_name,
+                    share,
+                    done="Profil gespeichert",
+                )
+        st.caption(
+            _("Your collection, ratings and reviews are private.")
+            if not (account_row and account_row.share_with_friends)
+            else "Bestätigte Freunde sehen deine Besuche, Sterne, Merkliste und Erfolge. Rezensionen bleiben privat."
+        )
         st.page_link("views/collection.py", label=_("My collection"), icon=":material/bookmarks:")
+        st.page_link("views/social.py", label=_("Friends"), icon=":material/group:")
 
 with settings:
     st.toggle("English", key="_language_english", persist_state="session")

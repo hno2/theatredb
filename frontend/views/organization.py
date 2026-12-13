@@ -43,6 +43,7 @@ from frontend.views.helpers import (
 from frontend.views.mentions import render_description
 from frontend.views.personal import render_card_actions
 from frontend.views.settings import SHARED_FORMS
+from frontend.views.together import render_follow
 
 LOG = logging.getLogger(__name__)
 
@@ -816,6 +817,8 @@ def render_sources(sources: list[dict], *, compact: bool = False) -> None:
 def render_organization(data: dict) -> None:
     """Render a German theatre profile with location, premiere timeline and citations."""
     render_entity_title(data["name"], "organization", data.get("id"))
+    if data.get("id"):
+        render_follow(data["id"])
     context = list(
         filter(
             None,

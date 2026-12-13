@@ -375,3 +375,9 @@ msgstr "Noch keine Ortsangaben vorhanden."
 
 msgid "The database is growing. Missing information does not mean there is no connection. Detail pages show the current information about theatres, productions and participants."
 msgstr "Die Datenbasis wächst. Fehlende Angaben bedeuten nicht, dass es keine Verbindung gibt. Die Detailseiten zeigen den bisherigen Stand zu Häusern, Produktionen und beteiligten Personen."
+
+msgid "Friends"
+msgstr "Freunde"
+
+msgid "Achievements"
+msgstr "Erfolge"

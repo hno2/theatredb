@@ -46,12 +46,84 @@ class User(SQLModel, table=True):
     """Represents a user in the system."""
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
-    username: str = Field(index=True, sa_column_kwargs={"unique": True})
+    username: str = Field(index=True, sa_column_kwargs={"unique": True})  # stable sign-in key, never shown
+    handle: str | None = Field(default=None, index=True, sa_column_kwargs={"unique": True})  # public, editable
     display_name: str | None = None
+    share_with_friends: bool = False
     email: str | None = Field(default=None, index=True, sa_column_kwargs={"unique": True})
     password_hash: str | None = None
     is_active: bool = True
     is_admin: bool = False
+
+
+class Friendship(SQLModel, table=True):
+    """A friend request; accepted once the addressee confirms. Declining deletes the row."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    requester_id: uuid.UUID = Field(foreign_key="user.id", index=True)
+    addressee_id: uuid.UUID = Field(foreign_key="user.id", index=True)
+    created_at: dt.datetime = Field(default_factory=lambda: dt.datetime.now(dt.UTC), sa_type=DateTime(timezone=True))
+    accepted_at: dt.datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint("requester_id", "addressee_id"),
+        CheckConstraint("requester_id != addressee_id", name="ck_friendship_distinct"),
+    )
+
+
+class OrganizationFollow(SQLModel, table=True):
+    """A user follows a theatre to see its upcoming performances."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    user_id: uuid.UUID = Field(foreign_key="user.id", index=True)
+    organization_id: uuid.UUID = Field(foreign_key="organization.id", index=True)
+    created_at: dt.datetime = Field(default_factory=lambda: dt.datetime.now(dt.UTC), sa_type=DateTime(timezone=True))
+
+    __table_args__ = (UniqueConstraint("user_id", "organization_id"),)
+
+
+class Outing(SQLModel, table=True):
+    """A planned theatre visit with invited friends."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    organizer_id: uuid.UUID = Field(foreign_key="user.id", index=True)
+    production_id: uuid.UUID = Field(foreign_key="production.id", index=True)
+    date: str | None = None  # local ISO date or date-time, like Production.performance_dates
+    note: str | None = None
+    created_at: dt.datetime = Field(default_factory=lambda: dt.datetime.now(dt.UTC), sa_type=DateTime(timezone=True))
+
+
+class OutingGuest(SQLModel, table=True):
+    """One friend's answer to an outing invitation."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    outing_id: uuid.UUID = Field(foreign_key="outing.id", index=True)
+    user_id: uuid.UUID = Field(foreign_key="user.id", index=True)
+    status: str = "invited"
+
+    __table_args__ = (
+        UniqueConstraint("outing_id", "user_id"),
+        CheckConstraint("status IN ('invited', 'accepted', 'declined')", name="ck_outingguest_status"),
+    )
+
+
+class Achievement(SQLModel, table=True):
+    """Editor-defined milestone computed from a user's theatre visits; never stored per user."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    title: str = Field(sa_column_kwargs={"unique": True})
+    description: str | None = None
+    icon: str = "emoji_events"  # Material Symbols name
+    metric: str = "forms"  # forms | visits | theatres | cities
+    tags: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))  # tag codes
+    threshold: int = 1
+    position: int = 0
+    active: bool = True
+
+    __table_args__ = (
+        CheckConstraint("metric IN ('forms', 'visits', 'theatres', 'cities')", name="ck_achievement_metric"),
+        CheckConstraint("threshold >= 1", name="ck_achievement_threshold"),
+    )
 
 
 class LibraryEntry(SQLModel, table=True):
