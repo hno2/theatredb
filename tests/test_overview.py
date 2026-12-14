@@ -83,7 +83,19 @@ def test_maps_use_maptoolkit_with_persistent_attribution() -> None:
     component = app.get("bidi_component")[0].proto
     assert "https://styles.maptoolkit.org/light.json" in component.js_content
     assert "attributionControl: {compact: false}" in component.js_content
-    assert "https://docs.maptoolkit.org/images/maptoolkit-attribution.png" in component.html_content
+    assert "maptoolkit-attribution.png" not in component.html_content
+    assert "carto" not in component.js_content.lower()
+    assert "Array.isArray(point.color)" in component.js_content
+
+
+def test_location_map_reuses_maptoolkit_component() -> None:
+    app = AppTest.from_string(
+        "from frontend.views.catalog_map import location_map\n"
+        "location_map([{'name': 'Existing', 'lat': 48.2, 'lon': 16.4, 'color': '#1d5c4a'}])"
+    ).run()
+    component = app.get("bidi_component")[0].proto
+    assert not app.exception
+    assert "https://styles.maptoolkit.org/light.json" in component.js_content
     assert "carto" not in component.js_content.lower()
 
 

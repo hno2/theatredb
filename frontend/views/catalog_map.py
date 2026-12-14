@@ -35,14 +35,9 @@ def _update_bbox(key: str) -> None:
 
 _MAP = components.component(
     "catalog_theatre_map",
-    html="""<div class="map" role="region" aria-label="Theater auf der Karte">
-        <a class="logo" href="https://www.maptoolkit.org/" target="_blank" rel="noopener noreferrer">
-            <img src="https://docs.maptoolkit.org/images/maptoolkit-attribution.png" alt="Maptoolkit">
-        </a>
-    </div><p class="error" role="alert"></p>""",
+    html="""<div class="map" role="region" aria-label="Theater auf der Karte"></div>
+        <p class="error" role="alert"></p>""",
     css=""".map { height: 380px; width: 100%; }
-        .logo { position: absolute; top: 0; left: 0; z-index: 2; background: white; }
-        .logo img { display: block; height: 24px; width: auto; }
         .error:empty { display: none; }""",
     js="""
 const instances = new WeakMap()
@@ -96,7 +91,9 @@ export default function ({parentElement, data, setStateValue}) {
                 geometry: {type: "Point", coordinates: [point.lon, point.lat]},
                 properties: {
                     name: point.name, city: point.city || "",
-                    color: point.color ? `rgba(${point.color[0]},${point.color[1]},${point.color[2]},${point.color[3] / 255})` : "#1d5c4a",
+                color: Array.isArray(point.color)
+                    ? `rgba(${point.color[0]},${point.color[1]},${point.color[2]},${point.color[3] / 255})`
+                    : (point.color || "#1d5c4a"),
                     radius: point.radius || 6
                 }
             }))
@@ -246,3 +243,22 @@ def theatre_map(
         on_selected_change=(lambda: None) if selectable else None,
     )
     return result.get("selected") if selectable else None
+
+
+def location_map(
+    points: list[dict],
+    *,
+    key: str = "location_map",
+    height: int = 380,
+    zoom: int | None = None,
+    label: str | None = None,
+) -> None:
+    """Render a location comparison with the shared Maptoolkit map component."""
+    theatre_map(
+        points,
+        key=key,
+        height=height,
+        zoom=zoom,
+        selectable=False,
+        label=label,
+    )
