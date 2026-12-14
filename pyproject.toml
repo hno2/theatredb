@@ -38,6 +38,7 @@ dev = [
     "types-jsonschema>=4.26.0.20261006",
     "types-tqdm>=4.70.0.20261106",
     "watchfiles>=1.1",
+    "pytest-xdist>=3.9.0",
 ]
 ingest=[
 	"babel>=2.17",
@@ -125,4 +126,8 @@ project-includes = [
 
 [tool.pytest.ini_options]
 # Async tests use asyncio.run, not AnyIO's pytest plugin.
-addopts = ["-p", "no:anyio"]
+addopts = [
+    "-p", "no:anyio",
+    "-n", "auto",
+    "--dist=worksteal"
+]
