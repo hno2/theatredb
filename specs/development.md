@@ -53,6 +53,9 @@ uv run python -m backend.db migrate
 
 Back up before migrations. In Docker, run database commands with
 `docker compose run --rm app python -m backend.db ...`.
+Migration 0033 interprets existing naive merge-undo timestamps as UTC. If
+database sessions previously used another timezone, review those values before
+upgrading; the original timezone was not stored.
 
 ## Sign-in and development access
 
@@ -176,9 +179,9 @@ uv run --all-groups python -m backend.db migrate
 uv run --all-groups pytest
 ```
 
-The test user must be allowed to create and drop databases. Migration and
-queue tests create and remove their own databases; search tests use the
-configured database inside rolled-back transactions. Never point tests at a
+The test user must be allowed to create and drop databases. Migration, queue,
+and search tests create and remove their own databases; search tests use
+rolled-back transactions. Never point tests at a
 production database. Stop and remove the disposable instance afterward.
 
 For responsive UI checks, use viewport widths of 390, 640, 768 and 1280 pixels.

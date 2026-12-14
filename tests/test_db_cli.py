@@ -1,3 +1,4 @@
+import datetime as dt
 import os
 import uuid
 from collections.abc import Iterator
@@ -173,6 +174,35 @@ def test_migrations_match_models(postgres) -> None:
     user_management.init_db()
     _assert_at_head_without_drift(postgres)
     assert db.main(["status"]) == 0
+
+
+def test_merge_undo_timestamps_migration_preserves_utc(postgres) -> None:
+    with postgres.begin() as connection:
+        config = user_management.alembic_config(connection)
+        command.upgrade(config, "0032")
+        connection.execute(
+            text(
+                "INSERT INTO mergeundo (id, entity_type, target_id, entity_ids, case_ids, before, "
+                "after_revision, created_at, undone_at) VALUES "
+                "(gen_random_uuid(), 'PERSON', gen_random_uuid(), '[]', '[]', '{}', 'revision', "
+                "'2026-01-02 12:34:56', '2026-01-03 12:34:56'), "
+                "(gen_random_uuid(), 'PERSON', gen_random_uuid(), '[]', '[]', '{}', 'revision', "
+                "'2026-01-04 12:34:56', NULL)"
+            )
+        )
+        connection.execute(text("SET LOCAL TIME ZONE 'Europe/Berlin'"))
+        command.upgrade(config, "0033")
+        rows = connection.execute(text("SELECT created_at, undone_at FROM mergeundo ORDER BY created_at")).all()
+        assert rows == [
+            (dt.datetime(2026, 1, 2, 12, 34, 56, tzinfo=dt.UTC), dt.datetime(2026, 1, 3, 12, 34, 56, tzinfo=dt.UTC)),
+            (dt.datetime(2026, 1, 4, 12, 34, 56, tzinfo=dt.UTC), None),
+        ]
+        command.downgrade(config, "0032")
+        rows = connection.execute(text("SELECT created_at, undone_at FROM mergeundo ORDER BY created_at")).all()
+        assert rows == [
+            (dt.datetime(2026, 1, 2, 12, 34, 56), dt.datetime(2026, 1, 3, 12, 34, 56)),
+            (dt.datetime(2026, 1, 4, 12, 34, 56), None),
+        ]
 
 
 def test_search_migration_indexes_existing_and_updated_names(postgres) -> None:

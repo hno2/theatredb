@@ -65,15 +65,12 @@ def search_db(request, monkeypatch):
         first = Production(name="Hamlet", organization_id=theatre.id)
         second = Production(name="Hamlet", organization_id=other.id)
         third = Production(name="100%_Real", organization_id=theatre.id)
+        session.add_all([theatre, other, work, author])
+        session.flush()
+        session.add_all([first, second, third])
+        session.flush()
         session.add_all(
             [
-                theatre,
-                other,
-                work,
-                author,
-                first,
-                second,
-                third,
                 ProductionText(production_id=first.id, text_id=work.id),
                 ProductionMembership(production_id=first.id, person_id=author.id),
                 TextTitle(text_id=work.id, title="Prinz von Dänemark"),
@@ -151,10 +148,10 @@ def test_manual_search_order_aliases_filters_and_literal_wildcards(search_db):
     session, _, _, _, _, _, _ = search_db
     names = [Person(name=name) for name in ("Brecht", "Brecht Junior", "Albrecht", "Brcht", "100%_Real", "100xxReal")]
     works = [Text(title="Unrelated"), Text(title="Other")]
+    session.add_all([*names, *works])
+    session.flush()
     session.add_all(
         [
-            *names,
-            *works,
             TextTitle(text_id=works[0].id, title="Müller"),
             TextTitle(text_id=works[0].id, title="Kaleidoskop"),
         ]
