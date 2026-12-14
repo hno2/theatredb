@@ -164,13 +164,20 @@ class LibraryVisit(SQLModel, table=True):
 
 
 class Playlist(SQLModel, table=True):
-    """A named private list such as "Must see"."""
+    """An owner-managed list or a protected, automatically populated profile list."""
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     user_id: uuid.UUID = Field(foreign_key="user.id", index=True)
     name: str
+    system_kind: str | None = None
+    show_on_profile: bool = False
 
-    __table_args__ = (UniqueConstraint("user_id", "name"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "name"),
+        UniqueConstraint("user_id", "system_kind", name="uq_playlist_user_system_kind"),
+        CheckConstraint("system_kind IS NULL OR system_kind IN ('watched', 'rated')", name="ck_playlist_system_kind"),
+        CheckConstraint("system_kind IS NULL OR show_on_profile", name="ck_playlist_system_public"),
+    )
 
 
 class PlaylistItem(SQLModel, table=True):

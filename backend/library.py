@@ -35,6 +35,7 @@ from backend.texts import work_family
 TARGETS: dict[str, type[Text | Production]] = {"text": Text, "production": Production}
 RECENT_DAYS = 180
 REVIEW_LIMIT = 10_000
+AUTOMATIC_PLAYLISTS = {"watched": "Angeschaut", "rated": "Bewertet"}
 
 
 def find_or_create_user(session: Session, key: str, display_name: str | None, *, is_admin: bool = False) -> User:
@@ -129,6 +130,13 @@ def set_opinion(
             entry.rated_at = dt.datetime.now(dt.UTC) if rating is not None else None
         entry.rating, entry.review = rating, review
         _touch(session, entry)
+        if kind == "production" and (rating is not None or review):
+            _ensure_automatic_playlists(session, user_id)
+            watched = session.exec(
+                select(LibraryVisit.id).where(LibraryVisit.entry_id == entry.id, LibraryVisit.kind == "watched")
+            ).first()
+            if watched is None:
+                session.add(LibraryVisit(entry_id=entry.id, kind="watched"))
 
 
 def rating_summary(session: Session, kind: str, target_id: str | uuid.UUID) -> tuple[float, int] | None:
@@ -178,6 +186,8 @@ def add_visit(
     visit = LibraryVisit(entry_id=entry.id, kind=visit_kind, visited_on=day, date_precision=precision, venue=venue)
     session.add(visit)
     _touch(session, entry)
+    if kind == "production" and visit_kind == "watched":
+        _ensure_automatic_playlists(session, user_id)
     session.flush()
     return visit
 
@@ -244,6 +254,17 @@ def status(session: Session, user_id: uuid.UUID, kind: str, target_id: uuid.UUID
         if entry
         else set()
     )
+    if kind == "production" and entry:
+        automatic = []
+        if any(visit.kind == "watched" for visit in visits):
+            automatic.append("watched")
+        if entry.rating is not None:
+            automatic.append("rated")
+        lists.update(
+            session.exec(
+                select(Playlist.id).where(Playlist.user_id == user_id, col(Playlist.system_kind).in_(automatic))
+            ).all()
+        )
     return {
         "want": bool(entry and entry.want_to_see),
         "rating": entry.rating if entry else None,
@@ -260,11 +281,77 @@ def playlists(session: Session, user_id: uuid.UUID) -> list[Playlist]:
     return list(session.exec(select(Playlist).where(Playlist.user_id == user_id).order_by(col(Playlist.name))).all())
 
 
+def _ensure_automatic_playlists(session: Session, user_id: uuid.UUID) -> None:
+    session.exec(select(User.id).where(User.id == user_id).with_for_update()).one()
+    existing = {playlist.system_kind for playlist in playlists(session, user_id)}
+    for kind, name in AUTOMATIC_PLAYLISTS.items():
+        if kind not in existing:
+            session.add(Playlist(user_id=user_id, name=name, system_kind=kind, show_on_profile=True))
+    session.flush()
+
+
+def _playlist_memberships(session: Session, user_id: uuid.UUID) -> dict[uuid.UUID, dict[uuid.UUID, int]]:
+    """Derive automatic membership from current data, including after visit deletion or catalogue merges."""
+    result: dict[uuid.UUID, dict[uuid.UUID, int]] = {}
+    for item in session.exec(select(PlaylistItem).join(Playlist).where(Playlist.user_id == user_id)).all():
+        result.setdefault(item.entry_id, {})[item.playlist_id] = item.position
+    automatic = {playlist.system_kind: playlist.id for playlist in playlists(session, user_id) if playlist.system_kind}
+    watched = (
+        select(LibraryVisit.id).where(LibraryVisit.entry_id == LibraryEntry.id, LibraryVisit.kind == "watched").exists()
+    )
+    rows = session.exec(
+        select(LibraryEntry.id, LibraryEntry.rating, watched)
+        .where(LibraryEntry.user_id == user_id, col(LibraryEntry.production_id).is_not(None))
+        .order_by(col(LibraryEntry.updated_at).desc(), col(LibraryEntry.id))
+    ).all()
+    for position, (entry_id, rating, has_watched) in enumerate(rows):
+        for kind, included in (("watched", has_watched), ("rated", rating is not None)):
+            if included and kind in automatic:
+                result.setdefault(entry_id, {})[automatic[kind]] = position
+    return result
+
+
+def public_playlists(session: Session, user_id: uuid.UUID) -> list[dict[str, Any]]:
+    """Public titles and catalogue links only; never load review text or visit details."""
+    memberships = _playlist_memberships(session, user_id)
+    entries = session.exec(
+        select(
+            LibraryEntry.id,
+            LibraryEntry.text_id,
+            LibraryEntry.production_id,
+            func.coalesce(Text.title, Production.name),
+        )
+        .outerjoin(Text, col(Text.id) == LibraryEntry.text_id)
+        .outerjoin(Production, col(Production.id) == LibraryEntry.production_id)
+        .where(LibraryEntry.user_id == user_id)
+    ).all()
+    return [
+        {
+            "name": playlist.name,
+            "items": [
+                {
+                    "kind": "text" if text_id else "production",
+                    "target_id": text_id or production_id,
+                    "title": title,
+                }
+                for entry_id, text_id, production_id, title in sorted(
+                    entries, key=lambda row: (memberships.get(row[0], {}).get(playlist.id, 0), str(row[0]))
+                )
+                if playlist.id in memberships.get(entry_id, {})
+            ],
+        }
+        for playlist in playlists(session, user_id)
+        if playlist.show_on_profile
+    ]
+
+
 def create_playlist(session: Session, user_id: uuid.UUID, name: str) -> Playlist:
     """Create a list, or return the existing one with that name."""
     name = " ".join(name.split())
     if not 1 <= len(name) <= 100:
         raise ValueError("Listenname braucht 1 bis 100 Zeichen.")
+    if name.casefold() in {value.casefold() for value in AUTOMATIC_PLAYLISTS.values()}:
+        raise ValueError("Dieser Name ist für eine automatische Liste reserviert.")
     existing = session.exec(select(Playlist).where(Playlist.user_id == user_id, Playlist.name == name)).first()
     if existing:
         return existing
@@ -278,7 +365,16 @@ def _own_playlist(session: Session, user_id: uuid.UUID, playlist_id: uuid.UUID) 
     playlist = session.get(Playlist, playlist_id)
     if playlist is None or playlist.user_id != user_id:
         raise ValueError("Liste nicht gefunden.")
+    if playlist.system_kind:
+        raise ValueError("Automatische Listen können nicht bearbeitet werden.")
     return playlist
+
+
+def set_playlist_public(session: Session, user_id: uuid.UUID, playlist_id: uuid.UUID, visible: bool) -> None:
+    """Only the owner can publish or unpublish a custom list."""
+    playlist = _own_playlist(session, user_id, playlist_id)
+    playlist.show_on_profile = visible
+    session.add(playlist)
 
 
 def add_to_playlist(
@@ -318,6 +414,8 @@ def rename_playlist(session: Session, user_id: uuid.UUID, playlist_id: uuid.UUID
     name = " ".join(name.split())
     if not 1 <= len(name) <= 100:
         raise ValueError("Listenname braucht 1 bis 100 Zeichen.")
+    if name.casefold() in {value.casefold() for value in AUTOMATIC_PLAYLISTS.values()}:
+        raise ValueError("Dieser Name ist für eine automatische Liste reserviert.")
     if session.exec(
         select(Playlist.id).where(Playlist.user_id == user_id, Playlist.name == name, Playlist.id != playlist_id)
     ).first():
@@ -397,9 +495,7 @@ def collection(session: Session, user_id: uuid.UUID) -> list[dict[str, Any]]:
     visits: dict[uuid.UUID, list[LibraryVisit]] = {}
     for visit in session.exec(select(LibraryVisit).where(col(LibraryVisit.entry_id).in_(ids))).all():
         visits.setdefault(visit.entry_id, []).append(visit)
-    lists: dict[uuid.UUID, dict[uuid.UUID, int]] = {}
-    for item in session.exec(select(PlaylistItem).where(col(PlaylistItem.entry_id).in_(ids))).all():
-        lists.setdefault(item.entry_id, {})[item.playlist_id] = item.position
+    lists = _playlist_memberships(session, user_id)
     return [
         {
             "entry_id": entry.id,

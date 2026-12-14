@@ -34,7 +34,8 @@ with account:
                 value=account_row.handle or "" if account_row else "",
                 max_chars=31,
                 placeholder="z. B. theaterfan",
-                help="Ein Nutzername macht dein Profil mit Bild, Beschreibung und erreichten Erfolgen öffentlich. "
+                help="Ein Nutzername macht dein Profil mit Bild, Beschreibung, erreichten Erfolgen und "
+                "den Listen „Angeschaut“, „Bewertet“ sowie freigegebenen eigenen Listen öffentlich. "
                 "Leer lassen, um das öffentliche Profil zu deaktivieren.",
             )
             display_name = st.text_input(
@@ -73,6 +74,11 @@ with account:
             "Dein Tagebuch und Rezensionen bleiben privat. Sterne werden anonym ab vier Bewertungen zusammengefasst."
             if not (account_row and account_row.share_with_friends)
             else "Bestätigte Freunde sehen deine Besuche, Sterne, Merkliste und Erfolge. Rezensionen bleiben privat."
+        )
+        st.caption(
+            "„Angeschaut“ und „Bewertet“ sind automatisch im öffentlichen Profil sichtbar. "
+            "Eigene Listen kannst du unter Meine Sammlung → Listen einzeln für dein Profil freigeben. "
+            "Rezensionen und Besuchsdaten werden dabei nicht veröffentlicht."
         )
         if account_row and account_row.handle:
             st.link_button(

@@ -2,6 +2,8 @@
 
 import datetime as dt
 import uuid
+from collections.abc import Callable
+from functools import partial
 from html import escape
 from urllib.parse import urlencode
 
@@ -25,6 +27,7 @@ from frontend.views.personal import (
     _visit_form,
     render_collection_actions,
     render_rating,
+    render_rating_summary,
     save,
     visit_edit,
     visit_feedback,
@@ -62,7 +65,7 @@ with get_session() as session:
         ]
 
 
-def card(entry: dict, key: str, owner: Principal) -> None:
+def card(entry: dict, key: str, owner: Principal, *, list_actions: Callable[[], None] | None = None) -> None:
     """Use catalogue card styling, with collection-local controls and text links."""
     title = (
         production_card_heading(entry["title"], str(entry["target_id"]))
@@ -72,23 +75,63 @@ def card(entry: dict, key: str, owner: Principal) -> None:
         + "</h4></div>"
     )
     where = theatre_label(entry["theatre"] or "", entry["city"])
-    content = f'<article class="production-card">{title}<p class="production-card-meta">{escape(where)}</p></article>'
+    metadata = " · ".join(filter(None, ("Text" if entry["kind"] == "text" else "Produktion", where)))
+    content = (
+        f'<article class="production-card">{title}<p class="production-card-meta">{escape(metadata)}</p></article>'
+    )
 
     def actions() -> None:
-        kind_label = "Text" if entry["kind"] == "text" else "Produktion"
-        if entry["rating"]:
-            st.caption(kind_label)
+        with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+            render_rating_summary(entry["kind"], entry["target_id"])
+            if entry["rating"]:
+                render_rating(entry["rating"])
         if entry["review"]:
             st.text(entry["review"])
-        with st.container(horizontal=True, vertical_alignment="center", wrap=False, gap=4, key=f"card-footer-{key}"):
-            with st.container(width="stretch"):
-                if entry["rating"]:
-                    render_rating(entry["rating"])
-                else:
-                    st.caption(kind_label)
-            render_collection_actions(owner, entry, key)
+        with st.container(horizontal=True, vertical_alignment="center"):
+            if list_actions:
+                list_actions()
+            with st.container(horizontal=True, horizontal_alignment="right"):
+                render_collection_actions(owner, entry, key)
 
     render_production_card_content(key, content, entry["card_tags"], actions=actions)
+
+
+def _list_item_actions(owner: Principal, playlist_id: uuid.UUID, entry_id: uuid.UUID, index: int, count: int) -> None:
+    with st.container(
+        horizontal=True,
+        vertical_alignment="center",
+        width="content",
+        gap=2,
+        key=f"list-controls-{playlist_id}-{entry_id}",
+    ):
+        st.html('<style>[class*="st-key-list-controls-"] button { height: 24px; min-height: 24px; }</style>')
+        for direction, label, icon in (
+            (-1, "Nach oben", ":material/arrow_upward:"),
+            (1, "Nach unten", ":material/arrow_downward:"),
+        ):
+            st.button(
+                "",
+                icon=icon,
+                help=label,
+                type="tertiary",
+                width=24,
+                key=f"move_{playlist_id}_{entry_id}_{direction}",
+                disabled=(index == 0 if direction == -1 else index == count - 1),
+                on_click=save,
+                args=(library.move_playlist_item, owner.id, playlist_id, entry_id, direction),
+                kwargs={"done": "Reihenfolge gespeichert"},
+            )
+        st.button(
+            "",
+            icon=":material/delete:",
+            help="Aus dieser Liste entfernen",
+            type="tertiary",
+            width=24,
+            key=f"rm_{playlist_id}_{entry_id}",
+            on_click=save,
+            args=(library.remove_from_playlist, owner.id, playlist_id, entry_id),
+            kwargs={"done": "Entfernt"},
+        )
 
 
 def search_label(row: dict, kind: str) -> str:
@@ -417,45 +460,61 @@ if list_tab.open:
         for playlist in lists:
             items = [entry for entry in entries if playlist.id in entry["playlists"]]
             with st.expander(f"{playlist.name} ({len(items)})", icon=":material/list:"):
-                new_name = st.text_input("Listenname", value=playlist.name, max_chars=100, key=f"rename_{playlist.id}")
-                st.button(
-                    "Umbenennen",
-                    key=f"rename_save_{playlist.id}",
-                    on_click=save,
-                    args=(library.rename_playlist, user.id, playlist.id, new_name),
-                    kwargs={"done": "Liste umbenannt"},
-                )
+                if playlist.system_kind:
+                    st.caption("Automatische Liste · öffentlich im Profil · nicht bearbeitbar")
+                else:
+                    new_name = st.text_input(
+                        "Listenname", value=playlist.name, max_chars=100, key=f"rename_{playlist.id}"
+                    )
+                    st.button(
+                        "Umbenennen",
+                        key=f"rename_save_{playlist.id}",
+                        on_click=save,
+                        args=(library.rename_playlist, user.id, playlist.id, new_name),
+                        kwargs={"done": "Liste umbenannt"},
+                    )
+                    visibility_key = f"public_list_{playlist.id}"
+                    st.toggle(
+                        "Im öffentlichen Profil anzeigen",
+                        value=playlist.show_on_profile,
+                        key=visibility_key,
+                        help="Veröffentlicht Titel und Kataloglinks, keine Rezensionen oder Besuchsdaten. "
+                        "Das Profil ist erst mit einem öffentlichen Nutzernamen erreichbar.",
+                        on_change=lambda playlist_id=playlist.id, key=visibility_key: save(
+                            library.set_playlist_public,
+                            user.id,
+                            playlist_id,
+                            st.session_state[key],
+                            done="Sichtbarkeit gespeichert",
+                        ),
+                    )
                 if not items:
-                    st.caption("Bei einem Eintrag in Merkliste oder Tagebuch „Liste“ wählen, um ihn hinzuzufügen.")
+                    st.caption(
+                        "Noch keine Einträge."
+                        if playlist.system_kind
+                        else "Bei einem Eintrag in Merkliste oder Tagebuch „Liste“ wählen, um ihn hinzuzufügen."
+                    )
                 for index, entry in enumerate(
                     sorted(items, key=lambda e: (e["playlists"][playlist.id], str(e["entry_id"])))
                 ):
-                    card(entry, f"list-{playlist.id}-{entry['entry_id']}", user)
-                    with st.container(horizontal=True):
-                        for direction, label in ((-1, "Nach oben"), (1, "Nach unten")):
-                            st.button(
-                                label,
-                                key=f"move_{playlist.id}_{entry['entry_id']}_{direction}",
-                                disabled=(index == 0 if direction == -1 else index == len(items) - 1),
-                                on_click=save,
-                                args=(library.move_playlist_item, user.id, playlist.id, entry["entry_id"], direction),
-                                kwargs={"done": "Reihenfolge gespeichert"},
-                            )
-                    st.button(
-                        "Entfernen",
-                        icon=":material/remove:",
-                        key=f"rm_{playlist.id}_{entry['entry_id']}",
-                        on_click=save,
-                        args=(library.remove_from_playlist, user.id, playlist.id, entry["entry_id"]),
-                        kwargs={"done": "Entfernt"},
+                    card(
+                        entry,
+                        f"list-{playlist.id}-{entry['entry_id']}",
+                        user,
+                        list_actions=(
+                            None
+                            if playlist.system_kind
+                            else partial(_list_item_actions, user, playlist.id, entry["entry_id"], index, len(items))
+                        ),
                     )
-                with st.popover("Liste löschen", icon=":material/delete:"):
-                    st.caption("Nur die Liste verschwindet; Merkliste, Tagebuch und Bewertungen bleiben.")
-                    st.button(
-                        "Endgültig löschen",
-                        type="primary",
-                        key=f"del_list_{playlist.id}",
-                        on_click=save,
-                        args=(library.delete_playlist, user.id, playlist.id),
-                        kwargs={"done": "Liste gelöscht"},
-                    )
+                if not playlist.system_kind:
+                    with st.popover("Liste löschen", icon=":material/delete:"):
+                        st.caption("Nur die Liste verschwindet; Merkliste, Tagebuch und Bewertungen bleiben.")
+                        st.button(
+                            "Endgültig löschen",
+                            type="primary",
+                            key=f"del_list_{playlist.id}",
+                            on_click=save,
+                            args=(library.delete_playlist, user.id, playlist.id),
+                            kwargs={"done": "Liste gelöscht"},
+                        )

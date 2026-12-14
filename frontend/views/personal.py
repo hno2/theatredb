@@ -13,7 +13,7 @@ import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
-from backend import library
+from backend import library, social
 from backend.models import LibraryVisit
 from backend.user_management import get_session
 from frontend.auth import Principal, login_button, principal
@@ -49,13 +49,28 @@ def render_rating(rating: float, *, label: str = "Deine Bewertung", count: int |
             '<span style="position:absolute;inset:0;background:currentColor;'
             f'mask:url(&quot;data:image/svg+xml,{filled}&quot;) center / contain no-repeat;"></span></span>'
         )
-    text = f"{label}: {rating:g}/5" + (f" · {count} Bewertungen" if count is not None else "")
+    text = f"{label}: {rating:g} von 5 Sternen" + (f" · {count} Bewertungen" if count is not None else "")
+    prefix = "Ø" if count is not None else ("Du" if label == "Deine Bewertung" else label)
+    value = f"{rating:g}".replace(".", ",")
+    total = f'<span class="rating-count" style="opacity:.7">#{count}</span>' if count is not None else ""
     st.html(
-        f'<span role="img" aria-label="{escape(text)}" '
-        'style="display:flex;align-items:center;gap:.25rem;font-size:.875rem;line-height:1;white-space:nowrap;">'
-        f'<span style="display:flex;">{"".join(stars)}</span><span>{escape(text)}</span></span>',
+        f'<span class="rating-summary" role="img" aria-label="{escape(text)}" title="{escape(text)}" '
+        f'data-average="{str(count is not None).lower()}" '
+        'style="display:inline-flex;max-width:100%;color:var(--st-text-color);opacity:.75;'
+        'font-size:.875rem;line-height:1.4;">'
+        '<span aria-hidden="true" style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;min-width:0;">'
+        f'<span style="overflow-wrap:anywhere;">{escape(prefix)} <span class="rating-value">{value}</span></span>'
+        f'<span style="display:flex;">{"".join(stars)}</span>{total}</span></span>',
         width="content",
     )
+
+
+def render_rating_summary(kind: str, target_id: str | uuid.UUID) -> None:
+    """Keep the public aggregate in the card or detail metadata, not inside personal controls."""
+    with get_session() as session:
+        summary = library.rating_summary(session, kind, target_id)
+    if summary:
+        render_rating(summary[0], label="Durchschnitt", count=summary[1])
 
 
 def save(action: Callable, *args: object, done: str, on_success: Callable[[], None] | None = None) -> None:
@@ -258,6 +273,12 @@ def _opinion_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict,
     if not st.session_state.get(f"{key}_review_failed"):
         st.session_state[f"{key}_review"] = state["review"] or ""
 
+    star = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='{_STAR_PATH}'/></svg>", safe="")
+    st.html(
+        f'<style>.st-key-{key}_stars [data-testid="stFeedbackButtonActive"] span:has(> img) '
+        f'{{ background: currentColor; opacity: .75; mask: url("data:image/svg+xml,{star}") center / contain no-repeat; }}'
+        f'.st-key-{key}_stars [data-testid="stFeedbackButtonActive"] img {{ visibility: hidden; }}</style>'
+    )
     st.markdown("**Deine Bewertung**")
     st.feedback(
         "stars",
@@ -288,12 +309,20 @@ def _opinion_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict,
             kwargs={"done": "Bewertung gelöscht"},
         )
     st.caption("Rezension privat · Sterne anonym im Durchschnitt ab vier Bewertungen. Automatisch gespeichert.")
+    if kind == "production":
+        st.caption(
+            "Eine Rezension oder Bewertung markiert diese Produktion als gesehen. "
+            "Die Listen „Angeschaut“ und „Bewertet“ zeigen Titel öffentlich in deinem Profil, sobald du einen "
+            "öffentlichen Nutzernamen hast."
+        )
 
 
 def _playlist_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict, *, prefix: str = "") -> None:
     key = f"{prefix}list_{user.id}_{target_id}"
     with get_session() as session:
-        lists = {str(item.id): item.name for item in library.playlists(session, user.id)}
+        playlists = library.playlists(session, user.id)
+    lists = {str(item.id): item.name for item in playlists if not item.system_kind}
+    automatic = [item.name for item in playlists if item.system_kind and item.id in state["playlists"]]
 
     def add(session: Session, name: str) -> None:
         playlist_id = library.create_playlist(session, user.id, name).id
@@ -310,6 +339,8 @@ def _playlist_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict
         save(add, value, done="Zur Liste hinzugefügt", on_success=clear)
 
     st.markdown("**In Listen sammeln**")
+    if automatic:
+        st.caption("Automatisch in: " + ", ".join(automatic) + " · nicht bearbeitbar")
     selected = [lists[str(playlist_id)] for playlist_id in state["playlists"] if str(playlist_id) in lists]
     if selected:
         st.caption("Bereits in: " + ", ".join(sorted(selected)))
@@ -338,11 +369,7 @@ def render_collection_actions(user: Principal, entry: dict, key: str) -> None:
 
 
 def render_card_actions(production_id: str | uuid.UUID) -> None:
-    """Public rating average and signed-in Gesehen / Merken / Bewerten / Liste controls."""
-    with get_session() as session:
-        summary = library.rating_summary(session, "production", production_id)
-    if summary:
-        render_rating(summary[0], label="Durchschnitt", count=summary[1])
+    """Signed-in Gesehen / Merken / Bewerten / Liste controls."""
     user = principal()
     if user is None:
         return
@@ -406,8 +433,9 @@ def _render_card_actions(user: Principal, kind: str, target_id: uuid.UUID, state
                 styles.append(f"{selector} {{ color: #1d5c4a; }}")
                 continue
             svg = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>{shape}</svg>", safe="")
+            color = "var(--st-text-color)" if action == "rating" else "var(--st-green-color, #1d5c4a)"
             styles.append(
-                f"{selector} {{ color: var(--st-green-color, #1d5c4a); font-size: 0; }}"
+                f"{selector} {{ color: {color}; font-size: 0; }}"
                 f'{selector}::after {{ content: ""; position: absolute; inset: 0; '
                 "width: 1rem; height: 1rem; background: currentColor; "
                 f'mask: url("data:image/svg+xml,{svg}") center / contain no-repeat; }}'
@@ -459,10 +487,15 @@ def render_actions(kind: str, target_id: str | uuid.UUID, productions: dict[str,
         st.info(f"Willkommen zurück. „{intent}“ ist unten verfügbar; bitte bestätige deine Eingabe dort.")
     if user:
         visit_feedback(user, key=f"detail_{kind}_{target_id}")
-    with get_session() as session:
-        summary = library.rating_summary(session, kind, target_id)
-    if summary:
-        render_rating(summary[0], label="Durchschnitt", count=summary[1])
+    render_rating_summary(kind, target_id)
+    if user and kind == "production":
+        with get_session() as session:
+            friends = social.friend_ratings(session, user.id, uuid.UUID(str(target_id)))
+        if friends:
+            with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+                st.caption("Freunde", width="content")
+                for name, rating in friends:
+                    render_rating(rating, label=name)
     row = st.columns(5 if kind == "text" else 4)
     if user is None:
         labels = [
@@ -517,13 +550,11 @@ def render_actions(kind: str, target_id: str | uuid.UUID, productions: dict[str,
         _visits(user, watches, "Gesehen")
         _visit_form(user, kind, target_id, "watched", productions or {})
     rating = state["rating"]
-    if rating:
-        render_rating(rating)
     with row[-2].popover(
-        "★" * rating if rating else "Bewerten",
+        f"Du: {rating} ★" if rating else "Bewerten",
         icon=None if rating else ":material/star_border:",
-        type="primary" if rating or state["review"] else "secondary",
-        help=f"{rating} von 5 Sternen" if rating else "Sterne und Rezension",
+        type="secondary",
+        help=f"Deine Bewertung: {rating} von 5 Sternen" if rating else "Sterne und Rezension",
         width="stretch",
     ):
         _opinion_form(user, kind, target_id, state)

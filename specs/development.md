@@ -133,6 +133,9 @@ localhost is not a tunnel to a remote database.
 If `THEATERDB_DATABASE_URL` is also set, it must select the same database.
 If a disposable database has the removed development-only revision `0033`,
 recreate it before running migrations.
+The profile, diary-precision and automatic-list changes are consolidated in
+`0034`. Recreate disposable development databases using the superseded PR
+revisions `13c27ab44b17` or `5fc44f312da4` before migrating.
 
 ## Private language suggestions
 

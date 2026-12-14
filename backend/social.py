@@ -1,8 +1,8 @@
 """Profiles, friends, followed theatres, shared outings, achievements and the friends feed.
 
 Diaries are private by default: friends only see visits, individual stars and wishes of users who
-enabled `share_with_friends`. A chosen handle publishes the profile and earned achievements, never
-the diary or reviews. Feed and achievements are derived from the
+enabled `share_with_friends`. A chosen handle publishes the profile, earned achievements and public
+list titles, never diary details or reviews. Feed and achievements are derived from the
 diary on every read, so deleting a visit or turning sharing off takes effect immediately.
 Every function takes the authenticated user's ID and scopes writes to it. Callers commit.
 """
@@ -93,6 +93,8 @@ def update_profile(
 
 def public_profile(session: Session, handle: str) -> dict[str, Any] | None:
     """Only explicitly public profile fields; never return identity claims or diary rows."""
+    from backend.library import public_playlists  # ruff: ignore[import-outside-top-level]
+
     user = session.exec(select(User).where(User.handle == _normalize_handle(handle), col(User.is_active))).first()
     if user is None or not user.handle:
         return None
@@ -102,6 +104,7 @@ def public_profile(session: Session, handle: str) -> dict[str, Any] | None:
         "name": public_name(user),
         "bio": user.bio,
         "image_url": user.image_url,
+        "lists": public_playlists(session, user.id),
         "achievements": [
             {"title": row["achievement"].title, "description": row["achievement"].description}
             for row in earned
@@ -137,6 +140,24 @@ def _sharing_friends(session: Session, user_id: uuid.UUID) -> dict[uuid.UUID, Us
         select(User).where(col(User.id).in_(ids), col(User.share_with_friends), col(User.is_active))
     ).all()
     return {user.id: user for user in users}
+
+
+def friend_ratings(session: Session, user_id: uuid.UUID, production_id: uuid.UUID) -> list[tuple[str, int]]:
+    """Current production ratings of accepted, active friends who enabled sharing."""
+    sharing = _sharing_friends(session, user_id)
+    if not sharing:
+        return []
+    rows = session.exec(
+        select(LibraryEntry.user_id, LibraryEntry.rating).where(
+            LibraryEntry.production_id == production_id,
+            col(LibraryEntry.user_id).in_(sharing),
+            col(LibraryEntry.rating).is_not(None),
+        )
+    ).all()
+    return sorted(
+        [(public_name(sharing[friend_id]), rating) for friend_id, rating in rows if rating is not None],
+        key=lambda row: row[0].casefold(),
+    )
 
 
 def friends(session: Session, user_id: uuid.UUID) -> list[dict[str, Any]]:

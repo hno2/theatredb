@@ -9,6 +9,7 @@ from backend import social
 from backend.models import User
 from backend.user_management import get_session
 from frontend.auth import login_button, principal
+from frontend.views.helpers import entity_link
 from frontend.views.personal import save
 
 _PROFILE_IMAGE = components.component(
@@ -52,7 +53,7 @@ if profile["image_url"]:
 if profile["bio"]:
     st.text(profile["bio"])
 st.link_button("Profil teilen", f"nutzer?name={quote(profile['handle'])}", icon=":material/share:")
-st.caption("Zum Teilen den Link kopieren. Nur Profil und erreichte Erfolge sind öffentlich.")
+st.caption("Zum Teilen den Link kopieren. Profil, erreichte Erfolge und veröffentlichte Listen sind öffentlich.")
 user = principal()
 if user is None:
     st.info("Anmelden, um eine Freundschaft anzufragen.")
@@ -83,3 +84,12 @@ for achievement in profile["achievements"]:
         st.markdown(f":material/emoji_events: **{achievement['title']}**")
         if achievement["description"]:
             st.text(achievement["description"])
+st.subheader("Listen")
+if not profile["lists"]:
+    st.caption("Noch keine öffentlichen Listen.")
+for playlist in profile["lists"]:
+    with st.expander(f"{playlist['name']} ({len(playlist['items'])})", icon=":material/list:"):
+        if not playlist["items"]:
+            st.caption("Noch keine Einträge.")
+        for item in playlist["items"]:
+            entity_link(item["title"], item["kind"], str(item["target_id"]))

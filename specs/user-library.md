@@ -15,11 +15,33 @@ Anonymous users can browse but cannot save personal data.
 - **Ratings and reviews:** save one-to-five-star ratings and a private review
   for a text version or production. Active accounts' ratings contribute to an
   anonymous public average only at four or more ratings. Fractional stars and
-  the count are labelled **Durchschnitt**, separately from **Deine Bewertung**.
-  Clearing a rating preserves the review.
-- **Listen:** create and rename private named lists containing texts and
+  the count appear as **Ø** and **#** in detail metadata. Cards show the average
+  stars with its numeric average and count available on hover; screen readers
+  retain both values. Stars use the same muted text colour. Collection cards
+  distinguish **Du** from the average.
+  Production details show the owner's rating only in its edit control and name
+  accepted, active friends' ratings only when those friends enabled sharing.
+  The overall average includes non-friends and non-sharing accounts anonymously.
+  Reviewing or rating a production also marks it as watched, with an unknown
+  visit date unless a watch already exists. Editing an opinion never duplicates
+  an existing watch; clearing it does not undo watching. This also applies to
+  existing production opinions during migration. Text opinions remain separate
+  from reading/watching.
+  Clearing a rating preserves the review and removes the production from
+  **Bewertet**, but keeps it in **Angeschaut**.
+- **Listen:** create and rename private-by-default named lists containing texts and
   productions. Membership is indicated in the picker; keyboard-accessible
-  up/down buttons persist item order.
+  up/down icons in list-detail card footers persist item order. The adjacent
+  remove icon only removes list membership, not diary entries or ratings.
+  Owners can publish each custom list on their profile or make it private again.
+  **Angeschaut** and **Bewertet** are created automatically when a production is
+  watched, reviewed or rated. Their contents follow current watched visits and
+  ratings; they cannot be renamed, deleted, reordered, manually populated or
+  hidden. Deleting the last watch removes a production from **Angeschaut**.
+  Both are public when the owner has a public username. Only titles and catalogue
+  links are published, never review text, individual stars or visit details.
+  Migration preserves same-named custom lists privately under an “eigene Liste”
+  suffix rather than publishing their manually chosen contents.
 - **Meine Sammlung:** browse wishes, diary entries, ratings and lists.
 - **Sidebar username → Einstellungen** (or **Einstellungen** when signed out):
   language, catalogue focus and verified-theatre
@@ -27,7 +49,7 @@ Anonymous users can browse but cannot save personal data.
   within a session. Signed-in users can permanently delete their account and
   private collection after explicit confirmation.
 
-Reading, watching, wishing and rating are separate actions. Visiting a
+Reading and wishing remain separate from production opinions. Visiting a
 production can contribute to the viewed state of a related text, but does not
 mark that text as read or rate it.
 
@@ -56,6 +78,8 @@ and target IDs), visits (including precision and venue), lists and ordered items
 friendships, follows, organised outings and the owner's invitations. Empty
 lists are included. Provider identity keys, passwords, emails, catalogue
 snapshots and other users' private data are not included. Do not share this file.
+Automatic list membership is derived from the exported entries and visits;
+`list_items` stores manually managed memberships only.
 
 Account deletion removes the live account, wishes, visits, ratings, reviews,
 lists and list items in one transaction. Other users and catalogue records
@@ -72,7 +96,10 @@ stays the OIDC key; the public `handle` (`@name`) is separate and editable.
 Choosing a handle publishes the display name, optional HTTPS picture,
 short description and earned achievements at `/nutzer?name=<handle>`. Removing
 the handle disables that link; changing it changes the link. The profile has
-a friend-request button but never exposes diary entries, reviews or wishes.
+a friend-request button and shows the automatic watched/rated lists plus custom
+lists the owner explicitly published. List items expose catalogue titles and links,
+not diary details, reviews or wish flags. Publishing lists is independent of friend
+sharing; removing the username disables access to all public lists too.
 Pictures load directly in the browser without a referrer; their host receives
 the visitor's IP address.
 Friendships are mutual and need an exact handle, so there is no people search.

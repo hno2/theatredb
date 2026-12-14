@@ -41,7 +41,7 @@ from frontend.views.helpers import (
     theatre_label,
 )
 from frontend.views.mentions import render_description
-from frontend.views.personal import render_card_actions
+from frontend.views.personal import render_card_actions, render_rating_summary
 from frontend.views.settings import SHARED_FORMS
 from frontend.views.together import render_follow
 
@@ -67,6 +67,9 @@ _PRODUCTION_CARD_CSS = """
 .production-card-chevron { margin-left: auto; font-size: 1.75rem; line-height: 1; }
 .production-card p { margin: .5rem 0 0; }
 .production-card-meta { font-size: .9rem; opacity: .8; }
+[class*="st-key-production-card-"] .rating-summary[data-average="true"] :is(.rating-value, .rating-count) {
+    display: none;
+}
 .production-card-theatre a, .production-card details { position: relative; z-index: 2; }
 .production-card-theatre a { color: inherit; }
 .production-card details { margin-top: .75rem; }
@@ -400,20 +403,17 @@ def render_production_card_content(
             tags = [*(tags or []), next(tag for tag in card_tags if " ".join(tag.casefold().split()) in aliases)]
     with st.container(key=f"production-card-{production_id}"):
         marker = f'<span class="production-type-{kind}" hidden></span>' if kind else ""
+        st.html(_PRODUCTION_CARD_CSS + content + marker)
         if actions is not None:
-            st.html(_PRODUCTION_CARD_CSS + content + marker)
             if tags:
                 render_tags(tags)
             actions()
-        elif tags:
-            st.html(_PRODUCTION_CARD_CSS + content + marker)
-            with st.container(horizontal=True, vertical_alignment="center"):
-                badges = "".join(f"<span>{escape(tag)}</span>" for tag in dict.fromkeys(tags))
-                st.html(f'<div class="production-card-tags">{badges}</div>')
-                render_card_actions(production_id)
         else:
-            with st.container(horizontal=True, vertical_alignment="bottom", wrap=False):
-                st.html(_PRODUCTION_CARD_CSS + content + marker)
+            render_rating_summary("production", production_id)
+            with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
+                if tags:
+                    badges = "".join(f"<span>{escape(tag)}</span>" for tag in dict.fromkeys(tags))
+                    st.html(f'<div class="production-card-tags">{badges}</div>')
                 render_card_actions(production_id)
 
 

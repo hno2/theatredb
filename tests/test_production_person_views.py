@@ -562,11 +562,12 @@ def test_person_productions_search_filter_sort_and_keep_missing_dates_last(credi
 
 
 @pytest.mark.parametrize("tags", [None, ["Drama"]])
-def test_card_actions_share_last_row_with_content_or_tags(monkeypatch, tags) -> None:
+def test_card_ratings_follow_content_and_actions_share_tags_row(monkeypatch, tags) -> None:
     def actions(production_id: str) -> None:
         st.button("Action", key=production_id)
 
     monkeypatch.setattr(organization, "render_card_actions", actions)
+    monkeypatch.setattr(organization, "render_rating_summary", lambda *args: st.caption("Rating metadata"))
     app = AppTest.from_string("""
 import streamlit as st
 from frontend.views.organization import render_production_card_content
@@ -575,11 +576,13 @@ render_production_card_content("test", "<article>Content</article>", st.session_
     app.session_state.tags = tags
     app.run()
     assert not app.exception
-    row = app.main[0][1 if tags else 0]
+    assert "<article>Content</article>" in app.main[0][0].proto.body
+    assert app.caption[0].value == "Rating metadata"
+    row = app.main[0][2]
     assert row.proto.flex_container.direction == row.proto.flex_container.HORIZONTAL
     assert len(row.get("button")) == 1
     html = [element.proto.body for element in row.get("html")]
-    assert any(("<span>Drama</span>" if tags else "Content") in value for value in html)
+    assert any("<span>Drama</span>" in value for value in html) == bool(tags)
 
 
 def test_empty_person_profile(credits) -> None:

@@ -11,12 +11,12 @@ from alembic import command
 from alembic.config import CommandLine
 from alembic.script import ScriptDirectory
 from psycopg import sql
-from sqlalchemy import Engine, inspect, text
+from sqlalchemy import Engine, insert, inspect, text
 from sqlalchemy.pool import NullPool
 from sqlmodel import Session, col, create_engine, select
 
-from backend import db, social, user_management
-from backend.models import Person, User
+from backend import db, library, social, user_management
+from backend.models import LibraryEntry, LibraryVisit, Person, Playlist, Production, Text, User
 from backend.search_normalization import manual_search
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -90,26 +90,6 @@ def test_organization_name_migration_preserves_existing_organizations() -> None:
         )
         command.downgrade(config, "0030")
         assert connection.execute(text("SELECT name FROM organization")).scalar_one() == "Existing"
-
-
-def test_profile_visit_migration_preserves_existing_dates_and_unknowns() -> None:
-    with create_engine("sqlite://", poolclass=NullPool).begin() as connection:
-        connection.execute(text('CREATE TABLE "user" (id CHAR(32) PRIMARY KEY)'))
-        connection.execute(text("CREATE TABLE libraryentry (id CHAR(32) PRIMARY KEY)"))
-        connection.execute(text("CREATE TABLE libraryvisit (id CHAR(32) PRIMARY KEY, visited_on DATE)"))
-        connection.execute(text("INSERT INTO libraryvisit VALUES ('known', '2020-05-04'), ('unknown', NULL)"))
-        config = user_management.alembic_config(connection)
-        command.stamp(config, "0033")
-        command.upgrade(config, "head")
-        assert connection.execute(
-            text("SELECT id, visited_on, date_precision, venue FROM libraryvisit ORDER BY id")
-        ).all() == [("known", "2020-05-04", "day", None), ("unknown", None, None, None)]
-        assert {column["name"] for column in inspect(connection).get_columns("user")} == {"id", "bio", "image_url"}
-        command.downgrade(config, "0033")
-        assert (
-            connection.execute(text("SELECT visited_on FROM libraryvisit WHERE id = 'known'")).scalar_one()
-            == "2020-05-04"
-        )
 
 
 @pytest.fixture
@@ -187,13 +167,122 @@ def test_dev_seed_command_on_postgres(postgres, monkeypatch, capsys) -> None:
         dev = session.exec(select(User).where(User.username == "dev:local")).one()
         assert dev.is_admin
         assert len(social.friend_ids(session, dev.id)) == 3
-        assert len([event for event in social.feed(session, dev.id) if event["kind"] == "watched"]) == 6
+        assert len([event for event in social.feed(session, dev.id) if event["kind"] == "watched"]) == 12
 
 
 def test_migrations_match_models(postgres) -> None:
     user_management.init_db()
     _assert_at_head_without_drift(postgres)
     assert db.main(["status"]) == 0
+
+
+def test_social_migration_preserves_dates_and_backfills_protected_lists(postgres) -> None:
+    with postgres.begin() as connection:
+        config = user_management.alembic_config(connection)
+        command.upgrade(config, "0033")
+        owner_id = connection.execute(
+            insert(User).values(username="oidc:migration", handle="owner").returning(col(User.id))
+        ).scalar_one()
+        productions = [uuid.uuid4() for _ in range(4)]
+        connection.execute(
+            insert(Production),
+            [
+                Production(id=identifier, name=name).model_dump()
+                for identifier, name in zip(
+                    productions, ("Rated", "Reviewed", "Previously watched", "Blank"), strict=True
+                )
+            ],
+        )
+        text_id = connection.execute(
+            insert(Text).values(**Text(title="Text rating stays independent").model_dump()).returning(col(Text.id))
+        ).scalar_one()
+        entries = [uuid.uuid4() for _ in range(5)]
+        connection.execute(
+            insert(LibraryEntry),
+            [
+                {
+                    "id": entry_id,
+                    "user_id": owner_id,
+                    "production_id": production_id,
+                    "text_id": target_text,
+                    "rating": rating,
+                    "review": review,
+                    "want_to_see": False,
+                    "updated_at": dt.datetime(2020, 5, 1, tzinfo=dt.UTC),
+                }
+                for entry_id, production_id, target_text, rating, review in zip(
+                    entries,
+                    [*productions, None],
+                    [None] * 4 + [text_id],
+                    [4, None, 3, None, 5],
+                    [None, "PRIVATE REVIEW", None, " ", None],
+                    strict=True,
+                )
+            ],
+        )
+        connection.execute(
+            insert(LibraryVisit),
+            [
+                {
+                    "entry_id": entry_id,
+                    "kind": "watched",
+                    "visited_on": day,
+                    "id": uuid.uuid4(),
+                    "created_at": dt.datetime(2020, 5, 1, tzinfo=dt.UTC),
+                }
+                for entry_id, day in ((entries[2], dt.date(2020, 5, 1)), (entries[1], None))
+            ],
+        )
+        rated_entry, blank_entry, text_entry = entries[0], entries[3], entries[4]
+        custom_id = uuid.uuid4()
+        for name, identifier in (("Angeschaut", custom_id), ("Angeschaut (eigene Liste)", uuid.uuid4())):
+            connection.execute(
+                text("INSERT INTO playlist (id, user_id, name) VALUES (:id, :owner, :name)"),
+                {"id": identifier, "owner": owner_id, "name": name},
+            )
+        connection.execute(
+            text("INSERT INTO playlistitem (id, playlist_id, entry_id, position) VALUES (:id, :playlist, :entry, 0)"),
+            {"id": uuid.uuid4(), "playlist": custom_id, "entry": blank_entry},
+        )
+        command.upgrade(config, "head")
+        command.upgrade(config, "head")
+        with Session(bind=connection) as session:
+            visits = session.exec(select(LibraryVisit)).all()
+            assert len(visits) == 3
+            assert {visit.entry_id for visit in visits}.isdisjoint({blank_entry, text_entry})
+            assert len([visit for visit in visits if visit.visited_on is None]) == 2
+            [dated] = [visit for visit in visits if visit.visited_on]
+            assert (dated.visited_on, dated.date_precision, dated.venue) == (
+                dt.date(2020, 5, 1),
+                "day",
+                None,
+            )
+            assert all(visit.date_precision is None and visit.venue is None for visit in visits if not visit.visited_on)
+            account = session.get(User, owner_id)
+            assert account is not None and account.bio is None and account.image_url is None
+            automatic = {row.system_kind: row for row in library.playlists(session, owner_id) if row.system_kind}
+            assert set(automatic) == {"watched", "rated"} and all(row.show_on_profile for row in automatic.values())
+            kept = session.get(Playlist, custom_id)
+            assert kept is not None
+            assert kept.name == "Angeschaut (eigene Liste 2)" and not kept.show_on_profile and not kept.system_kind
+            assert session.exec(select(LibraryEntry.rated_at).where(LibraryEntry.id == rated_entry)).one() is None
+            profile = social.public_profile(session, "owner")
+            assert profile is not None
+            public = {row["name"]: row["items"] for row in profile["lists"]}
+            assert {item["title"] for item in public["Angeschaut"]} == {"Rated", "Reviewed", "Previously watched"}
+            assert {item["title"] for item in public["Bewertet"]} == {"Rated", "Previously watched"}
+            assert set(public) == {"Angeschaut", "Bewertet"}
+        command.check(config)
+        command.downgrade(config, "0033")
+        assert connection.execute(text("SELECT count(*) FROM libraryvisit")).scalar_one() == 3
+        assert connection.execute(
+            text("SELECT visited_on FROM libraryvisit WHERE visited_on IS NOT NULL")
+        ).scalar_one() == dt.date(2020, 5, 1)
+        assert connection.execute(text("SELECT count(*) FROM playlist")).scalar_one() == 2
+        assert connection.execute(text("SELECT playlist_id FROM playlistitem")).scalar_one() == custom_id
+        command.upgrade(config, "0034")
+        assert connection.execute(text("SELECT count(*) FROM libraryvisit")).scalar_one() == 3
+        command.check(config)
 
 
 def test_merge_undo_timestamps_migration_preserves_utc(postgres) -> None:

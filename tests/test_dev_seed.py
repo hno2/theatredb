@@ -29,13 +29,13 @@ def test_seed_creates_linked_catalogue_and_friends_without_overwriting_edits(ses
     assert len(session.exec(select(Text)).all()) == 3
     assert len(session.exec(select(Production)).all()) == 4
     assert len(session.exec(select(ProductionText)).all()) == 4
-    assert len(session.exec(select(LibraryVisit)).all()) == 6
+    assert len(session.exec(select(LibraryVisit)).all()) == 16
     friends = social.friend_ids(session, dev.id)
     assert len(friends) == 3
     for production in session.exec(select(Production)).all():
         assert library.rating_summary(session, "production", production.id) == (3.75, 4)
     assert all(session.get(User, friend).share_with_friends for friend in friends)
-    assert len([event for event in social.feed(session, dev.id) if event["kind"] == "watched"]) == 6
+    assert len([event for event in social.feed(session, dev.id) if event["kind"] == "watched"]) == 12
     today = dt.date.today()
     assert all(
         social.future_dates(production, today, today + dt.timedelta(days=60))
@@ -49,7 +49,7 @@ def test_seed_creates_linked_catalogue_and_friends_without_overwriting_edits(ses
     session.commit()
     assert session.get(Production, production.id).name == "Edited"
     assert session.get(User, dev.id).handle == "existing"
-    assert len(session.exec(select(LibraryVisit)).all()) == 6
+    assert len(session.exec(select(LibraryVisit)).all()) == 16
 
 
 def test_seed_refuses_partial_fixtures_and_handle_collisions(session):

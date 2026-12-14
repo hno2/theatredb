@@ -79,6 +79,10 @@ def test_public_profile_exposes_only_chosen_fields_and_earned_achievements(sessi
         "bio": "Theaterfan",
         "image_url": "https://example.org/avatar.png",
         "achievements": [{"title": "First visit", "description": None}],
+        "lists": [
+            {"name": name, "items": [{"kind": "production", "target_id": production, "title": "Hamlet"}]}
+            for name in ("Angeschaut", "Bewertet")
+        ],
     }
     assert "SECRET" not in str(profile) and "oidc:" not in str(profile)
     assert social.public_profile(session, "unknown") is None
@@ -88,6 +92,41 @@ def test_public_profile_exposes_only_chosen_fields_and_earned_achievements(sessi
     session.get(User, user).is_active = False
     session.flush()
     assert social.public_profile(session, "anna") is None
+
+
+def test_profile_lists_publish_only_selected_titles_and_follow_rating_changes(session):
+    owner = _user(session, "oidc:owner", "anna")
+    other = _user(session, "oidc:other", "other")
+    watched = _production(session, "Seen production")
+    private = _production(session, "PRIVATE TITLE")
+    foreign = _production(session, "OTHER USER TITLE")
+    library.set_opinion(session, owner, "production", watched, 2, "SECRET REVIEW")
+    custom = library.create_playlist(session, owner, "Favourites")
+    library.add_to_playlist(session, owner, custom.id, "production", private)
+    foreign_list = library.create_playlist(session, other, "Other list")
+    library.add_to_playlist(session, other, foreign_list.id, "production", foreign)
+    library.set_playlist_public(session, other, foreign_list.id, True)
+    session.commit()
+    initial = social.public_profile(session, "anna")
+    assert initial is not None
+    assert {row["name"] for row in initial["lists"]} == {"Angeschaut", "Bewertet"}
+    assert not any(value in str(initial) for value in ("SECRET REVIEW", "PRIVATE TITLE", "OTHER USER TITLE"))
+    library.set_playlist_public(session, owner, custom.id, True)
+    session.commit()
+    published = social.public_profile(session, "anna")
+    assert published is not None
+    [visible] = [row for row in published["lists"] if row["name"] == "Favourites"]
+    assert visible["items"] == [{"kind": "production", "target_id": private, "title": "PRIVATE TITLE"}]
+    assert all(set(item) == {"kind", "target_id", "title"} for row in published["lists"] for item in row["items"])
+    library.set_playlist_public(session, owner, custom.id, False)
+    library.set_opinion(session, owner, "production", watched, None, None)
+    session.commit()
+    cleared = social.public_profile(session, "anna")
+    assert cleared is not None
+    lists = {row["name"]: row["items"] for row in cleared["lists"]}
+    assert set(lists) == {"Angeschaut", "Bewertet"}
+    assert lists["Angeschaut"] and not lists["Bewertet"]
+    assert "OTHER USER TITLE" not in str(lists)
 
 
 @pytest.mark.parametrize("image", ["http://example.org/p.png", "javascript:alert(1)", "https://a:b@example.org/p.png"])
@@ -117,6 +156,37 @@ def test_reverse_request_accepts_and_feed_respects_sharing(session):
     assert "secret review" not in str(event)
 
 
+def test_production_friend_ratings_exclude_private_pending_inactive_and_nonfriends(session):
+    owner = _user(session, "oidc:owner", "anna")
+    friend = _user(session, "oidc:friend", "ben", share=True)
+    private = _user(session, "oidc:private", "private")
+    stranger = _user(session, "oidc:stranger", "stranger", share=True)
+    pending = _user(session, "oidc:pending", "pending", share=True)
+    inactive = _user(session, "oidc:inactive", "inactive", share=True)
+    for user, handle in ((friend, "ben"), (private, "private"), (inactive, "inactive")):
+        social.request_friend(session, user, "anna")
+        social.request_friend(session, owner, handle)
+    social.request_friend(session, owner, "pending")
+    production = _production(session)
+    other = _production(session, "Other production")
+    for user, rating in ((owner, 3), (friend, 4), (private, 5), (stranger, 2), (pending, 1), (inactive, 1)):
+        library.set_opinion(session, user, "production", production, rating, "SECRET REVIEW")
+    library.set_opinion(session, friend, "production", other, 5, None)
+    session.get(User, inactive).is_active = False
+    session.commit()
+
+    assert social.friend_ratings(session, owner, production) == [("@ben", 4)]
+    assert social.friend_ratings(session, owner, other) == [("@ben", 5)]
+    assert social.friend_ratings(session, stranger, production) == []
+    assert library.rating_summary(session, "production", production) == (3.0, 5)
+    session.get(User, friend).share_with_friends = False
+    session.flush()
+    assert social.friend_ratings(session, owner, production) == []
+    session.get(User, friend).share_with_friends = True
+    library.set_opinion(session, friend, "production", production, None, "Still private")
+    assert social.friend_ratings(session, owner, production) == []
+
+
 def test_spartenhopping_is_earned_on_the_visit_completing_all_forms(session):
     user = _user(session, "oidc:a", "anna")
     session.add(Achievement(title="Spartenhopping", metric="forms", tags=["form.oper", "form.tanz"], threshold=2))
@@ -128,7 +198,7 @@ def test_spartenhopping_is_earned_on_the_visit_completing_all_forms(session):
     assert (row["progress"], row["earned_on"]) == (2, dt.date(2026, 3, 5))
 
 
-def test_rating_only_activity_and_repeat_visits_do_not_duplicate_the_rating(session):
+def test_rating_marks_seen_and_repeat_visits_do_not_duplicate_the_rating(session):
     a = _user(session, "oidc:a", "anna")
     b = _user(session, "oidc:b", "ben", share=True)
     social.request_friend(session, a, "ben")
@@ -138,14 +208,14 @@ def test_rating_only_activity_and_repeat_visits_do_not_duplicate_the_rating(sess
     session.commit()
     today = dt.date.today()
     [event] = social.feed(session, a, today=today)
-    assert (event["kind"], event["rating"]) == ("rating", 4)
+    assert (event["kind"], event["rating"]) == ("watched", 4)
     assert "Never in the feed" not in str(event)
     for days in (1, 2):
         library.add_visit(session, b, "production", production, "watched", today - dt.timedelta(days=days))
     session.commit()
     events = social.feed(session, a, today=today)
-    assert len(events) == 2
-    assert [event["rating"] for event in events] == [4, None]
+    assert len(events) == 3
+    assert [event["rating"] for event in events] == [4, None, None]
     library.set_opinion(session, b, "production", production, None, "Keep private")
     session.commit()
     assert all(event["rating"] is None for event in social.feed(session, a, today=today))
