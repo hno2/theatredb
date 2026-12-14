@@ -3,7 +3,7 @@ import datetime as dt
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from backend import dev_seed, social, taxonomy
+from backend import dev_seed, library, social, taxonomy
 from backend.models import LibraryVisit, Organization, Production, ProductionText, Text, User
 
 
@@ -32,6 +32,8 @@ def test_seed_creates_linked_catalogue_and_friends_without_overwriting_edits(ses
     assert len(session.exec(select(LibraryVisit)).all()) == 6
     friends = social.friend_ids(session, dev.id)
     assert len(friends) == 3
+    for production in session.exec(select(Production)).all():
+        assert library.rating_summary(session, "production", production.id) == (3.75, 4)
     assert all(session.get(User, friend).share_with_friends for friend in friends)
     assert len([event for event in social.feed(session, dev.id) if event["kind"] == "watched"]) == 6
     today = dt.date.today()

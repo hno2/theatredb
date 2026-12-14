@@ -1,11 +1,14 @@
 import datetime as dt
 import importlib
+import json
+from urllib.parse import unquote
 
 import pytest
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 from streamlit.testing.v1 import AppTest
 
 from backend import library, user_management
+from backend.ingestion.staging import StagedProduction
 from backend.models import (
     LibraryEntry,
     LibraryVisit,
@@ -16,6 +19,7 @@ from backend.models import (
     ProductionText,
     Text,
     TextLineage,
+    User,
 )
 from frontend import auth, public_data
 from frontend.views import personal
@@ -91,6 +95,118 @@ def test_rating_out_of_range_is_rejected(session):
     session.commit()
     with pytest.raises(ValueError, match="Sternen"):
         library.set_opinion(session, _user(session), "text", text.id, 6, None)
+
+
+def test_rating_average_requires_four_accounts_and_excludes_inactive_accounts(session):
+    production = Production(name="Average")
+    session.add(production)
+    session.commit()
+    users = [_user(session, f"oidc:rating:{index}") for index in range(4)]
+    for user, rating in zip(users, [3, 4, 4, 5], strict=True):
+        library.set_opinion(session, user, "production", production.id, rating, "Never public")
+        if user != users[-1]:
+            assert library.rating_summary(session, "production", production.id) is None
+    assert library.rating_summary(session, "production", production.id) == (4.0, 4)
+    library.set_opinion(session, users[0], "production", production.id, 2, None)
+    assert library.rating_summary(session, "production", production.id) == (3.75, 4)
+    session.get(User, users[0]).is_active = False
+    session.flush()
+    assert library.rating_summary(session, "production", production.id) is None
+
+
+@pytest.mark.parametrize(("rating", "partial"), [(3.01, "1"), (3.5, "50"), (3.99, "99"), (4, "100")])
+def test_stars_preserve_continuous_fill_and_distinguish_average(rating, partial):
+    app = AppTest.from_string(
+        "from frontend.views.personal import render_rating\n"
+        f"render_rating({rating}, label='Durchschnitt', count=4)\nrender_rating(2)"
+    ).run()
+    assert not app.exception
+    average, own = [item.proto.body for item in app.get("html")]
+    assert f'data-fill="{partial}"' in average
+    assert f"offset='{partial}%'" in unquote(average)
+    assert "gradientUnits='objectBoundingBox'" in unquote(average)
+    assert "Durchschnitt:" in average and "4 Bewertungen" in average
+    assert "Deine Bewertung: 2/5" in own
+
+
+def test_partial_date_corrections_venue_snapshots_and_undo_are_owner_scoped(session):
+    owner, other = _user(session), _user(session, "oidc:other")
+    production = Production(name="Touring production", performance_venues={"2026-03-01": "Old venue"})
+    session.add(production)
+    session.commit()
+    first = library.add_visit(session, owner, "production", production.id, "watched", "2020", venue="Old venue")
+    second = library.add_visit(session, owner, "production", production.id, "watched", "2020-05")
+    library.set_opinion(session, owner, "production", production.id, 4, "Independent")
+    session.commit()
+    assert library.visit_date_label(first) == "2020"
+    assert library.visit_date_label(second) == "05.2020"
+    with pytest.raises(ValueError, match="nicht gefunden"):
+        library.update_visit(session, other, first.id, None, "Stolen")
+    library.update_visit(session, owner, second.id, "2020-05-03", "Small stage")
+    library.delete_visit(session, owner, second.id)
+    production.performance_venues = {"2026-03-01": "New venue"}
+    session.commit()
+    state = library.status(session, owner, "production", production.id)
+    assert [(visit.id, visit.venue, visit.date_precision) for visit in state["watches"]] == [
+        (first.id, "Old venue", "year")
+    ]
+    assert (state["rating"], state["review"]) == (4, "Independent")
+    with pytest.raises(ValueError, match="month"):
+        library.update_visit(session, owner, first.id, "2020-13", None)
+    assert first.visited_on == dt.date(2020, 1, 1)
+
+
+def test_rename_and_reorder_list_reject_foreign_owner_and_duplicate_names(session):
+    owner, other = _user(session), _user(session, "oidc:other")
+    texts = [Text(title=f"Text {index}") for index in range(3)]
+    session.add_all(texts)
+    session.commit()
+    playlist = library.create_playlist(session, owner, "First")
+    library.create_playlist(session, owner, "Taken")
+    for text in texts:
+        library.add_to_playlist(session, owner, playlist.id, "text", text.id)
+    with pytest.raises(ValueError, match="nicht gefunden"):
+        library.move_playlist_item(session, other, playlist.id, texts[0].id, 1)
+    with pytest.raises(ValueError, match="nicht gefunden"):
+        library.rename_playlist(session, other, playlist.id, "Stolen")
+    with pytest.raises(ValueError, match="vergeben"):
+        library.rename_playlist(session, owner, playlist.id, "Taken")
+    library.rename_playlist(session, owner, playlist.id, " Renamed ")
+    rows = session.exec(
+        select(PlaylistItem).where(PlaylistItem.playlist_id == playlist.id).order_by(col(PlaylistItem.position))
+    ).all()
+    library.move_playlist_item(session, owner, playlist.id, rows[2].entry_id, -1)
+    session.commit()
+    ordered = session.exec(
+        select(PlaylistItem).where(PlaylistItem.playlist_id == playlist.id).order_by(col(PlaylistItem.position))
+    ).all()
+    assert playlist.name == "Renamed"
+    assert [row.entry_id for row in ordered] == [rows[0].entry_id, rows[2].entry_id, rows[1].entry_id]
+    assert [row.position for row in ordered] == [0, 1, 2]
+
+
+def test_personal_export_is_complete_unicode_and_does_not_read_another_account(session):
+    owner, other = _user(session), _user(session, "oidc:other")
+    text = Text(title="Übersetzung")
+    session.add(text)
+    session.commit()
+    playlist = library.create_playlist(session, owner, "Für später")
+    empty = library.create_playlist(session, owner, "Leer")
+    library.add_to_playlist(session, owner, playlist.id, "text", text.id)
+    library.add_visit(session, owner, "text", text.id, "read", "2020-02", venue="Bücherei")
+    library.set_opinion(session, owner, "text", text.id, 5, "Großartig")
+    library.set_opinion(session, other, "text", text.id, 1, "OTHER SECRET")
+    session.commit()
+    data = library.export_personal_data(session, owner)
+    encoded = json.dumps(data, ensure_ascii=False)
+    assert "Großartig" in encoded and "OTHER SECRET" not in encoded
+    assert data["format"] == "abendzettel.personal-data" and data["version"] == 1
+    assert data["visits"][0]["date_precision"] == "month"
+    assert data["visits"][0]["venue"] == "Bücherei"
+    assert data["entries"][0]["rating"] == 5
+    assert {row["id"] for row in data["lists"]} == {str(empty.id), str(playlist.id)}
+    assert len(data["list_items"]) == 1
+    assert not {"username", "password_hash", "email"} & data["profile"].keys()
 
 
 def test_production_visit_counts_for_text_but_is_not_a_reading(session):
@@ -223,6 +339,35 @@ def test_stagings_cover_family_and_label_premieres(session):
     assert (rows[0]["latitude"], rows[0]["longitude"]) == (0, 0)
     assert rows[-1]["organization_id"] is None
     assert rows[-1]["latitude"] is None
+
+
+def test_staging_plans_keep_active_performances_separate_from_premiere_hints(session):
+    staged = StagedProduction.model_validate(
+        {
+            "title": "Scheduled",
+            "url": "https://example.org/programme",
+            "performance_dates": ["2026-12-20"],
+            "schedule": {
+                "covered_months": ["2026-12"],
+                "events": [
+                    {"identifier": "active", "start_date": "2026-12-20"},
+                    {"identifier": "cancelled", "start_date": "2026-12-21", "event_status": "EventCancelled"},
+                ],
+            },
+        }
+    )
+    text = Text(title="Text")
+    confirmed = Production(name="Scheduled", performance_dates=staged.performance_dates)
+    hint = Production(name="Premiere only", premiere="2026-12")
+    unknown = Production(name="Unknown")
+    session.add_all([text, confirmed, hint, unknown])
+    for production in (confirmed, hint, unknown):
+        session.add(ProductionText(production_id=production.id, text_id=text.id))
+    session.commit()
+    rows = {row["name"]: row for row in library.stagings(session, text.id, today=TODAY)}
+    assert rows["Scheduled"]["performance_dates"] == ["2026-12-20"]
+    assert rows["Premiere only"]["performance_dates"] == []
+    assert rows["Unknown"]["performance_dates"] == []
 
 
 def test_merge_target_coalesces_without_losing_private_data(session):
@@ -605,6 +750,191 @@ def test_collection_add_search_logs_watch_or_read(app_db, monkeypatch, kind):
         assert len(state["watches" if kind == "production" else "reads"]) == 1
         assert state["watches" if kind == "production" else "reads"][0].visited_on == TODAY
     assert app.tabs[1].label == "Tagebuch :gray-badge[1]"
+
+
+def test_collection_visit_duplicate_warning_correction_and_undo(app_db, monkeypatch):
+    with Session(app_db) as session:
+        owner = _user(session)
+        production = Production(name="Found")
+        session.add(production)
+        session.commit()
+        target = production.id
+        original = library.add_visit(session, owner, "production", target, "watched", TODAY)
+        original_id = original.id
+        session.commit()
+    monkeypatch.setattr(
+        public_data,
+        "catalog_page",
+        lambda *args, **kwargs: (
+            [{"id": str(target), "name": "Found"}],
+            1,
+        ),
+    )
+    app = _collection_app(app_db, monkeypatch, owner).run()
+    app.text_input(key="collection_add_search").input("Found").run()
+    app.selectbox(key="collection_add_target_production").set_value(str(target)).run()
+    key = f"collection_add_watched_{owner}_{target}"
+    app.date_input(key=f"{key}_date").set_value(TODAY).run()
+    assert any("schon eingetragen" in warning.value for warning in app.warning)
+    app.button(key=f"{key}_submit").click().run()
+    assert not app.exception
+    assert app.session_state["collection_tabs"] == "Tagebuch :gray-badge[2]"
+    assert any("separat gespeichert" in warning.value for warning in app.warning)
+    app.button(key="collection_undo_visit").click().run()
+    assert not app.exception
+    with Session(app_db) as session:
+        [visit] = library.status(session, owner, "production", target)["watches"]
+        assert visit.id == original_id
+    edit_key = f"timeline_edit_{original_id}"
+    app.selectbox(key=f"{edit_key}_precision").set_value("month").run()
+    app.text_input(key=f"{edit_key}_venue").input("Nebenbühne").run()
+    app.button(key=f"{edit_key}_save").click().run()
+    assert not app.exception
+    with Session(app_db) as session:
+        visit = session.get(LibraryVisit, original_id)
+        assert visit is not None and visit.visited_on is not None
+        assert (visit.date_precision, visit.venue, visit.visited_on.day) == ("month", "Nebenbühne", 1)
+
+
+def test_new_historical_visit_reveals_its_page_in_a_long_diary(app_db, monkeypatch):
+    with Session(app_db) as session:
+        owner = _user(session)
+        production = Production(name="Found")
+        session.add(production)
+        session.commit()
+        target = production.id
+        for index in range(21):
+            library.add_visit(session, owner, "production", target, "watched", TODAY - dt.timedelta(days=index))
+        session.commit()
+    monkeypatch.setattr(
+        public_data,
+        "catalog_page",
+        lambda *args, **kwargs: (
+            [{"id": str(target), "name": "Found"}],
+            1,
+        ),
+    )
+    app = _collection_app(app_db, monkeypatch, owner).run()
+    app.text_input(key="collection_add_search").input("Found").run()
+    app.selectbox(key="collection_add_target_production").set_value(str(target)).run()
+    key = f"collection_add_watched_{owner}_{target}"
+    app.date_input(key=f"{key}_date").set_value(dt.date(2020, 5, 1)).run()
+    app.button(key=f"{key}_submit").click().run()
+    assert not app.exception
+    assert app.number_input(key="diary_page").value == 2
+    assert any("01.05.2020" in item.proto.body for item in app.get("html"))
+
+
+def test_collection_search_labels_disambiguate_editions_and_link_missing_results(app_db, monkeypatch):
+    with Session(app_db) as session:
+        owner = _user(session)
+    results = [
+        {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "title": "Same",
+            "languages": ["de"],
+            "published": "2020-01-01",
+            "published_precision": "year",
+            "contributions": [{"role": "author", "person": {"name": "Anna"}}],
+        },
+        {
+            "id": "00000000-0000-0000-0000-000000000002",
+            "title": "Same",
+            "languages": ["en"],
+            "contributions": [{"role": "author", "person": {"name": "Ben"}}],
+        },
+    ]
+    monkeypatch.setattr(public_data, "catalog_page", lambda *args, **kwargs: (results, 40))
+    app = _collection_app(app_db, monkeypatch, owner).run()
+    app.segmented_control(key="collection_add_kind").set_value("text")
+    app.text_input(key="collection_add_search").input("Same").run()
+    labels = app.selectbox(key="collection_add_target_text").options
+    assert "Anna" in labels[0] and "de" in labels[0] and "2020" in labels[0]
+    assert "Ben" in labels[1] and "en" in labels[1] and labels[0] != labels[1]
+    assert any(link.proto.url == "texte?q=Same" for link in app.get("link_button"))
+    monkeypatch.setattr(public_data, "catalog_page", lambda *args, **kwargs: ([], 0))
+    app.run()
+    assert any("Keine Treffer" in caption.value for caption in app.caption)
+    assert any(link.proto.url == "texte?q=Same" for link in app.get("link_button"))
+
+
+def test_login_intent_is_a_validated_destination_not_a_write(app_db, monkeypatch):
+    monkeypatch.setattr(
+        auth,
+        "_LOGIN_RETURN",
+        lambda **kwargs: {
+            "intent": {
+                "kind": "production",
+                "target": "invalid",
+                "action": "Merken",
+            }
+        },
+    )
+    app = AppTest.from_string("from frontend.auth import restore_login_intent\nrestore_login_intent()").run()
+    assert not app.exception
+    assert any("ungültig" in warning.value for warning in app.warning)
+    with Session(app_db) as session:
+        assert session.exec(select(LibraryEntry)).all() == []
+    target = "00000000-0000-0000-0000-000000000001"
+    monkeypatch.setattr(
+        auth,
+        "_LOGIN_RETURN",
+        lambda **kwargs: {
+            "intent": {
+                "kind": "text",
+                "target": target,
+                "action": "Gelesen",
+            }
+        },
+    )
+    app = AppTest.from_string(
+        "import streamlit as st\nfrom frontend.auth import restore_login_intent\n"
+        "st.session_state.returned = restore_login_intent()"
+    ).run()
+    assert app.session_state["returned"] == {"kind": "text", "target": target, "action": "Gelesen"}
+    app.run()
+    assert app.session_state["returned"] is None
+
+
+@pytest.mark.parametrize("intent", ["not an object", {"kind": []}, {"kind": "text", "action": []}])
+def test_malformed_login_intents_fail_explicitly(monkeypatch, intent):
+    monkeypatch.setattr(auth, "_LOGIN_RETURN", lambda **kwargs: {"intent": intent})
+    app = AppTest.from_string("from frontend.auth import restore_login_intent\nrestore_login_intent()").run()
+    assert not app.exception
+    assert any("ungültig" in warning.value for warning in app.warning)
+
+
+def test_diary_filters_and_failed_review_draft_survive_tab_changes(app_db, monkeypatch):
+    with Session(app_db) as session:
+        owner = _user(session)
+        production = Production(name="Found")
+        session.add(production)
+        session.commit()
+        target = production.id
+        visit = library.add_visit(session, owner, "production", target, "watched", TODAY)
+        visit_id = visit.id
+        session.commit()
+    app = _collection_app(app_db, monkeypatch, owner)
+    app.query_params["tab"] = "tagebuch"
+    app.run()
+    app.text_input(key="diary_search").input("Found").run()
+
+    def reject(*args: object) -> None:
+        raise ValueError("Speichern fehlgeschlagen")
+
+    monkeypatch.setattr(library, "set_opinion", reject)
+    review_key = f"visit-{visit_id}_opinion_{owner}_{target}_review"
+    app.text_area(key=review_key).input("Ungespeicherter Entwurf").run()
+    assert any("fehlgeschlagen" in error.value for error in app.error)
+    app.query_params["tab"] = "merkliste"
+    app.run()
+    app.query_params["tab"] = "tagebuch"
+    app.run()
+    assert not app.exception
+    assert app.text_input(key="diary_search").value == "Found"
+    assert app.text_area(key=review_key).value == "Ungespeicherter Entwurf"
+    with Session(app_db) as session:
+        assert library.status(session, owner, "production", target)["review"] is None
 
 
 def test_collection_card_adds_list_and_rating_without_leaving_diary(app_db, monkeypatch):

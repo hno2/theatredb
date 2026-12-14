@@ -27,6 +27,12 @@ from backend.models import (
 )
 from frontend.views import organization, settings
 
+
+@pytest.fixture(autouse=True)
+def public_ratings(monkeypatch):
+    monkeypatch.setattr("frontend.views.personal.library.rating_summary", lambda *_: None)
+
+
 PROFILE_SCRIPT = """
 import streamlit as st
 from frontend.views.organization import render_organization

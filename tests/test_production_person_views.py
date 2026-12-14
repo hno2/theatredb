@@ -26,6 +26,12 @@ from backend.models import (
 from frontend.views import organization, person, production
 from frontend.views.helpers import entity_link, production_people
 
+
+@pytest.fixture(autouse=True)
+def public_ratings(monkeypatch):
+    monkeypatch.setattr("frontend.views.personal.library.rating_summary", lambda *_: None)
+
+
 PRODUCTION_SCRIPT = """
 import streamlit as st
 from frontend.views.production import render_production

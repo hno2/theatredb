@@ -92,6 +92,26 @@ def test_organization_name_migration_preserves_existing_organizations() -> None:
         assert connection.execute(text("SELECT name FROM organization")).scalar_one() == "Existing"
 
 
+def test_profile_visit_migration_preserves_existing_dates_and_unknowns() -> None:
+    with create_engine("sqlite://", poolclass=NullPool).begin() as connection:
+        connection.execute(text('CREATE TABLE "user" (id CHAR(32) PRIMARY KEY)'))
+        connection.execute(text("CREATE TABLE libraryentry (id CHAR(32) PRIMARY KEY)"))
+        connection.execute(text("CREATE TABLE libraryvisit (id CHAR(32) PRIMARY KEY, visited_on DATE)"))
+        connection.execute(text("INSERT INTO libraryvisit VALUES ('known', '2020-05-04'), ('unknown', NULL)"))
+        config = user_management.alembic_config(connection)
+        command.stamp(config, "0033")
+        command.upgrade(config, "head")
+        assert connection.execute(
+            text("SELECT id, visited_on, date_precision, venue FROM libraryvisit ORDER BY id")
+        ).all() == [("known", "2020-05-04", "day", None), ("unknown", None, None, None)]
+        assert {column["name"] for column in inspect(connection).get_columns("user")} == {"id", "bio", "image_url"}
+        command.downgrade(config, "0033")
+        assert (
+            connection.execute(text("SELECT visited_on FROM libraryvisit WHERE id = 'known'")).scalar_one()
+            == "2020-05-04"
+        )
+
+
 @pytest.fixture
 def fake_engine(monkeypatch) -> MagicMock:
     engine = MagicMock()

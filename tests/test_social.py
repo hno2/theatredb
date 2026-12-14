@@ -17,6 +17,7 @@ from backend.models import (
     TagLayer,
     TagOrigin,
     TagStatus,
+    User,
 )
 
 TODAY = dt.date(2026, 12, 13)
@@ -63,6 +64,39 @@ def test_handle_is_validated_unique_and_case_insensitive(session):
         social.update_profile(session, b, "a b", "", False)
 
 
+def test_public_profile_exposes_only_chosen_fields_and_earned_achievements(session):
+    user = _user(session, "oidc:secret", "anna")
+    social.update_profile(session, user, "anna", "Anna", False, "Theaterfan", "https://example.org/avatar.png")
+    session.add(Achievement(title="First visit", metric="visits", threshold=1))
+    production = _production(session)
+    library.add_visit(session, user, "production", production, "watched", TODAY)
+    library.set_opinion(session, user, "production", production, 5, "SECRET REVIEW")
+    session.commit()
+    profile = social.public_profile(session, "@ANNA")
+    assert profile == {
+        "handle": "anna",
+        "name": "Anna",
+        "bio": "Theaterfan",
+        "image_url": "https://example.org/avatar.png",
+        "achievements": [{"title": "First visit", "description": None}],
+    }
+    assert "SECRET" not in str(profile) and "oidc:" not in str(profile)
+    assert social.public_profile(session, "unknown") is None
+    social.update_profile(session, user, "", "Anna", False)
+    assert social.public_profile(session, "anna") is None
+    social.update_profile(session, user, "anna", "Anna", False)
+    session.get(User, user).is_active = False
+    session.flush()
+    assert social.public_profile(session, "anna") is None
+
+
+@pytest.mark.parametrize("image", ["http://example.org/p.png", "javascript:alert(1)", "https://a:b@example.org/p.png"])
+def test_profile_rejects_unsafe_image_urls(session, image):
+    user = _user(session, "oidc:a", "anna")
+    with pytest.raises(ValueError, match="HTTPS"):
+        social.update_profile(session, user, "anna", "", False, "", image)
+
+
 def test_reverse_request_accepts_and_feed_respects_sharing(session):
     a = _user(session, "oidc:a", "anna")
     b = _user(session, "oidc:b", "ben")
@@ -92,6 +126,29 @@ def test_spartenhopping_is_earned_on_the_visit_completing_all_forms(session):
     session.commit()
     [row] = social.achievements(session, {user})[user]
     assert (row["progress"], row["earned_on"]) == (2, dt.date(2026, 3, 5))
+
+
+def test_rating_only_activity_and_repeat_visits_do_not_duplicate_the_rating(session):
+    a = _user(session, "oidc:a", "anna")
+    b = _user(session, "oidc:b", "ben", share=True)
+    social.request_friend(session, a, "ben")
+    social.request_friend(session, b, "anna")
+    production = _production(session)
+    library.set_opinion(session, b, "production", production, 4, "Never in the feed")
+    session.commit()
+    today = dt.date.today()
+    [event] = social.feed(session, a, today=today)
+    assert (event["kind"], event["rating"]) == ("rating", 4)
+    assert "Never in the feed" not in str(event)
+    for days in (1, 2):
+        library.add_visit(session, b, "production", production, "watched", today - dt.timedelta(days=days))
+    session.commit()
+    events = social.feed(session, a, today=today)
+    assert len(events) == 2
+    assert [event["rating"] for event in events] == [4, None]
+    library.set_opinion(session, b, "production", production, None, "Keep private")
+    session.commit()
+    assert all(event["rating"] is None for event in social.feed(session, a, today=today))
 
 
 def test_upcoming_combines_watchlist_and_follows_without_seen_productions(session):

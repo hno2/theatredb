@@ -49,6 +49,8 @@ class User(SQLModel, table=True):
     username: str = Field(index=True, sa_column_kwargs={"unique": True})  # stable sign-in key, never shown
     handle: str | None = Field(default=None, index=True, sa_column_kwargs={"unique": True})  # public, editable
     display_name: str | None = None
+    bio: str | None = None
+    image_url: str | None = None
     share_with_friends: bool = False
     email: str | None = Field(default=None, index=True, sa_column_kwargs={"unique": True})
     password_hash: str | None = None
@@ -135,6 +137,7 @@ class LibraryEntry(SQLModel, table=True):
     production_id: uuid.UUID | None = Field(default=None, foreign_key="production.id", index=True)
     want_to_see: bool = False
     rating: int | None = None
+    rated_at: dt.datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
     review: str | None = Field(default=None, sa_type=SQLText)
     updated_at: dt.datetime = Field(default_factory=lambda: dt.datetime.now(dt.UTC), sa_type=DateTime(timezone=True))
 
@@ -153,6 +156,8 @@ class LibraryVisit(SQLModel, table=True):
     entry_id: uuid.UUID = Field(foreign_key="libraryentry.id", index=True)
     kind: str
     visited_on: dt.date | None = None
+    date_precision: str | None = None
+    venue: str | None = None
     created_at: dt.datetime = Field(default_factory=lambda: dt.datetime.now(dt.UTC), sa_type=DateTime(timezone=True))
 
     __table_args__ = (CheckConstraint("kind IN ('read', 'watched')", name="ck_libraryvisit_kind"),)

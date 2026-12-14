@@ -60,9 +60,30 @@ insbesondere die IP-Adresse, verarbeitet. Die Website wird auf einem virtuellen 
 **Cookies und ähnliche Technologien:** Für die Anmeldung können technisch
 erforderliche Informationen im Browser gespeichert werden. Hierzu können insbesondere Informationen zum Authentifizierungsstatus und zu Anwendungseinstellungen gehören. Diese Technologien dienen ausschließlich dem Betrieb der Website.
 
-**Anmeldung und persönliche Sammlung:**  Die Anmeldung erfolgt über Google mittels OpenID Connect (OIDC). Dabei werden die Google-Kennung, E-Mail-Adresse und gegebenenfalls der Anzeigename verarbeitet.Persönliche Merklisten, Theaterbesuche, Bewertungen, Rezensionen und Listen werden dem Nutzerkonto zugeordnet und nicht öffentlich veröffentlicht. Die Speicherung erfolgt auf einem eigenen Server in Deutschland. Rechtsgrundlage ist Art. 6 Abs. 1 lit. b DSGVO. Weitere Informationen zur Datenverarbeitung durch Google: [Google-Datenschutzerklärung](https://policies.google.com/privacy?hl=de). Unter [„Profil → Einstellungen“](/profil) können Sie Ihr Konto und Ihre persönliche
-Sammlung dauerhaft löschen. Das Konto beim externen Anmeldeanbieter bleibt
-bestehen.
+**Anmeldung und persönliche Sammlung:** Die Anmeldung erfolgt über Google mittels
+OpenID Connect (OIDC). Dabei werden die Google-Kennung, E-Mail-Adresse und
+gegebenenfalls der Anzeigename verarbeitet. Persönliche Merklisten,
+Theaterbesuche, Bewertungen, Rezensionen und Listen werden dem Nutzerkonto
+zugeordnet. Rezensionen und Listen bleiben privat. Sterne fließen ab vier
+Bewertungen aktiver Konten in einen anonymen öffentlichen Durchschnitt ein.
+Nur nach Aktivierung der Freundesfreigabe sehen bestätigte Freunde einzelne
+Besuche, Bewertungen und Wünsche. Ein gewählter öffentlicher Nutzername macht
+Anzeigename, optionales Profilbild, Kurzbeschreibung und erreichte Erfolge über
+einen teilbaren Profillink sichtbar; das Entfernen des Nutzernamens deaktiviert
+diesen Link. Externe Profilbilder lädt der Browser ohne Herkunftsseite direkt
+vom Bildanbieter, der dabei die IP-Adresse erhält.
+
+Für die Rückkehr zur gewählten Aktion nach der Anmeldung wird das Ziel für
+höchstens eine Stunde im Sitzungsspeicher desselben Browser-Tabs gespeichert
+und nach der Rückkehr entfernt. Dabei werden keine Rezensionen oder Anmeldedaten
+gespeichert.
+
+Die Speicherung erfolgt auf einem eigenen Server in Deutschland. Rechtsgrundlage
+ist Art. 6 Abs. 1 lit. b DSGVO. Weitere Informationen zur Datenverarbeitung durch
+Google: [Google-Datenschutzerklärung](https://policies.google.com/privacy?hl=de).
+Unter [„Profil → Einstellungen“](/profil) können Sie persönliche Daten privat als
+JSON exportieren sowie Ihr Konto und Ihre persönliche Sammlung dauerhaft löschen.
+Das Konto beim externen Anmeldeanbieter bleibt bestehen.
 
 **Karten:** Für die Darstellung interaktiver Karten verwenden wir den Maptoolkit Community Tile Server (Maptoolkit, Toursprung GmbH, Österreich). Dabei werden technische Verbindungsdaten verarbeitet. IP-Adressen werden gekürzt und technische Protokolldaten maximal 15 Tage gespeichert. Die Verarbeitung dient der Bereitstellung und Sicherheit der Kartenfunktion und erfolgt auf Grundlage von Art. 6 Abs. 1 lit. f DSGVO. Weitere Informationen: [Datenschutzhinweise von Maptoolkit](https://www.maptoolkit.org/privacy/).
 

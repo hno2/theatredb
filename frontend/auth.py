@@ -7,6 +7,7 @@ import uuid
 from dataclasses import dataclass
 
 import streamlit as st
+import streamlit.components.v2 as components
 
 from backend.library import find_or_create_user
 from backend.models import User
@@ -14,6 +15,37 @@ from backend.user_management import get_session  # also loads .env
 from frontend.i18n import gettext_text as _
 
 DEV_KEY = "dev:local"
+_LOGIN_RETURN = components.component(
+    "collection_login_return",
+    js="""
+export default function ({data, setStateValue}) {
+    const key = "abendzettel.login-intent"
+    const clicked = event => {
+        if (event.target.closest(".st-key-" + CSS.escape(data.button) + " button")) {
+            try {
+                sessionStorage.setItem(key, JSON.stringify({...data.intent, saved: Date.now()}))
+            } catch {
+                setStateValue("error", "Der Browser konnte die Rückkehr nicht speichern.")
+            }
+        }
+    }
+    if (data.button) document.addEventListener("click", clicked, true)
+    if (data.restore) {
+        try {
+            const raw = sessionStorage.getItem(key)
+            sessionStorage.removeItem(key)
+            if (raw) {
+                const intent = JSON.parse(raw)
+                if (Date.now() - intent.saved < 3600000) setStateValue("intent", intent)
+            }
+        } catch {
+            setStateValue("error", "Die gespeicherte Rückkehr konnte nicht gelesen werden.")
+        }
+    }
+    return () => document.removeEventListener("click", clicked, true)
+}
+""",
+)
 
 
 @dataclass(frozen=True)
@@ -72,15 +104,66 @@ def current_user() -> Principal | None:
         return Principal(user.id, user.display_name or _("Me"), user.is_admin, dev)
 
 
-def login_button(key: str) -> None:
+def login_button(key: str, *, intent: dict[str, str] | None = None) -> None:
     """Native login, or a hint when the operator has not configured it yet."""
     provider = login_provider()
     if provider is False:
         st.caption(_("Sign-in is not configured here yet."))
     else:
+        if intent:
+            result = _LOGIN_RETURN(
+                key=f"return_{key}",
+                data={"button": key, "intent": intent},
+                height=0,
+                on_error_change=lambda: None,
+            )
+            if result.get("error"):
+                st.warning(result["error"])
         st.button(
             _("Sign in"), icon=":material/login:", key=key, on_click=st.login, args=(provider,) if provider else ()
         )
+
+
+def restore_login_intent() -> dict[str, str] | None:
+    """Recover a short-lived, same-tab destination; never execute collection writes from browser state."""
+    result = _LOGIN_RETURN(
+        key="restore_login_return",
+        data={"restore": principal() is not None},
+        height=0,
+        on_intent_change=lambda: None,
+        on_error_change=lambda: None,
+    )
+    if result.get("error"):
+        st.warning(result["error"])
+    value = result.get("intent")
+    if value is None or st.session_state.get("_restored_intent") == value:
+        return None
+    st.session_state["_restored_intent"] = value
+    if not isinstance(value, dict) or not isinstance(value.get("kind"), str):
+        st.warning("Die gespeicherte Aktion ist ungültig.")
+        return None
+    if value.get("kind") == "collection":
+        return {"kind": "collection", "target": ""}
+    if value.get("kind") == "profile" and isinstance(value.get("target"), str):
+        return {"kind": "profile", "target": value["target"]}
+    if value.get("kind") not in {"text", "production"} or not isinstance(value.get("action"), str):
+        st.warning("Die gespeicherte Aktion ist ungültig.")
+        return None
+    if value["action"] not in {
+        "Merken",
+        "Gelesen",
+        "Gesehen",
+        "Bewerten",
+        "Liste",
+    }:
+        st.warning("Die gespeicherte Aktion ist ungültig.")
+        return None
+    try:
+        target = str(uuid.UUID(value.get("target", "")))
+    except ValueError, TypeError, AttributeError:
+        st.warning("Das gespeicherte Ziel ist ungültig.")
+        return None
+    return {"kind": value["kind"], "target": target, "action": value["action"]}
 
 
 def principal() -> Principal | None:

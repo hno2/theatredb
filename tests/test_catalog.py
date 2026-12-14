@@ -56,6 +56,11 @@ from frontend.views.helpers import theatre_label
 VIEWS = Path(__file__).resolve().parents[1] / "frontend" / "views"
 
 
+@pytest.fixture(autouse=True)
+def public_ratings(monkeypatch):
+    monkeypatch.setattr("frontend.views.personal.library.rating_summary", lambda *_: None)
+
+
 def _production_titles(app: AppTest) -> list[str]:
     return [
         unescape(title)
