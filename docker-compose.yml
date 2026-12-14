@@ -30,6 +30,8 @@ services:
         condition: service_healthy
     env_file:
       - ./.env
+    volumes:
+      - ./data/profile-images:/app/data/profile-images
     environment:
       POSTGRES_HOST: db
       POSTGRES_PORT: "5432"

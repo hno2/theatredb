@@ -1,4 +1,5 @@
 import datetime as dt
+import importlib
 import os
 import uuid
 from collections.abc import Iterator
@@ -9,6 +10,8 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import CommandLine
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from psycopg import sql
 from sqlalchemy import Engine, insert, inspect, text
@@ -20,6 +23,26 @@ from backend.models import LibraryEntry, LibraryVisit, Person, Playlist, Product
 from backend.search_normalization import manual_search
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_legacy_profile_image_migration_is_safe_to_repeat() -> None:
+    migration = importlib.import_module("backend.migrations.versions.0035_remove_external_profile_images")
+    engine = create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.execute(text('CREATE TABLE "user" (image_url TEXT)'))
+        connection.execute(
+            text('INSERT INTO "user" VALUES (:url)'),
+            [{"url": url} for url in ("https://old.example/image", "google:https://google.com/a", "upload:123")],
+        )
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.upgrade()
+            migration.upgrade()
+        assert connection.execute(text('SELECT image_url FROM "user" ORDER BY rowid')).scalars().all() == [
+            None,
+            "google:https://google.com/a",
+            "upload:123",
+        ]
+    engine.dispose()
 
 
 def test_alembic_config_uses_pyproject_outside_project(monkeypatch, tmp_path) -> None:
@@ -282,6 +305,15 @@ def test_social_migration_preserves_dates_and_backfills_protected_lists(postgres
         assert connection.execute(text("SELECT playlist_id FROM playlistitem")).scalar_one() == custom_id
         command.upgrade(config, "0034")
         assert connection.execute(text("SELECT count(*) FROM libraryvisit")).scalar_one() == 3
+        connection.execute(
+            text('UPDATE "user" SET image_url = :url WHERE id = :id'),
+            {"url": "https://example.org/old.png", "id": owner_id},
+        )
+        command.upgrade(config, "head")
+        assert (
+            connection.execute(text('SELECT image_url FROM "user" WHERE id = :id'), {"id": owner_id}).scalar_one()
+            is None
+        )
         command.check(config)
 
 

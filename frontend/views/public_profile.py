@@ -5,7 +5,7 @@ from urllib.parse import quote
 import streamlit as st
 import streamlit.components.v2 as components
 
-from backend import social
+from backend import profile_images, social
 from backend.models import User
 from backend.user_management import get_session
 from frontend.auth import login_button, principal
@@ -40,10 +40,17 @@ if profile is None:
 
 st.title(profile["name"])
 st.caption(f"@{profile['handle']}")
-if profile["image_url"]:
+if profile["image_url"] and profile["image_url"].startswith(profile_images.PREFIX):
+    try:
+        path = profile_images.image_path(profile["image_url"])
+        if path is not None:
+            st.image(path.read_bytes(), width=128, caption="Profilbild")
+    except OSError, ValueError:
+        st.warning("Das Profilbild konnte nicht geladen werden.")
+elif profile["image_url"]:
     image = _PROFILE_IMAGE(
         key=f"profile_image_{profile['handle']}",
-        data={"url": profile["image_url"]},
+        data={"url": profile["image_url"].removeprefix("google:")},
         height=128,
         width=128,
         on_error_change=lambda: None,

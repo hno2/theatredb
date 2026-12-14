@@ -76,12 +76,13 @@ Settings offer an explicit private JSON download (`abendzettel.personal-data`,
 version 1). It contains chosen profile fields, entries (wishes, stars, reviews
 and target IDs), visits (including precision and venue), lists and ordered items,
 friendships, follows, organised outings and the owner's invitations. Empty
-lists are included. Provider identity keys, passwords, emails, catalogue
+lists are included. Uploaded profile images are included as PNG data URLs.
+Provider identity keys, passwords, emails, catalogue
 snapshots and other users' private data are not included. Do not share this file.
 Automatic list membership is derived from the exported entries and visits;
 `list_items` stores manually managed memberships only.
 
-Account deletion removes the live account, wishes, visits, ratings, reviews,
+Account deletion removes the uploaded profile image, live account, wishes, visits, ratings, reviews,
 lists and list items in one transaction. Other users and catalogue records
 are unchanged. Session drafts are cleared, OIDC users are logged out, and
 existing sessions stop using a deleted account on their next rerun. A later
@@ -93,15 +94,18 @@ their retention remains an operational policy requirement.
 
 Friend sharing is opt-in and lives in `backend/social.py`. `User.username`
 stays the OIDC key; the public `handle` (`@name`) is separate and editable.
-Choosing a handle publishes the display name, optional HTTPS picture,
+Choosing a handle publishes the display name, optional picture,
 short description and earned achievements at `/nutzer?name=<handle>`. Removing
 the handle disables that link; changing it changes the link. The profile has
 a friend-request button and shows the automatic watched/rated lists plus custom
 lists the owner explicitly published. List items expose catalogue titles and links,
 not diary details, reviews or wish flags. Publishing lists is independent of friend
 sharing; removing the username disables access to all public lists too.
-Pictures load directly in the browser without a referrer; their host receives
-the visitor's IP address.
+Users can upload a JPEG, PNG or WebP (up to 5 MB), select their Google picture
+when available, or remove their picture. Uploads are resized and stored locally.
+Google pictures load directly in the browser without a referrer; Google receives
+the visitor's IP address. Existing manually entered image URLs are removed by
+migration 0035 and cannot be restored by downgrading.
 Friendships are mutual and need an exact handle, so there is no people search.
 Friends see visits, individual stars and wishes only after the owner turns on
 sharing. Reviews are always private; public profile achievements are independent

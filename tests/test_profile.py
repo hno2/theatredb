@@ -1,3 +1,5 @@
+import base64
+import io
 from operator import itemgetter
 from pathlib import Path
 from unittest.mock import Mock
@@ -5,11 +7,12 @@ from uuid import uuid4
 
 import pytest
 import streamlit as st
+from PIL import Image
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 from streamlit.testing.v1 import AppTest
 
-from backend import library, social, user_management
+from backend import library, profile_images, social, user_management
 from backend.models import LibraryEntry, LibraryVisit, Playlist, PlaylistItem, Production, Text, User
 from frontend.auth import Principal
 
@@ -148,6 +151,119 @@ def test_public_profile_is_shareable_without_private_diary_and_can_request_frien
         [row] = social.friends(session, other)
         assert row["user_id"] == owner and row["state"] == "outgoing"
     assert any("Anfrage gesendet" in caption.value for caption in app.caption)
+
+
+def test_profile_upload_google_choice_and_account_deletion(account_db, monkeypatch, tmp_path):
+    engine, owner, _ = account_db
+    monkeypatch.setattr(profile_images, "IMAGE_DIR", tmp_path)
+    image = io.BytesIO()
+    Image.new("RGB", (800, 600), "red").save(image, format="JPEG")
+    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: io.BytesIO(image.getvalue()))
+    app, _ = _profile(monkeypatch)
+    monkeypatch.setattr(
+        st,
+        "user",
+        {"is_logged_in": True, "iss": "https://accounts.google.com", "sub": "owner", "picture": "https://google.com/a"},
+    )
+    # Keep the existing identity while simulating the claim from the sign-in provider.
+    monkeypatch.setattr("frontend.auth.current_user", lambda: Principal(owner, "Owner", False))
+    app.run()
+    assert "Google-Profilbild" in app.selectbox[0].options
+    app.selectbox[0].set_value("Hochladen")
+    app.button("FormSubmitter:profile_form-Profil speichern").click().run()
+    assert not app.exception and not app.error
+    with Session(engine) as session:
+        account = session.get(User, owner)
+        assert account is not None
+        image_ref = account.image_url
+        assert image_ref is not None
+    path = profile_images.image_path(image_ref)
+    assert path is not None and path.exists()
+    with Image.open(path) as stored:
+        assert stored.size == (512, 384) and stored.format == "PNG"
+    with Session(engine) as session:
+        social.update_profile(session, owner, "owner", "Owner", False, "", image_ref)
+        session.commit()
+        exported = library.export_personal_data(session, owner)["profile"]
+        assert exported["image_url"] is None
+        assert base64.b64decode(exported["image_data"].removeprefix("data:image/png;base64,")) == path.read_bytes()
+    rendered_image = Mock(wraps=st.image)
+    monkeypatch.setattr(st, "image", rendered_image)
+    public = AppTest.from_file(APP, default_timeout=15).run()
+    public.switch_page("views/public_profile.py")
+    public.query_params["name"] = "owner"
+    public.run()
+    assert not public.exception and not public.warning
+    rendered_image.assert_called_once_with(path.read_bytes(), width=128, caption="Profilbild")
+    app.selectbox[0].set_value("Google-Profilbild")
+    app.button("FormSubmitter:profile_form-Profil speichern").click().run()
+    assert not app.exception and not app.error
+    assert not path.exists()
+    with Session(engine) as session:
+        account = session.get(User, owner)
+        assert account is not None and account.image_url == "google:https://google.com/a"
+        assert library.export_personal_data(session, owner)["profile"]["image_url"] == "https://google.com/a"
+    app.selectbox[0].set_value("Hochladen")
+    app.button("FormSubmitter:profile_form-Profil speichern").click().run()
+    with Session(engine) as session:
+        account = session.get(User, owner)
+        assert account is not None
+        path = profile_images.image_path(account.image_url)
+    assert path is not None and path.exists()
+    app.selectbox[0].set_value("Entfernen")
+    app.button("FormSubmitter:profile_form-Profil speichern").click().run()
+    assert not path.exists()
+    with Session(engine) as session:
+        account = session.get(User, owner)
+        assert account is not None and account.image_url is None
+    app.selectbox[0].set_value("Hochladen")
+    app.button("FormSubmitter:profile_form-Profil speichern").click().run()
+    with Session(engine) as session:
+        account = session.get(User, owner)
+        assert account is not None
+        path = profile_images.image_path(account.image_url)
+    assert path is not None and path.exists()
+    app.checkbox(key="delete_account_confirm").check().run()
+    app.button(key="delete_account").click().run()
+    assert not app.exception and not path.exists()
+
+
+def test_failed_profile_save_removes_new_upload(account_db, monkeypatch, tmp_path):
+    engine, owner, _ = account_db
+    monkeypatch.setattr(profile_images, "IMAGE_DIR", tmp_path)
+    image = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(image, format="PNG")
+    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: io.BytesIO(image.getvalue()))
+    app, _ = _profile(monkeypatch)
+    assert "Google-Profilbild" not in app.selectbox[0].options
+
+    class FailingSession(Session):
+        def commit(self):
+            self.flush()
+            raise OperationalError("commit", {}, RuntimeError("database unavailable"))
+
+    monkeypatch.setattr(user_management, "get_session", lambda: FailingSession(engine))
+    app.selectbox[0].set_value("Hochladen")
+    app.button("FormSubmitter:profile_form-Profil speichern").click().run()
+    assert not app.exception and app.error
+    assert not list(tmp_path.glob("*.png"))
+    with Session(engine) as session:
+        account = session.get(User, owner)
+        assert account is not None and account.image_url is None
+
+
+def test_profile_image_rejects_invalid_and_oversized_uploads(tmp_path, monkeypatch):
+    monkeypatch.setattr(profile_images, "IMAGE_DIR", tmp_path)
+    for data in (b"not an image", b"x" * (profile_images.MAX_BYTES + 1)):
+        with pytest.raises(ValueError):
+            profile_images.store_image(data)
+    large_image = io.BytesIO()
+    Image.new("RGB", (4001, 4000)).save(large_image, format="PNG")
+    with pytest.raises(ValueError, match="zu groß"):
+        profile_images.store_image(large_image.getvalue())
+    with pytest.raises(ValueError):
+        profile_images.image_path("upload:../../other")
+    assert not list(tmp_path.iterdir())
 
 
 def test_public_profile_shows_automatic_and_opted_in_custom_lists(account_db):

@@ -36,6 +36,7 @@ from backend.models import (
     Text,
     User,
 )
+from backend.profile_images import image_path
 
 HANDLE = re.compile(r"[a-z0-9][a-z0-9_.]{2,29}")
 NOTE_LIMIT = 500
@@ -75,8 +76,10 @@ def update_profile(
     bio, image_url = bio.strip(), image_url.strip()
     if len(bio) > 500:
         raise ValueError("Beschreibung ist länger als 500 Zeichen.")
-    if image_url:
-        url = urlsplit(image_url)
+    if image_url.startswith("upload:"):
+        image_path(image_url)
+    elif image_url:
+        url = urlsplit(image_url.removeprefix("google:"))
         if len(image_url) > 2000 or url.scheme != "https" or not url.hostname or url.username or url.password:
             raise ValueError("Profilbild braucht eine öffentliche HTTPS-Bildadresse ohne Zugangsdaten.")
     if handle and session.exec(select(User.id).where(User.handle == handle, User.id != user_id)).first():

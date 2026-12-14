@@ -5,6 +5,7 @@ Every function takes the authenticated user's ID and scopes all reads/writes to 
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import uuid
 from typing import Any
@@ -12,7 +13,7 @@ from typing import Any
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, delete, func, select
 
-from backend import social
+from backend import profile_images, social
 from backend.date_precision import DatePrecision, date_interval, format_date, parse_date
 from backend.models import (
     Friendship,
@@ -469,13 +470,19 @@ def export_personal_data(session: Session, user_id: uuid.UUID) -> dict[str, Any]
         "outings": select(Outing).where(Outing.organizer_id == user_id),
         "invitations": select(OutingGuest).where(OutingGuest.user_id == user_id),
     }
+    profile = user.model_dump(
+        mode="json", include={"id", "handle", "display_name", "bio", "image_url", "share_with_friends"}
+    )
+    if path := profile_images.image_path(user.image_url):
+        profile["image_url"] = None
+        profile["image_data"] = "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+    elif user.image_url:
+        profile["image_url"] = user.image_url.removeprefix("google:")
     return {
         "format": "abendzettel.personal-data",
         "version": 1,
         "exported_at": dt.datetime.now(dt.UTC).isoformat(),
-        "profile": user.model_dump(
-            mode="json", include={"id", "handle", "display_name", "bio", "image_url", "share_with_friends"}
-        ),
+        "profile": profile,
         **{key: [row.model_dump(mode="json") for row in session.exec(query).all()] for key, query in queries.items()},
     }
 

@@ -4,13 +4,13 @@ from urllib.parse import quote
 
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
+from sqlmodel import select
 
-from backend import library, social
+from backend import library, profile_images, social
 from backend.models import User
 from backend.user_management import get_session
 from frontend.auth import login_button, principal
 from frontend.i18n import gettext_text as _
-from frontend.views.personal import save
 from frontend.views.settings import render_verified_toggle
 
 logger = logging.getLogger(__name__)
@@ -19,6 +19,8 @@ st.title(_("Profile"))
 user = principal()
 if st.session_state.get("_account_deleted"):
     st.success(_("Your account and private collection have been deleted."))
+    if st.session_state.get("_profile_image_delete_failed"):
+        st.warning("Das Profilbild konnte nicht gelöscht werden. Bitte kontaktiere die Betreiber.")
 
 account, settings = st.tabs([_("Account"), _("Settings")])
 with account:
@@ -53,23 +55,61 @@ with account:
             bio = st.text_area(
                 "Kurzbeschreibung (öffentlich)", value=account_row.bio or "" if account_row else "", max_chars=500
             )
-            image_url = st.text_input(
-                "Profilbild (öffentliche HTTPS-Bildadresse)",
-                value=account_row.image_url or "" if account_row else "",
-                max_chars=2000,
-                help="Das Bild wird direkt vom Browser geladen. Der Bildanbieter erhält dabei die IP-Adresse.",
+            google_picture = (
+                st.user.get("picture")
+                if st.user.get("iss") in {"https://accounts.google.com", "accounts.google.com"}
+                else None
             )
+            choices = ["Beibehalten", "Entfernen", "Hochladen"]
+            if isinstance(google_picture, str) and google_picture:
+                choices.append("Google-Profilbild")
+            image_choice = st.selectbox("Profilbild", choices)
+            uploaded = st.file_uploader(
+                "Neues Profilbild (JPEG, PNG oder WebP, max. 5 MB)",
+                type=["jpg", "jpeg", "png", "webp"],
+                max_upload_size=5,
+            )
+            st.caption("Das Google-Profilbild wird direkt von Google geladen; Google erhält dabei die IP-Adresse.")
             if st.form_submit_button("Profil speichern", icon=":material/save:"):
-                save(
-                    social.update_profile,
-                    user.id,
-                    handle,
-                    display_name,
-                    share,
-                    bio,
-                    image_url,
-                    done="Profil gespeichert",
-                )
+                new_image = None
+                try:  # ruff: ignore[too-many-statements-in-try-clause]
+                    with get_session() as session:
+                        locked = session.exec(select(User).where(User.id == user.id).with_for_update()).first()
+                        if locked is None:
+                            raise ValueError("Konto nicht gefunden.")
+                        old_image = locked.image_url
+                        image_url = old_image or ""
+                        if image_choice == "Entfernen":
+                            image_url = ""
+                        elif image_choice == "Google-Profilbild":
+                            image_url = f"google:{google_picture}"
+                        elif image_choice == "Hochladen":
+                            if uploaded is None:
+                                raise ValueError("Bitte ein Profilbild auswählen.")
+                            new_image = profile_images.store_image(uploaded.getvalue())
+                            image_url = new_image
+                        social.update_profile(session, user.id, handle, display_name, share, bio, image_url)
+                        session.commit()
+                except (ValueError, SQLAlchemyError, OSError) as error:
+                    if new_image:
+                        try:
+                            profile_images.remove_image(new_image)
+                        except OSError:
+                            logger.exception("Could not remove uncommitted profile image")
+                    if isinstance(error, ValueError):
+                        st.error(str(error))
+                    else:
+                        logger.exception("Profile save failed")
+                        st.error("Speichern fehlgeschlagen. Bitte erneut versuchen.")
+                else:
+                    try:
+                        if old_image != image_url:
+                            profile_images.remove_image(old_image)
+                    except OSError:
+                        logger.exception("Could not remove replaced profile image")
+                        st.warning("Profil gespeichert, aber das alte Profilbild konnte nicht gelöscht werden.")
+                    else:
+                        st.toast("Profil gespeichert", icon=":material/check:")
         st.caption(
             "Dein Tagebuch und Rezensionen bleiben privat. Sterne werden anonym ab vier Bewertungen zusammengefasst."
             if not (account_row and account_row.share_with_friends)
@@ -115,7 +155,7 @@ with settings:
                     mime="application/json",
                     on_click="ignore",
                 )
-            except ValueError, SQLAlchemyError:
+            except ValueError, SQLAlchemyError, OSError:
                 logger.exception("Personal data export failed")
                 st.error("Export fehlgeschlagen. Bitte erneut versuchen.")
         st.subheader(_("Delete account"))
@@ -137,6 +177,8 @@ with settings:
                 st.stop()
             try:
                 with get_session() as session:
+                    locked = session.exec(select(User).where(User.id == user.id).with_for_update()).first()
+                    old_image = locked.image_url if locked else None
                     library.delete_account(session, user.id)
                     session.commit()
             except ValueError as error:
@@ -145,8 +187,15 @@ with settings:
                 logger.exception("Account deletion failed")
                 st.error(_("Account deletion failed. Please reload and try again."))
             else:
+                image_delete_failed = False
+                try:
+                    profile_images.remove_image(old_image)
+                except OSError:
+                    logger.exception("Could not remove deleted account's profile image")
+                    image_delete_failed = True
                 st.session_state.clear()
                 st.session_state["_account_deleted"] = True
+                st.session_state["_profile_image_delete_failed"] = image_delete_failed
                 if st.user.get("is_logged_in"):
                     st.logout()
                 st.rerun()

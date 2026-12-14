@@ -93,6 +93,11 @@ production Compose override on the server as described below, then redeploy to
 apply the mount or changes to the secrets file. The crawler worker does not
 receive the secrets.
 
+Profile uploads live in the ignored `data/profile-images` directory, bind-mounted
+into the app container. Create it writable by container UID 999 before deployment:
+`sudo install -d -m 700 -o 999 -g 999 data/profile-images`. Back it up alongside
+the database; database backups do not include uploaded images.
+
 New sign-ins are readers. The **Verwaltung** pages are shown only to admins.
 Admins also see an edit icon beside the title on theatre, person, production
 and text detail pages; it opens the corresponding management page with that

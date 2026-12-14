@@ -70,8 +70,9 @@ Nur nach Aktivierung der Freundesfreigabe sehen bestätigte Freunde einzelne
 Besuche, Bewertungen und Wünsche. Ein gewählter öffentlicher Nutzername macht
 Anzeigename, optionales Profilbild, Kurzbeschreibung und erreichte Erfolge über
 einen teilbaren Profillink sichtbar; das Entfernen des Nutzernamens deaktiviert
-diesen Link. Externe Profilbilder lädt der Browser ohne Herkunftsseite direkt
-vom Bildanbieter, der dabei die IP-Adresse erhält.
+diesen Link. Hochgeladene Profilbilder werden auf unserem Server gespeichert.
+Ein gewähltes Google-Profilbild lädt der Browser ohne Herkunftsseite direkt
+von Google, das dabei die IP-Adresse erhält.
 
 Für die Rückkehr zur gewählten Aktion nach der Anmeldung wird das Ziel für
 höchstens eine Stunde im Sitzungsspeicher desselben Browser-Tabs gespeichert

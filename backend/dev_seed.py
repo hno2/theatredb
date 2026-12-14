@@ -81,7 +81,6 @@ def _seed(session: Session) -> bool:
             handle=f"dev_seed_{name.lower()}",
             display_name=name,
             bio="Theater entdecken, Eindrücke sammeln und gemeinsam Vorstellungen besuchen.",
-            image_url="https://placehold.co/128x128.png?text=Theater",
             share_with_friends=True,
         )
         for name in ("Mara", "Noah", "Alex")
