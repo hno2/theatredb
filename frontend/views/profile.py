@@ -1,4 +1,6 @@
+import json
 import logging
+from urllib.parse import quote
 
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
@@ -32,7 +34,9 @@ with account:
                 value=account_row.handle or "" if account_row else "",
                 max_chars=31,
                 placeholder="z. B. theaterfan",
-                help="Öffentlich und eindeutig. Freundinnen und Freunde finden dich nur über den genauen Nutzernamen.",
+                help="Ein Nutzername macht dein Profil mit Bild, Beschreibung, erreichten Erfolgen und "
+                "den Listen „Angeschaut“, „Bewertet“ sowie freigegebenen eigenen Listen öffentlich. "
+                "Leer lassen, um das öffentliche Profil zu deaktivieren.",
             )
             display_name = st.text_input(
                 "Anzeigename",
@@ -46,6 +50,15 @@ with account:
                 help="Besuche, Sterne, Merkliste und Erfolge für bestätigte Freunde sichtbar machen. "
                 "Rezensionen bleiben immer privat.",
             )
+            bio = st.text_area(
+                "Kurzbeschreibung (öffentlich)", value=account_row.bio or "" if account_row else "", max_chars=500
+            )
+            image_url = st.text_input(
+                "Profilbild (öffentliche HTTPS-Bildadresse)",
+                value=account_row.image_url or "" if account_row else "",
+                max_chars=2000,
+                help="Das Bild wird direkt vom Browser geladen. Der Bildanbieter erhält dabei die IP-Adresse.",
+            )
             if st.form_submit_button("Profil speichern", icon=":material/save:"):
                 save(
                     social.update_profile,
@@ -53,13 +66,26 @@ with account:
                     handle,
                     display_name,
                     share,
+                    bio,
+                    image_url,
                     done="Profil gespeichert",
                 )
         st.caption(
-            _("Your collection, ratings and reviews are private.")
+            "Dein Tagebuch und Rezensionen bleiben privat. Sterne werden anonym ab vier Bewertungen zusammengefasst."
             if not (account_row and account_row.share_with_friends)
             else "Bestätigte Freunde sehen deine Besuche, Sterne, Merkliste und Erfolge. Rezensionen bleiben privat."
         )
+        st.caption(
+            "„Angeschaut“ und „Bewertet“ sind automatisch im öffentlichen Profil sichtbar. "
+            "Eigene Listen kannst du unter Meine Sammlung → Listen einzeln für dein Profil freigeben. "
+            "Rezensionen und Besuchsdaten werden dabei nicht veröffentlicht."
+        )
+        if account_row and account_row.handle:
+            st.link_button(
+                "Öffentliches Profil ansehen / teilen",
+                f"nutzer?name={quote(account_row.handle)}",
+                icon=":material/share:",
+            )
         st.page_link("views/collection.py", label=_("My collection"), icon=":material/bookmarks:")
         st.page_link("views/social.py", label=_("Friends"), icon=":material/group:")
 
@@ -74,6 +100,24 @@ with settings:
     render_verified_toggle("_profile_verified_only")
 
     if user is not None:
+        st.subheader("Persönliche Daten exportieren")
+        st.caption(
+            "Private JSON-Datei mit Profil, Besuchen, Lektüren, Bewertungen, Rezensionen, Listen und Sozialdaten."
+        )
+        if st.button("Export vorbereiten", key="prepare_personal_export"):
+            try:
+                with get_session() as session:
+                    data = library.export_personal_data(session, user.id)
+                st.download_button(
+                    "Private JSON-Datei herunterladen",
+                    json.dumps(data, ensure_ascii=False, indent=2),
+                    file_name="abendzettel-personal-data.json",
+                    mime="application/json",
+                    on_click="ignore",
+                )
+            except ValueError, SQLAlchemyError:
+                logger.exception("Personal data export failed")
+                st.error("Export fehlgeschlagen. Bitte erneut versuchen.")
         st.subheader(_("Delete account"))
         st.warning(
             _(

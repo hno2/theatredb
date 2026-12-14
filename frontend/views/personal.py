@@ -3,42 +3,74 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import uuid
 from collections.abc import Callable
+from html import escape
 from urllib.parse import quote
 
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
-from backend import library
+from backend import library, social
+from backend.models import LibraryVisit
 from backend.user_management import get_session
 from frontend.auth import Principal, login_button, principal
 
 NUDGE = "Anmelden, damit Merkliste, Sterne und Rezensionen erhalten bleiben."
+logger = logging.getLogger(__name__)
 _STAR_PATH = "M12 2L15.1 8.3L22 9.3L17 14.2L18.2 21L12 17.8L5.8 21L7 14.2L2 9.3L8.9 8.3Z"
 
 
-def render_rating(rating: int) -> None:
-    """Show the shared star shape at one size, with an explicit numeric rating."""
+def render_rating(rating: float, *, label: str = "Deine Bewertung", count: int | None = None) -> None:
+    """Render continuous star fills, not rounded half-stars, with an accessible numeric label."""
     stars = []
     for index in range(5):
-        fill = "black" if index < rating else "none"
-        svg = quote(
-            f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='{fill}' "
+        percent = min(1, max(0, rating - index)) * 100
+        outline = quote(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' "
             f"stroke='black' stroke-width='1.5'><path d='{_STAR_PATH}'/></svg>",
             safe="",
         )
-        stars.append(
-            f'<span aria-hidden="true" data-filled="{str(index < rating).lower()}" '
-            'style="display:block;width:1em;height:1em;background:currentColor;'
-            f'mask:url(&quot;data:image/svg+xml,{svg}&quot;) center / contain no-repeat;"></span>'
+        filled = quote(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
+            "<defs><linearGradient id='fill' gradientUnits='objectBoundingBox'>"
+            f"<stop offset='{percent:g}%' stop-color='black'/>"
+            f"<stop offset='{percent:g}%' stop-color='black' stop-opacity='0'/>"
+            f"</linearGradient></defs><path d='{_STAR_PATH}' fill='url(#fill)'/></svg>",
+            safe="",
         )
+        stars.append(
+            f'<span aria-hidden="true" data-filled="{str(percent == 100).lower()}" data-fill="{percent:g}" '
+            'style="display:block;width:1em;height:1em;position:relative;">'
+            '<span style="position:absolute;inset:0;background:currentColor;'
+            f'mask:url(&quot;data:image/svg+xml,{outline}&quot;) center / contain no-repeat;"></span>'
+            '<span style="position:absolute;inset:0;background:currentColor;'
+            f'mask:url(&quot;data:image/svg+xml,{filled}&quot;) center / contain no-repeat;"></span></span>'
+        )
+    text = f"{label}: {rating:g} von 5 Sternen" + (f" · {count} Bewertungen" if count is not None else "")
+    prefix = "Ø" if count is not None else ("Du" if label == "Deine Bewertung" else label)
+    value = f"{rating:g}".replace(".", ",")
+    total = f'<span class="rating-count" style="opacity:.7">#{count}</span>' if count is not None else ""
     st.html(
-        f'<span aria-label="{rating} von 5 Sternen" '
-        'style="display:flex;align-items:center;gap:.25rem;font-size:.875rem;line-height:1;white-space:nowrap;">'
-        f'<span style="display:flex;">{"".join(stars)}</span><span>{rating}/5</span></span>',
+        f'<span class="rating-summary" role="img" aria-label="{escape(text)}" title="{escape(text)}" '
+        f'data-average="{str(count is not None).lower()}" '
+        'style="display:inline-flex;max-width:100%;color:var(--st-text-color);opacity:.75;'
+        'font-size:.875rem;line-height:1.4;">'
+        '<span aria-hidden="true" style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;min-width:0;">'
+        f'<span style="overflow-wrap:anywhere;">{escape(prefix)} <span class="rating-value">{value}</span></span>'
+        f'<span style="display:flex;">{"".join(stars)}</span>{total}</span></span>',
         width="content",
     )
+
+
+def render_rating_summary(kind: str, target_id: str | uuid.UUID) -> None:
+    """Keep the public aggregate in the card or detail metadata, not inside personal controls."""
+    with get_session() as session:
+        summary = library.rating_summary(session, kind, target_id)
+    if summary:
+        render_rating(summary[0], label="Durchschnitt", count=summary[1])
 
 
 def save(action: Callable, *args: object, done: str, on_success: Callable[[], None] | None = None) -> None:
@@ -49,15 +81,22 @@ def save(action: Callable, *args: object, done: str, on_success: Callable[[], No
             session.commit()
     except ValueError as error:
         st.toast(str(error), icon=":material/error:")
+        st.error(str(error))
+    except SQLAlchemyError:
+        logger.exception("Personal data write failed")
+        st.error("Speichern fehlgeschlagen. Bitte erneut versuchen; deine Eingabe bleibt erhalten.")
     else:
         if on_success:
             on_success()
         st.toast(done, icon=":material/check:")
 
 
-def _nudge(key: str) -> None:
+def _nudge(key: str, kind: str, target_id: str | uuid.UUID, action: str) -> None:
     st.caption(NUDGE)
-    login_button(key)
+    st.caption(
+        "Rezensionen und Tagebuch bleiben privat. Sterne fließen anonym ab vier Bewertungen in den Durchschnitt ein."
+    )
+    login_button(key, intent={"kind": kind, "target": str(target_id), "action": action})
 
 
 def _visit_form(
@@ -68,17 +107,39 @@ def _visit_form(
     def submit() -> None:
         chosen = st.session_state.get(f"{key}_production")
         target_kind, target = ("production", uuid.UUID(chosen)) if chosen else (kind, target_id)
-        save(
-            library.add_visit,
-            user.id,
-            target_kind,
-            target,
-            visit_kind,
-            st.session_state[f"{key}_date"],
-            done="Gespeichert",
-        )
+        day = st.session_state[f"{key}_date"]
+        precision = st.session_state[f"{key}_precision"]
+        if day and precision != "day":
+            day = day.isoformat()[: 4 if precision == "year" else 7]
 
-    with st.form(key, clear_on_submit=True, border=False):
+        def add(session: Session) -> None:
+            previous = library.status(session, user.id, target_kind, target)
+            visit = library.add_visit(
+                session,
+                user.id,
+                target_kind,
+                target,
+                visit_kind,
+                day,
+                venue=st.session_state[f"{key}_venue"],
+            )
+            st.session_state["_new_visit_id"] = str(visit.id)
+            st.session_state["_duplicate_visit"] = any(
+                other.visited_on == visit.visited_on and (other.date_precision or "day") == visit.date_precision
+                for other in previous["reads" if visit_kind == "read" else "watches"]
+                if visit.visited_on is not None
+            )
+
+        def reveal() -> None:
+            st.session_state["_undo_visit"] = st.session_state.pop("_new_visit_id")
+            st.session_state["_visit_saved"] = True
+            st.query_params["tab"] = "tagebuch"
+            for field in ("diary_search", "diary_kind", "diary_theatre", "diary_year", "diary_rated"):
+                st.session_state.pop(field, None)
+
+        save(add, done="Im Tagebuch gespeichert", on_success=reveal)
+
+    with st.container(border=False):
         if options:
             st.selectbox(
                 "Welche Produktion?",
@@ -89,13 +150,93 @@ def _visit_form(
                 key=f"{key}_production",
             )
         st.date_input("Wann?", value=None, max_value=dt.date.today(), key=f"{key}_date", format="DD.MM.YYYY")
-        st.form_submit_button("Speichern", icon=":material/add:", on_click=submit)
+        st.selectbox(
+            "Datumsgenauigkeit",
+            ["day", "month", "year"],
+            format_func={"day": "Genauer Tag", "month": "Nur Monat", "year": "Nur Jahr"}.__getitem__,
+            key=f"{key}_precision",
+        )
+        st.text_input("Spielort (optional)", max_chars=200, key=f"{key}_venue")
+        st.button("Speichern", key=f"{key}_submit", icon=":material/add:", on_click=submit)
+    with get_session() as session:
+        chosen = st.session_state.get(f"{key}_production")
+        current = library.status(
+            session, user.id, "production" if chosen else kind, uuid.UUID(chosen) if chosen else target_id
+        )
+    day = st.session_state.get(f"{key}_date")
+    if (
+        day
+        and st.session_state[f"{key}_precision"] == "day"
+        and any(
+            visit.visited_on == day and (visit.date_precision or "day") == "day"
+            for visit in current["reads" if visit_kind == "read" else "watches"]
+        )
+    ):
+        st.warning("An diesem Tag schon eingetragen. Nochmals speichern fügt einen separaten Besuch hinzu.")
+
+
+def visit_feedback(user: Principal, *, key: str) -> None:
+    """Keep the last successful addition reversible without touching other visits."""
+    visit_id = st.session_state.get("_undo_visit")
+    if not visit_id:
+        return
+    st.success("Im Tagebuch gespeichert. Bewertung und Rezension bleiben unabhängig vom Besuch.")
+    if st.session_state.get("_duplicate_visit"):
+        st.warning("An diesem Datum gibt es bereits einen Eintrag. Der weitere Besuch wurde separat gespeichert.")
+
+    def clear() -> None:
+        st.session_state.pop("_undo_visit", None)
+        st.session_state.pop("_visit_saved", None)
+
+    st.button(
+        "Letzten Eintrag rückgängig machen",
+        key=f"{key}_undo_visit",
+        on_click=save,
+        args=(library.delete_visit, user.id, uuid.UUID(visit_id)),
+        kwargs={"done": "Rückgängig gemacht", "on_success": clear},
+    )
+    if key != "collection":
+        st.page_link("views/collection.py", label="Im Tagebuch ansehen", query_params={"tab": "tagebuch"})
+
+
+def visit_edit(user: Principal, visit: LibraryVisit, *, prefix: str = "") -> None:
+    """Accessible correction controls for a single diary event."""
+    key = f"{prefix}edit_{visit.id}"
+    with st.popover("Besuch bearbeiten", icon=":material/edit:"):
+        day = st.date_input(
+            "Datum", value=visit.visited_on, max_value=dt.date.today(), format="DD.MM.YYYY", key=f"{key}_date"
+        )
+        precision = st.selectbox(
+            "Datumsgenauigkeit",
+            ["day", "month", "year"],
+            index=["day", "month", "year"].index(visit.date_precision or "day"),
+            format_func={"day": "Genauer Tag", "month": "Nur Monat", "year": "Nur Jahr"}.__getitem__,
+            key=f"{key}_precision",
+        )
+        venue = st.text_input("Spielort (optional)", value=visit.venue or "", max_chars=200, key=f"{key}_venue")
+        raw = day.isoformat()[: {"day": 10, "month": 7, "year": 4}[precision]] if day else None
+        st.button(
+            "Änderungen speichern",
+            key=f"{key}_save",
+            on_click=save,
+            args=(library.update_visit, user.id, visit.id, raw, venue),
+            kwargs={"done": "Besuch aktualisiert"},
+        )
+        st.button(
+            "Eintrag löschen",
+            key=f"{key}_delete",
+            on_click=save,
+            args=(library.delete_visit, user.id, visit.id),
+            kwargs={"done": "Gelöscht"},
+        )
 
 
 def _visits(user: Principal, visits: list, label: str, *, prefix: str = "") -> None:
     for visit in visits:
         left, right = st.columns([4, 1], vertical_alignment="center")
-        left.caption(f"{label} {visit.visited_on.strftime('%d.%m.%Y') if visit.visited_on else '(ohne Datum)'}")
+        left.caption(f"{label} {library.visit_date_label(visit)}" + (f" · {visit.venue}" if visit.venue else ""))
+        with left:
+            visit_edit(user, visit, prefix=prefix)
         right.button(
             "",
             icon=":material/delete:",
@@ -132,6 +273,12 @@ def _opinion_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict,
     if not st.session_state.get(f"{key}_review_failed"):
         st.session_state[f"{key}_review"] = state["review"] or ""
 
+    star = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='{_STAR_PATH}'/></svg>", safe="")
+    st.html(
+        f'<style>.st-key-{key}_stars [data-testid="stFeedbackButtonActive"] span:has(> img) '
+        f'{{ background: currentColor; opacity: .75; mask: url("data:image/svg+xml,{star}") center / contain no-repeat; }}'
+        f'.st-key-{key}_stars [data-testid="stFeedbackButtonActive"] img {{ visibility: hidden; }}</style>'
+    )
     st.markdown("**Deine Bewertung**")
     st.feedback(
         "stars",
@@ -146,14 +293,36 @@ def _opinion_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict,
         placeholder="Was möchtest du festhalten?",
         on_change=submit,
         args=("review",),
+        persist_state="session",
     )
-    st.caption("Privat · Änderungen werden automatisch gespeichert.")
+    if state["rating"] is not None:
+
+        def clear_rating(session: Session) -> None:
+            current = library.status(session, user.id, kind, target_id)
+            library.set_opinion(session, user.id, kind, target_id, None, current["review"])
+
+        st.button(
+            "Bewertung löschen",
+            key=f"{key}_clear",
+            on_click=save,
+            args=(clear_rating,),
+            kwargs={"done": "Bewertung gelöscht"},
+        )
+    st.caption("Rezension privat · Sterne anonym im Durchschnitt ab vier Bewertungen. Automatisch gespeichert.")
+    if kind == "production":
+        st.caption(
+            "Eine Rezension oder Bewertung markiert diese Produktion als gesehen. "
+            "Die Listen „Angeschaut“ und „Bewertet“ zeigen Titel öffentlich in deinem Profil, sobald du einen "
+            "öffentlichen Nutzernamen hast."
+        )
 
 
 def _playlist_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict, *, prefix: str = "") -> None:
     key = f"{prefix}list_{user.id}_{target_id}"
     with get_session() as session:
-        lists = {str(item.id): item.name for item in library.playlists(session, user.id)}
+        playlists = library.playlists(session, user.id)
+    lists = {str(item.id): item.name for item in playlists if not item.system_kind}
+    automatic = [item.name for item in playlists if item.system_kind and item.id in state["playlists"]]
 
     def add(session: Session, name: str) -> None:
         playlist_id = library.create_playlist(session, user.id, name).id
@@ -170,9 +339,12 @@ def _playlist_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict
         save(add, value, done="Zur Liste hinzugefügt", on_success=clear)
 
     st.markdown("**In Listen sammeln**")
+    if automatic:
+        st.caption("Automatisch in: " + ", ".join(automatic) + " · nicht bearbeitbar")
     selected = [lists[str(playlist_id)] for playlist_id in state["playlists"] if str(playlist_id) in lists]
     if selected:
         st.caption("Bereits in: " + ", ".join(sorted(selected)))
+    st.caption("Vorhandene Liste auswählen. Ein neuer Name legt eine neue Liste an.")
     st.selectbox(
         "Liste suchen oder erstellen",
         list(lists.values()),
@@ -181,6 +353,7 @@ def _playlist_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict
         accept_new_options=True,
         key=f"{key}_pick",
         on_change=submit,
+        format_func=lambda name: ("✓ " if name in selected else "") + name,
     )
     st.caption("Liste auswählen oder neuen Namen mit Enter bestätigen.")
 
@@ -196,7 +369,7 @@ def render_collection_actions(user: Principal, entry: dict, key: str) -> None:
 
 
 def render_card_actions(production_id: str | uuid.UUID) -> None:
-    """Icon-only Gesehen / Merken / Bewerten / Liste; hidden for anonymous visitors."""
+    """Signed-in Gesehen / Merken / Bewerten / Liste controls."""
     user = principal()
     if user is None:
         return
@@ -260,8 +433,9 @@ def _render_card_actions(user: Principal, kind: str, target_id: uuid.UUID, state
                 styles.append(f"{selector} {{ color: #1d5c4a; }}")
                 continue
             svg = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>{shape}</svg>", safe="")
+            color = "var(--st-text-color)" if action == "rating" else "var(--st-green-color, #1d5c4a)"
             styles.append(
-                f"{selector} {{ color: var(--st-green-color, #1d5c4a); font-size: 0; }}"
+                f"{selector} {{ color: {color}; font-size: 0; }}"
                 f'{selector}::after {{ content: ""; position: absolute; inset: 0; '
                 "width: 1rem; height: 1rem; background: currentColor; "
                 f'mask: url("data:image/svg+xml,{svg}") center / contain no-repeat; }}'
@@ -309,6 +483,19 @@ def _render_card_actions(user: Principal, kind: str, target_id: uuid.UUID, state
 def render_actions(kind: str, target_id: str | uuid.UUID, productions: dict[str, str] | None = None) -> None:
     """Merken / Gelesen / Gesehen / Bewerten / Liste; anonymous visitors get a gentle login nudge instead."""
     user = principal()
+    if user and (intent := st.session_state.pop("_collection_intent", None)):
+        st.info(f"Willkommen zurück. „{intent}“ ist unten verfügbar; bitte bestätige deine Eingabe dort.")
+    if user:
+        visit_feedback(user, key=f"detail_{kind}_{target_id}")
+    render_rating_summary(kind, target_id)
+    if user and kind == "production":
+        with get_session() as session:
+            friends = social.friend_ratings(session, user.id, uuid.UUID(str(target_id)))
+        if friends:
+            with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+                st.caption("Freunde", width="content")
+                for name, rating in friends:
+                    render_rating(rating, label=name)
     row = st.columns(5 if kind == "text" else 4)
     if user is None:
         labels = [
@@ -320,7 +507,7 @@ def render_actions(kind: str, target_id: str | uuid.UUID, productions: dict[str,
         ]
         for column, (label, icon) in zip(row, labels, strict=True):
             with column.popover(label, icon=icon, help=label, width="stretch"):
-                _nudge(f"nudge_{label}_{target_id}")
+                _nudge(f"nudge_{label}_{target_id}", kind, target_id, label)
         return
     target_id = uuid.UUID(str(target_id))
     with get_session() as session:
@@ -364,10 +551,10 @@ def render_actions(kind: str, target_id: str | uuid.UUID, productions: dict[str,
         _visit_form(user, kind, target_id, "watched", productions or {})
     rating = state["rating"]
     with row[-2].popover(
-        "★" * rating if rating else "Bewerten",
+        f"Du: {rating} ★" if rating else "Bewerten",
         icon=None if rating else ":material/star_border:",
-        type="primary" if rating or state["review"] else "secondary",
-        help=f"{rating} von 5 Sternen" if rating else "Sterne und Rezension",
+        type="secondary",
+        help=f"Deine Bewertung: {rating} von 5 Sternen" if rating else "Sterne und Rezension",
         width="stretch",
     ):
         _opinion_form(user, kind, target_id, state)

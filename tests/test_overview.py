@@ -258,7 +258,10 @@ def test_quality_filter_keeps_map_directory_and_missing_positions_consistent(
     assert set(app.dataframe[0].value["name"]) == {"Bühne [Mitte]", "Ohne Position"}
     assert list(app.dataframe[0].value.columns) == ["name", "city", "country", "detail"]
     assert not app.get("badge")
-    points = json.loads(app.get("bidi_component")[0].proto.json)["points"]
+    map_component = next(
+        element for element in app.get("bidi_component") if element.key and element.key.startswith("theater_map_")
+    )
+    points = json.loads(map_component.proto.json)["points"]
     assert [row["name"] for row in points] == ["Bühne [Mitte]"]
     app.text_input[0].set_value("Wien").run()
     assert not app.exception

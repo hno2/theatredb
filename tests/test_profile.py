@@ -9,8 +9,9 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 from streamlit.testing.v1 import AppTest
 
-from backend import library, user_management
+from backend import library, social, user_management
 from backend.models import LibraryEntry, LibraryVisit, Playlist, PlaylistItem, Production, Text, User
+from frontend.auth import Principal
 
 APP = Path(__file__).resolve().parents[1] / "frontend" / "app.py"
 PRIVATE_TABLES = (User, LibraryEntry, LibraryVisit, Playlist, PlaylistItem)
@@ -31,8 +32,8 @@ def account_db(db, monkeypatch):
             library.create_playlist(session, user.id, "Empty")
             for kind, target, visit in (("text", text.id, "read"), ("production", production.id, "watched")):
                 library.set_want(session, user.id, kind, target, True)
-                library.set_opinion(session, user.id, kind, target, 4, "Private review")
                 library.add_visit(session, user.id, kind, target, visit, None)
+                library.set_opinion(session, user.id, kind, target, 4, "Private review")
                 library.add_to_playlist(session, user.id, playlist.id, kind, target)
             session.commit()
         owner_id, other_id = owner.id, other.id
@@ -75,7 +76,7 @@ def test_delete_account_removes_only_owner_data_with_foreign_keys(account_db):
         assert all(entry.user_id == other and entry.review == "Private review" for entry in entries)
         assert len(session.exec(select(LibraryVisit)).all()) == 2
         assert len(session.exec(select(PlaylistItem)).all()) == 2
-        assert len(session.exec(select(Playlist)).all()) == 2
+        assert len(session.exec(select(Playlist)).all()) == 4
         assert len(session.exec(select(Text)).all()) == 1
         assert len(session.exec(select(Production)).all()) == 1
 
@@ -123,6 +124,50 @@ def test_anonymous_profile_has_settings_but_cannot_delete(account_db, monkeypatc
     assert {toggle.key for toggle in app.toggle} == {"_language_english", "focus", "_profile_verified_only"}
     assert _snapshot(engine) == before
     logout.assert_not_called()
+
+
+def test_public_profile_is_shareable_without_private_diary_and_can_request_friend(account_db, monkeypatch):
+    engine, owner, other = account_db
+    with Session(engine) as session:
+        social.update_profile(session, owner, "owner", "Owner", False, "Theaterfan", "")
+        social.update_profile(session, other, "visitor", "Visitor", False)
+        session.commit()
+    app = AppTest.from_file(APP, default_timeout=15).run()
+    app.switch_page("views/public_profile.py")
+    app.query_params["name"] = "owner"
+    app.run()
+    assert not app.exception
+    assert any(text.value == "Theaterfan" for text in app.text)
+    assert not any("Private review" in text.value for text in app.text)
+    assert not any(button.label == "Freund hinzufügen" for button in app.button)
+    monkeypatch.setattr("frontend.auth.current_user", lambda: Principal(other, "Visitor", False))
+    app.run()
+    next(button for button in app.button if button.label == "Freund hinzufügen").click().run()
+    assert not app.exception
+    with Session(engine) as session:
+        [row] = social.friends(session, other)
+        assert row["user_id"] == owner and row["state"] == "outgoing"
+    assert any("Anfrage gesendet" in caption.value for caption in app.caption)
+
+
+def test_public_profile_shows_automatic_and_opted_in_custom_lists(account_db):
+    engine, owner, _ = account_db
+    with Session(engine) as session:
+        social.update_profile(session, owner, "owner", "Owner", False)
+        custom = session.exec(select(Playlist).where(Playlist.user_id == owner, Playlist.name == "Favourites")).one()
+        library.set_playlist_public(session, owner, custom.id, True)
+        session.commit()
+    app = AppTest.from_file(APP, default_timeout=15).run()
+    app.switch_page("views/public_profile.py")
+    app.query_params["name"] = "owner"
+    app.run()
+    assert not app.exception
+    assert {row.label for row in app.expander} == {"Angeschaut (1)", "Bewertet (1)", "Favourites (2)"}
+    markup = "\n".join(row.value for row in app.markdown)
+    assert "Shared production" in markup and "Shared text" in markup
+    assert "Private review" not in markup
+    assert not any((button.key or "").startswith(("move_", "rm_", "rename_", "del_list_")) for button in app.button)
+    assert not app.feedback and not app.date_input
 
 
 @pytest.mark.parametrize(("signed_in", "label"), [(False, "Einstellungen"), (True, "Owner")])

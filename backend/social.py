@@ -1,7 +1,8 @@
 """Profiles, friends, followed theatres, shared outings, achievements and the friends feed.
 
-Private by default: friends only see visits, wishes and achievements of users who enabled
-`share_with_friends`. Reviews always stay private. Feed and achievements are derived from the
+Diaries are private by default: friends only see visits, individual stars and wishes of users who
+enabled `share_with_friends`. A chosen handle publishes the profile, earned achievements and public
+list titles, never diary details or reviews. Feed and achievements are derived from the
 diary on every read, so deleting a visit or turning sharing off takes effect immediately.
 Every function takes the authenticated user's ID and scopes writes to it. Callers commit.
 """
@@ -13,6 +14,7 @@ import re
 import uuid
 from collections import defaultdict
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
@@ -52,7 +54,13 @@ def _normalize_handle(value: str) -> str:
 
 
 def update_profile(
-    session: Session, user_id: uuid.UUID, handle: str, display_name: str, share_with_friends: bool
+    session: Session,
+    user_id: uuid.UUID,
+    handle: str,
+    display_name: str,
+    share_with_friends: bool,
+    bio: str = "",
+    image_url: str = "",
 ) -> None:
     """Set the public handle (unique, lowercase), display name and sharing preference."""
     user = session.get(User, user_id)
@@ -64,9 +72,17 @@ def update_profile(
     display_name = " ".join(display_name.split())
     if len(display_name) > 80:
         raise ValueError("Anzeigename ist länger als 80 Zeichen.")
+    bio, image_url = bio.strip(), image_url.strip()
+    if len(bio) > 500:
+        raise ValueError("Beschreibung ist länger als 500 Zeichen.")
+    if image_url:
+        url = urlsplit(image_url)
+        if len(image_url) > 2000 or url.scheme != "https" or not url.hostname or url.username or url.password:
+            raise ValueError("Profilbild braucht eine öffentliche HTTPS-Bildadresse ohne Zugangsdaten.")
     if handle and session.exec(select(User.id).where(User.handle == handle, User.id != user_id)).first():
         raise ValueError("Dieser Nutzername ist schon vergeben.")
     user.handle, user.display_name, user.share_with_friends = handle or None, display_name or None, share_with_friends
+    user.bio, user.image_url = bio or None, image_url or None
     session.add(user)
     try:
         session.flush()
@@ -75,10 +91,32 @@ def update_profile(
         raise ValueError("Dieser Nutzername ist schon vergeben.") from error
 
 
+def public_profile(session: Session, handle: str) -> dict[str, Any] | None:
+    """Only explicitly public profile fields; never return identity claims or diary rows."""
+    from backend.library import public_playlists  # ruff: ignore[import-outside-top-level]
+
+    user = session.exec(select(User).where(User.handle == _normalize_handle(handle), col(User.is_active))).first()
+    if user is None or not user.handle:
+        return None
+    earned = achievements(session, {user.id})[user.id]
+    return {
+        "handle": user.handle,
+        "name": public_name(user),
+        "bio": user.bio,
+        "image_url": user.image_url,
+        "lists": public_playlists(session, user.id),
+        "achievements": [
+            {"title": row["achievement"].title, "description": row["achievement"].description}
+            for row in earned
+            if row["earned_on"] is not None
+        ],
+    }
+
+
 # Friends
 
 
-def _pair(user_id: uuid.UUID, other_id: uuid.UUID):  # ruff: ignore[missing-return-type-private-function]
+def _pair(user_id: uuid.UUID, other_id: uuid.UUID):  # ruff: ignore[missing-return-annotation-for-private-function]
     return or_(
         (col(Friendship.requester_id) == user_id) & (col(Friendship.addressee_id) == other_id),
         (col(Friendship.requester_id) == other_id) & (col(Friendship.addressee_id) == user_id),
@@ -102,6 +140,24 @@ def _sharing_friends(session: Session, user_id: uuid.UUID) -> dict[uuid.UUID, Us
         select(User).where(col(User.id).in_(ids), col(User.share_with_friends), col(User.is_active))
     ).all()
     return {user.id: user for user in users}
+
+
+def friend_ratings(session: Session, user_id: uuid.UUID, production_id: uuid.UUID) -> list[tuple[str, int]]:
+    """Current production ratings of accepted, active friends who enabled sharing."""
+    sharing = _sharing_friends(session, user_id)
+    if not sharing:
+        return []
+    rows = session.exec(
+        select(LibraryEntry.user_id, LibraryEntry.rating).where(
+            LibraryEntry.production_id == production_id,
+            col(LibraryEntry.user_id).in_(sharing),
+            col(LibraryEntry.rating).is_not(None),
+        )
+    ).all()
+    return sorted(
+        [(public_name(sharing[friend_id]), rating) for friend_id, rating in rows if rating is not None],
+        key=lambda row: row[0].casefold(),
+    )
 
 
 def friends(session: Session, user_id: uuid.UUID) -> list[dict[str, Any]]:
@@ -462,16 +518,11 @@ def achievements(session: Session, user_ids: set[uuid.UUID]) -> dict[uuid.UUID, 
 # Feed
 
 
-def feed(
-    session: Session, user_id: uuid.UUID, *, today: dt.date | None = None, days: int = FEED_DAYS
+def _diary_feed(
+    session: Session, sharing: dict[uuid.UUID, User], since: dt.date, today: dt.date
 ) -> list[dict[str, Any]]:
-    """Recent visits and achievements of sharing friends, newest first, bounded and never ranked."""
-    today = today or dt.datetime.now(dt.UTC).date()
-    since = today - dt.timedelta(days=days)
-    sharing = _sharing_friends(session, user_id)
-    if not sharing:
-        return []
-    events = []
+    events: list[dict[str, Any]] = []
+    latest_visits: dict[uuid.UUID, tuple[dict[str, Any], int | None]] = {}
     for visit, entry, title, theatre in session.exec(
         select(LibraryVisit, LibraryEntry, func.coalesce(Text.title, Production.name), col(Organization.name))
         .join(LibraryEntry, col(LibraryEntry.id) == LibraryVisit.entry_id)
@@ -489,11 +540,41 @@ def feed(
     ).all():
         on = visit.visited_on or visit.created_at.date()
         if since <= on <= today:
+            event: dict[str, Any] = {
+                "on": on,
+                "who": public_name(sharing[entry.user_id]),
+                "handle": sharing[entry.user_id].handle,
+                "kind": visit.kind,
+                "target_kind": "text" if entry.text_id else "production",
+                "target_id": entry.text_id or entry.production_id,
+                "title": title or "",
+                "theatre": theatre,
+                "rating": None,
+                "date_precision": visit.date_precision,
+            }
+            events.append(event)
+            if entry.id not in latest_visits or on > latest_visits[entry.id][0]["on"]:
+                latest_visits[entry.id] = (event, entry.rating)
+    for event, rating in latest_visits.values():
+        event["rating"] = rating
+    for entry, title, theatre in session.exec(
+        select(LibraryEntry, func.coalesce(Text.title, Production.name), col(Organization.name))
+        .outerjoin(Text, col(Text.id) == LibraryEntry.text_id)
+        .outerjoin(Production, col(Production.id) == LibraryEntry.production_id)
+        .outerjoin(Organization, col(Organization.id) == Production.organization_id)
+        .where(
+            col(LibraryEntry.user_id).in_(sharing),
+            col(LibraryEntry.rating).is_not(None),
+            col(LibraryEntry.rated_at) >= dt.datetime.combine(since, dt.time(), dt.UTC),
+        )
+    ).all():
+        if entry.id not in latest_visits and entry.rated_at and since <= entry.rated_at.date() <= today:
             events.append(
                 {
-                    "on": on,
+                    "on": entry.rated_at.date(),
                     "who": public_name(sharing[entry.user_id]),
-                    "kind": visit.kind,
+                    "handle": sharing[entry.user_id].handle,
+                    "kind": "rating",
                     "target_kind": "text" if entry.text_id else "production",
                     "target_id": entry.text_id or entry.production_id,
                     "title": title or "",
@@ -501,6 +582,19 @@ def feed(
                     "rating": entry.rating,
                 }
             )
+    return events
+
+
+def feed(
+    session: Session, user_id: uuid.UUID, *, today: dt.date | None = None, days: int = FEED_DAYS
+) -> list[dict[str, Any]]:
+    """Recent visits, ratings and achievements of sharing friends; bounded and never ranked."""
+    today = today or dt.datetime.now(dt.UTC).date()
+    since = today - dt.timedelta(days=days)
+    sharing = _sharing_friends(session, user_id)
+    if not sharing:
+        return []
+    events = _diary_feed(session, sharing, since, today)
     for friend_id, rows in achievements(session, set(sharing)).items():
         for row in rows:
             if row["earned_on"] and since <= row["earned_on"] <= today:
@@ -509,6 +603,7 @@ def feed(
                     {
                         "on": row["earned_on"],
                         "who": public_name(sharing[friend_id]),
+                        "handle": sharing[friend_id].handle,
                         "kind": "achievement",
                         "title": achievement.title,
                         "icon": achievement.icon,

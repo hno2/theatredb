@@ -13,6 +13,12 @@ from backend.models import Organization, Person, Production, Text
 from frontend import auth
 from frontend.views import discovery, organization
 
+
+@pytest.fixture(autouse=True)
+def public_ratings(monkeypatch):
+    monkeypatch.setattr("frontend.views.personal.library.rating_summary", lambda *_: None)
+
+
 DETAIL_PAGE = Path(__file__).resolve().parents[1] / "frontend" / "views" / "detail.py"
 APP = DETAIL_PAGE.parents[1] / "app.py"
 

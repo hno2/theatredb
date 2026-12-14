@@ -39,6 +39,12 @@ def _fixtures_exist(roots: list[Organization | Text | Production | User | None],
     return False
 
 
+def _seed_ratings(session: Session, users: list[User], productions: list[Production]) -> None:
+    for user, rating in zip(users, (3, 3, 4, 5), strict=True):
+        for production in productions:
+            library.set_opinion(session, user.id, "production", production.id, rating, None)
+
+
 def _seed(session: Session) -> bool:
     organizations = [
         Organization(id=_id("org:nord"), name="Theater am Nordplatz", address_locality="Berlin"),
@@ -74,6 +80,8 @@ def _seed(session: Session) -> bool:
             username=f"dev:seed:{name.lower()}",
             handle=f"dev_seed_{name.lower()}",
             display_name=name,
+            bio="Theater entdecken, Eindrücke sammeln und gemeinsam Vorstellungen besuchen.",
+            image_url="https://placehold.co/128x128.png?text=Theater",
             share_with_friends=True,
         )
         for name in ("Mara", "Noah", "Alex")
@@ -125,6 +133,7 @@ def _seed(session: Session) -> bool:
                 today - dt.timedelta(days=10 + production_index),
                 today=today,
             )
+    _seed_ratings(session, [dev, *friends], productions)
     return True
 
 

@@ -1,12 +1,17 @@
 """Private collection with shared cards, a visit timeline and named lists."""
 
+import datetime as dt
 import uuid
+from collections.abc import Callable
+from functools import partial
 from html import escape
+from urllib.parse import urlencode
 
 import streamlit as st
 from sqlmodel import col, select
 
 from backend import library
+from backend.date_precision import DatePrecision, format_date, parse_date
 from backend.focus import entity_filter
 from backend.models import Production, Text
 from backend.search import SearchError, parse_search
@@ -17,17 +22,27 @@ from frontend.management.filters import filter_panel, render_active_filters
 from frontend.public_data import catalog_page
 from frontend.views.helpers import entity_anchor, theatre_label
 from frontend.views.organization import production_card_heading, render_production_card_content
-from frontend.views.personal import NUDGE, _visit_form, render_collection_actions, render_rating, save
+from frontend.views.personal import (
+    NUDGE,
+    _visit_form,
+    render_collection_actions,
+    render_rating,
+    render_rating_summary,
+    save,
+    visit_edit,
+    visit_feedback,
+)
 from frontend.views.staging_hover import staging_hover
-from frontend.views.text import _render_staging_map, render_stagings, stagings
+from frontend.views.text import _render_staging_map, stagings
 
 st.title("Meine Sammlung")
 user = principal()
 if user is None:
     st.info(NUDGE, icon=":material/lock:")
-    login_button("collection_login")
+    login_button("collection_login", intent={"kind": "collection", "target": ""})
     st.stop()
 
+visit_feedback(user, key="collection")
 with get_session() as session:
     entries = library.collection(session, user.id)
     lists = library.playlists(session, user.id)
@@ -50,7 +65,7 @@ with get_session() as session:
         ]
 
 
-def card(entry: dict, key: str, owner: Principal) -> None:
+def card(entry: dict, key: str, owner: Principal, *, list_actions: Callable[[], None] | None = None) -> None:
     """Use catalogue card styling, with collection-local controls and text links."""
     title = (
         production_card_heading(entry["title"], str(entry["target_id"]))
@@ -60,23 +75,96 @@ def card(entry: dict, key: str, owner: Principal) -> None:
         + "</h4></div>"
     )
     where = theatre_label(entry["theatre"] or "", entry["city"])
-    content = f'<article class="production-card">{title}<p class="production-card-meta">{escape(where)}</p></article>'
+    metadata = " · ".join(filter(None, ("Text" if entry["kind"] == "text" else "Produktion", where)))
+    content = (
+        f'<article class="production-card">{title}<p class="production-card-meta">{escape(metadata)}</p></article>'
+    )
 
     def actions() -> None:
-        kind_label = "Text" if entry["kind"] == "text" else "Produktion"
-        if entry["rating"]:
-            st.caption(kind_label)
+        with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+            render_rating_summary(entry["kind"], entry["target_id"])
+            if entry["rating"]:
+                render_rating(entry["rating"])
         if entry["review"]:
             st.text(entry["review"])
-        with st.container(horizontal=True, vertical_alignment="center", wrap=False, gap=4, key=f"card-footer-{key}"):
-            with st.container(width="stretch"):
-                if entry["rating"]:
-                    render_rating(entry["rating"])
-                else:
-                    st.caption(kind_label)
-            render_collection_actions(owner, entry, key)
+        with st.container(horizontal=True, vertical_alignment="center"):
+            if list_actions:
+                list_actions()
+            with st.container(horizontal=True, horizontal_alignment="right"):
+                render_collection_actions(owner, entry, key)
 
     render_production_card_content(key, content, entry["card_tags"], actions=actions)
+
+
+def _list_item_actions(owner: Principal, playlist_id: uuid.UUID, entry_id: uuid.UUID, index: int, count: int) -> None:
+    with st.container(
+        horizontal=True,
+        vertical_alignment="center",
+        width="content",
+        gap=2,
+        key=f"list-controls-{playlist_id}-{entry_id}",
+    ):
+        st.html('<style>[class*="st-key-list-controls-"] button { height: 24px; min-height: 24px; }</style>')
+        for direction, label, icon in (
+            (-1, "Nach oben", ":material/arrow_upward:"),
+            (1, "Nach unten", ":material/arrow_downward:"),
+        ):
+            st.button(
+                "",
+                icon=icon,
+                help=label,
+                type="tertiary",
+                width=24,
+                key=f"move_{playlist_id}_{entry_id}_{direction}",
+                disabled=(index == 0 if direction == -1 else index == count - 1),
+                on_click=save,
+                args=(library.move_playlist_item, owner.id, playlist_id, entry_id, direction),
+                kwargs={"done": "Reihenfolge gespeichert"},
+            )
+        st.button(
+            "",
+            icon=":material/delete:",
+            help="Aus dieser Liste entfernen",
+            type="tertiary",
+            width=24,
+            key=f"rm_{playlist_id}_{entry_id}",
+            on_click=save,
+            args=(library.remove_from_playlist, owner.id, playlist_id, entry_id),
+            kwargs={"done": "Entfernt"},
+        )
+
+
+def search_label(row: dict, kind: str) -> str:
+    """Disambiguate editions and productions, retaining the precision of source dates."""
+    if kind == "production":
+        premiere = row.get("premiere")
+        date = "Premiere unbekannt"
+        if premiere:
+            parsed, inferred = parse_date(premiere)
+            date = "Premiere " + format_date(parsed, DatePrecision(row.get("premiere_precision") or inferred))
+        where = theatre_label(
+            (row.get("organization") or {}).get("name", ""),
+            (row.get("organization") or {}).get("address_locality"),
+        )
+        return " — ".join(filter(None, (row.get("name", ""), where, date))) + f" · {str(row['id'])[:8]}"
+    credits = row.get("contributions") or []
+    authors = ", ".join(
+        credit["person"]["name"]
+        for credit in credits
+        if credit.get("role") == "author" and (credit.get("person") or {}).get("name")
+    )
+    year = row.get("published") or row.get("created")
+    return (
+        " — ".join(
+            (
+                row["title"],
+                authors or "Autor unbekannt",
+                ", ".join(row.get("languages") or []) or "Sprache unbekannt",
+                str(year)[:4] if year else "Jahr unbekannt",
+            )
+        )
+        + f" · {str(row['id'])[:8]}"
+    )
 
 
 with st.expander("Lektüre / Theaterbesuch hinzufügen", icon=":material/add:", key="collection_add"):
@@ -104,21 +192,9 @@ with st.expander("Lektüre / Theaterbesuch hinzufügen", icon=":material/add:", 
         except SearchError as error:
             st.error(str(error))
         else:
-            options = {
-                row["id"]: (
-                    row["name"]
-                    + " — "
-                    + theatre_label(
-                        (row.get("organization") or {}).get("name", ""),
-                        (row.get("organization") or {}).get("address_locality"),
-                    )
-                    + " — "
-                    + (row.get("premiere") or "Datum unbekannt")
-                    if kind == "production"
-                    else row["title"]
-                )
-                for row in results
-            }
+            options = {row["id"]: search_label(row, kind) for row in results}
+            catalog_url = ("produktionen" if kind == "production" else "texte") + "?" + urlencode({"q": query})
+            st.link_button("Im vollständigen Katalog weitersuchen", catalog_url, icon=":material/search:")
             if options:
                 st.caption(f"{len(results)} von {total} Treffern. Suche eingrenzen, falls der passende Eintrag fehlt.")
                 chosen = st.selectbox(
@@ -173,27 +249,68 @@ if wish_tab.open:
             card(entry, key, user)
             if entry["kind"] == "text":
                 with st.expander("Wo läuft das?", icon=":material/location_on:"):
-                    render_stagings(stagings(entry["target_id"]), only_current=True)
+                    related = stagings(entry["target_id"])
+                    st.caption("Vorstellungstermine aus den Quellen sind bestätigt; Premieren sind nur Hinweise.")
+                    for production in related:
+                        st.markdown(
+                            entity_anchor(production["name"], "production", str(production["id"]), path="detail"),
+                            unsafe_allow_html=True,
+                        )
+                        dates = production.get("performance_dates", [])
+                        future = [date for date in dates if date[:10] >= dt.date.today().isoformat()]
+                        st.caption(
+                            "Bestätigte Vorstellungen: " + ", ".join(future)
+                            if future
+                            else f"Keine zukünftigen Vorstellungen bekannt · Premiere: {production['premiere']}"
+                        )
+                        if st.button("Diese Produktion merken", key=f"plan_{entry['entry_id']}_{production['id']}"):
+                            save(
+                                library.set_want,
+                                user.id,
+                                "production",
+                                production["id"],
+                                True,
+                                done="Produktion gemerkt",
+                            )
+                        with st.popover(
+                            "Besuch dieser Produktion eintragen",
+                            key=f"log_staging_{entry['entry_id']}_{production['id']}",
+                        ):
+                            _visit_form(
+                                user, "production", production["id"], "watched", {}, prefix=f"wish_{entry['entry_id']}_"
+                            )
+                    if not related:
+                        st.caption("Noch keine Produktionen zu diesem Text bekannt.")
 
 if diary_tab.open:
     with diary_tab:
         with filter_panel("diary_filters", 5) as grid:
             with grid.cell():
-                search = st.text_input("Suche", type="search", live="500ms", key="diary_search").strip().casefold()
+                search = (
+                    st.text_input("Suche", type="search", live="500ms", key="diary_search", persist_state="session")
+                    .strip()
+                    .casefold()
+                )
             with grid.cell():
-                kinds = st.multiselect("Eintrag", ["Gesehen", "Gelesen", "Nur Bewertung"], key="diary_kind")
+                kinds = st.multiselect(
+                    "Eintrag", ["Gesehen", "Gelesen", "Nur Bewertung"], key="diary_kind", persist_state="session"
+                )
             with grid.cell():
                 theatres = st.multiselect(
-                    "Theater", sorted({e["theatre"] for e in entries if e["theatre"]}), key="diary_theatre"
+                    "Theater",
+                    sorted({e["theatre"] for e in entries if e["theatre"]}),
+                    key="diary_theatre",
+                    persist_state="session",
                 )
             with grid.cell():
                 years = st.multiselect(
                     "Jahr",
                     sorted({v.visited_on.year for v, _ in visits if v.visited_on}, reverse=True),
                     key="diary_year",
+                    persist_state="session",
                 )
             with grid.cell():
-                rated = st.checkbox("Nur mit Bewertung / Rezension", key="diary_rated")
+                rated = st.checkbox("Nur mit Bewertung / Rezension", key="diary_rated", persist_state="session")
         active = {
             label: value
             for label, value in [
@@ -233,6 +350,16 @@ if diary_tab.open:
             and (not years or (visit.visited_on and visit.visited_on.year in years))
         ]
         unrouted = [entry for entry in opinions if not years and matches(entry, "Nur Bewertung")]
+        if st.session_state.pop("_visit_saved", False):
+            added_index = next(
+                (
+                    index
+                    for index, (visit, _) in enumerate(shown)
+                    if str(visit.id) == st.session_state.get("_undo_visit")
+                ),
+                0,
+            )
+            st.session_state["diary_page"] = added_index // 20 + 1
         render_active_filters(
             active,
             resets,
@@ -243,6 +370,13 @@ if diary_tab.open:
             st.caption(
                 "Keine Einträge für diese Filter. Filter zurücksetzen oder oben Lektüre / Theaterbesuch hinzufügen."
             )
+        if len(shown) > 20:
+            pages = (len(shown) + 19) // 20
+            if st.session_state.get("diary_page", 1) > pages:
+                st.session_state["diary_page"] = pages
+            page = st.number_input("Tagebuchseite", min_value=1, max_value=pages, step=1, key="diary_page")
+            st.caption("20 Besuche pro Seite. Die Karte folgt der aktuellen Seite und den Filtern.")
+            shown = shown[(page - 1) * 20 : page * 20]
         rows = [
             {**entry, "id": f"visit-{visit.id}", "status": "recent", "start": None}
             for visit, entry in shown
@@ -258,26 +392,35 @@ if diary_tab.open:
 .diary-date-left { text-align: right; }
 .diary-dot { display: block; margin: auto;
     width: .6rem; height: .6rem; border-radius: 50%; background: currentColor; }
+@media (min-width: 641px) {
+    [class*="st-key-diary-row-"]:has(.diary-date-right)
+        > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] { flex-direction: row-reverse; }
+}
 @media (max-width: 640px) {
     .st-key-diary_timeline { background: none; }
     .diary-date { text-align: left; }
     .diary-dot { display: none; }
+    [class*="st-key-diary-row-"] > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"]
+        > [data-testid="stColumn"]:has(.diary-dot) { display: none; }
 }
 </style>
 """)
         with st.container(key="diary_timeline"):
             for index, (visit, entry) in enumerate((v, e) for v, e in shown if v.visited_on):
                 with st.container(key=f"diary-row-{visit.id}"):
-                    left, dot_column, right = st.columns([1, 0.15, 1], vertical_alignment="center")
+                    date_column, dot_column, card_column = st.columns([1, 0.15, 1], vertical_alignment="center")
                     with dot_column:
                         st.html('<span class="diary-dot" aria-hidden="true"></span>')
-                    with right if index % 2 == 0 else left:
-                        day = visit.visited_on.strftime("%d.%m.%Y")
+                    with date_column:
+                        day = library.visit_date_label(visit)
                         label = "Gelesen" if visit.kind == "read" else "Gesehen"
                         side = "right" if index % 2 == 0 else "left"
                         st.html(f'<p class="diary-date diary-date-{side}">{day}<br>{label}</p>')
-                    with left if index % 2 == 0 else right:
+                    with card_column:
                         card(entry, f"visit-{visit.id}", user)
+                        if visit.venue:
+                            st.caption(f"Spielort: {visit.venue}")
+                        visit_edit(user, visit, prefix="timeline_")
         undated = [(visit, entry) for visit, entry in shown if visit.visited_on is None]
         if undated or unrouted:
             st.subheader("Ohne Datum", anchor=False)
@@ -286,19 +429,30 @@ if diary_tab.open:
                     with st.container():
                         st.caption("Gelesen" if visit.kind == "read" else "Gesehen")
                         card(entry, f"visit-{visit.id}", user)
+                        if visit.venue:
+                            st.caption(f"Spielort: {visit.venue}")
+                        visit_edit(user, visit, prefix="timeline_")
                 for entry in unrouted:
                     with st.container():
                         st.caption("Bewertung ohne Lektüre / Besuch")
                         card(entry, f"opinion-{entry['entry_id']}", user)
         _render_staging_map(rows, "collection", highlighted, diary=True)
+        st.caption(
+            "Lektüren, Besuche ohne konkrete Produktion und Theater ohne Koordinaten erscheinen nicht auf der Karte. "
+            "Die Karte zeigt Theateradressen, nicht unbedingt den besuchten Spielort."
+        )
 
 if list_tab.open:
     with list_tab:
         with st.form("new_playlist", clear_on_submit=True, border=False):
-            name = st.text_input("Neue Liste", placeholder="z. B. Must see")
-            if st.form_submit_button("Anlegen", icon=":material/add:"):
-                save(library.create_playlist, user.id, name, done="Liste angelegt")
-                st.rerun()
+            st.text_input("Neue Liste", placeholder="z. B. Must see", key="new_playlist_name")
+            st.form_submit_button(
+                "Anlegen",
+                icon=":material/add:",
+                on_click=lambda: save(
+                    library.create_playlist, user.id, st.session_state["new_playlist_name"], done="Liste angelegt"
+                ),
+            )
         if not lists:
             st.caption(
                 "Liste anlegen oder bei einem Eintrag „Liste“ wählen. Texte und Produktionen können zusammen hinein."
@@ -306,25 +460,61 @@ if list_tab.open:
         for playlist in lists:
             items = [entry for entry in entries if playlist.id in entry["playlists"]]
             with st.expander(f"{playlist.name} ({len(items)})", icon=":material/list:"):
+                if playlist.system_kind:
+                    st.caption("Automatische Liste · öffentlich im Profil · nicht bearbeitbar")
+                else:
+                    new_name = st.text_input(
+                        "Listenname", value=playlist.name, max_chars=100, key=f"rename_{playlist.id}"
+                    )
+                    st.button(
+                        "Umbenennen",
+                        key=f"rename_save_{playlist.id}",
+                        on_click=save,
+                        args=(library.rename_playlist, user.id, playlist.id, new_name),
+                        kwargs={"done": "Liste umbenannt"},
+                    )
+                    visibility_key = f"public_list_{playlist.id}"
+                    st.toggle(
+                        "Im öffentlichen Profil anzeigen",
+                        value=playlist.show_on_profile,
+                        key=visibility_key,
+                        help="Veröffentlicht Titel und Kataloglinks, keine Rezensionen oder Besuchsdaten. "
+                        "Das Profil ist erst mit einem öffentlichen Nutzernamen erreichbar.",
+                        on_change=lambda playlist_id=playlist.id, key=visibility_key: save(
+                            library.set_playlist_public,
+                            user.id,
+                            playlist_id,
+                            st.session_state[key],
+                            done="Sichtbarkeit gespeichert",
+                        ),
+                    )
                 if not items:
-                    st.caption("Bei einem Eintrag in Merkliste oder Tagebuch „Liste“ wählen, um ihn hinzuzufügen.")
-                for entry in sorted(items, key=lambda e: e["playlists"][playlist.id]):
-                    card(entry, f"list-{playlist.id}-{entry['entry_id']}", user)
-                    st.button(
-                        "Entfernen",
-                        icon=":material/remove:",
-                        key=f"rm_{playlist.id}_{entry['entry_id']}",
-                        on_click=save,
-                        args=(library.remove_from_playlist, user.id, playlist.id, entry["entry_id"]),
-                        kwargs={"done": "Entfernt"},
+                    st.caption(
+                        "Noch keine Einträge."
+                        if playlist.system_kind
+                        else "Bei einem Eintrag in Merkliste oder Tagebuch „Liste“ wählen, um ihn hinzuzufügen."
                     )
-                with st.popover("Liste löschen", icon=":material/delete:"):
-                    st.caption("Nur die Liste verschwindet; Merkliste, Tagebuch und Bewertungen bleiben.")
-                    st.button(
-                        "Endgültig löschen",
-                        type="primary",
-                        key=f"del_list_{playlist.id}",
-                        on_click=save,
-                        args=(library.delete_playlist, user.id, playlist.id),
-                        kwargs={"done": "Liste gelöscht"},
+                for index, entry in enumerate(
+                    sorted(items, key=lambda e: (e["playlists"][playlist.id], str(e["entry_id"])))
+                ):
+                    card(
+                        entry,
+                        f"list-{playlist.id}-{entry['entry_id']}",
+                        user,
+                        list_actions=(
+                            None
+                            if playlist.system_kind
+                            else partial(_list_item_actions, user, playlist.id, entry["entry_id"], index, len(items))
+                        ),
                     )
+                if not playlist.system_kind:
+                    with st.popover("Liste löschen", icon=":material/delete:"):
+                        st.caption("Nur die Liste verschwindet; Merkliste, Tagebuch und Bewertungen bleiben.")
+                        st.button(
+                            "Endgültig löschen",
+                            type="primary",
+                            key=f"del_list_{playlist.id}",
+                            on_click=save,
+                            args=(library.delete_playlist, user.id, playlist.id),
+                            kwargs={"done": "Liste gelöscht"},
+                        )

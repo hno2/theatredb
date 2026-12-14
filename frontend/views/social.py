@@ -3,6 +3,7 @@
 import datetime as dt
 import uuid
 from html import escape
+from urllib.parse import quote
 
 import streamlit as st
 from sqlmodel import Session, col, select
@@ -67,6 +68,8 @@ if feed_tab.open:
             )
         for event in events:
             who = f"<strong>{escape(event['who'])}</strong>"
+            if event.get("handle"):
+                who = f'<a href="nutzer?name={quote(event["handle"])}" target="_self">{who}</a>'
             when = event["on"].strftime("%d.%m.%Y")
             if event["kind"] == "achievement":
                 line(
@@ -74,10 +77,14 @@ if feed_tab.open:
                 )
                 continue
             target = entity_anchor(event["title"], event["target_kind"], str(event["target_id"]), path="detail")
-            verb = "gelesen" if event["kind"] == "read" else "gesehen"
+            verb = "gelesen" if event["kind"] == "read" else "besucht"
             extras = [escape(event["theatre"])] if event.get("theatre") else []
-            if event["rating"]:
-                extras.append("★" * event["rating"])
+            if event["kind"] == "rating":
+                verb = f"mit {event['rating']} Sternen bewertet"
+            elif event["rating"]:
+                verb += f" und {event['rating']} Sterne vergeben"
+            if event.get("date_precision") in {"year", "month"}:
+                when = str(event["on"].year) if event["date_precision"] == "year" else event["on"].strftime("%m.%Y")
             icon = ":material/menu_book:" if event["kind"] == "read" else ":material/visibility:"
             line(f"{icon} {who} hat {target} {verb} · {' · '.join([*extras, when])}")
         if events:
@@ -237,8 +244,11 @@ if friends_tab.open:
             for row in group:
                 left, right = st.columns([3, 2], vertical_alignment="center")
                 with left:
-                    shares = "" if row["shares"] or state != "friend" else " :gray[· teilt nichts]"
-                    st.markdown(f"{row['name']} :gray[@{row['handle']}]{shares}")
+                    shares = "" if row["shares"] or state != "friend" else " · teilt nichts"
+                    line(
+                        f'<a href="nutzer?name={quote(row["handle"] or "")}" target="_self">'
+                        f"{escape(row['name'])}</a> · @{escape(row['handle'] or '')}{shares}"
+                    )
                 with right, st.container(horizontal=True, horizontal_alignment="right", gap="small"):
                     if state == "incoming":
                         st.button(

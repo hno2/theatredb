@@ -3,7 +3,7 @@ from pathlib import Path
 import streamlit as st
 
 from frontend.analytics import render_tracker
-from frontend.auth import current_user, login_button
+from frontend.auth import current_user, login_button, restore_login_intent
 from frontend.i18n import gettext_text as _
 
 _STATIC = Path(__file__).parent / "static"
@@ -39,6 +39,7 @@ pages = {
             "views/profile.py", title=_("Profile"), icon=":material/person:", url_path="profil", visibility="hidden"
         ),
         st.Page("views/detail.py", title=_("Details"), url_path="detail", visibility="hidden"),
+        st.Page("views/public_profile.py", title="Nutzerprofil", url_path="nutzer", visibility="hidden"),
         st.Page("views/legal.py", title="Impressum & Datenschutz", url_path="rechtliches", visibility="hidden"),
     ],
     # Pages left out of st.navigation cannot be opened, so this is the access check for management.
@@ -63,6 +64,14 @@ pages = {
 if not (user and user.is_admin):
     del pages[_("Management")]
 nav = st.navigation(pages)
+intent = restore_login_intent()
+if intent:
+    if intent["kind"] == "collection":
+        st.switch_page("views/collection.py")
+    if intent["kind"] == "profile":
+        st.switch_page("views/public_profile.py", query_params={"name": intent["target"]})
+    st.session_state["_collection_intent"] = intent["action"]
+    st.switch_page("views/detail.py", query_params={"kind": intent["kind"], "id": intent["target"]})
 render_tracker()
 with st.sidebar:
     if user is None:

@@ -120,7 +120,11 @@ uv run python -m backend.db seed-dev --confirm-database YOUR_DATABASE_NAME
 ```
 
 The seed creates a fictional catalogue, `dev:local` if needed, and three sharing
-friends with recent visits. It leaves existing dev-account settings and fixture
+friends with recent visits, public profile descriptions and sample image URLs.
+Each production has four ratings (average 3.75), so public and personal stars
+can be compared immediately. Already-seeded databases are left unchanged;
+use a fresh disposable database to see updated fixtures.
+It leaves existing dev-account settings and fixture
 edits unchanged; partial fixtures or conflicting handles are errors. Start the
 app with `DATABASE_URL` set to the same URL and `THEATERDB_ENV=development`.
 Friends are not separately sign-in capable. Discard the database when finished.
@@ -129,6 +133,9 @@ localhost is not a tunnel to a remote database.
 If `THEATERDB_DATABASE_URL` is also set, it must select the same database.
 If a disposable database has the removed development-only revision `0033`,
 recreate it before running migrations.
+The profile, diary-precision and automatic-list changes are consolidated in
+`0034`. Recreate disposable development databases using the superseded PR
+revisions `13c27ab44b17` or `5fc44f312da4` before migrating.
 
 ## Private language suggestions
 
