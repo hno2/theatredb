@@ -56,8 +56,8 @@ def test_directory_preserves_missing_coordinates_and_links() -> None:
     assert row["city"] == "Wien"
     assert row["country"] == "Österreich"
     url = urlsplit(row["detail"])
-    assert url.path == "detail"
-    assert parse_qs(url.query) == {"kind": ["organization"], "id": [str(org.id)]}
+    assert url.path == f"theater-theater-buehne-{org.id}"
+    assert parse_qs(url.query) == {}
 
 
 @pytest.mark.parametrize("positions", [[(0, 0)], [(48, 16), (48, 16)], [(48, 16), (52, 13)]])
@@ -172,14 +172,14 @@ def test_selected_marker_has_internal_detail_link(homepage: HomepageFixture, mon
     chart = Mock(return_value=selected_id)
     link = Mock()
     monkeypatch.setattr(overview, "theatre_map", chart)
-    monkeypatch.setattr(overview.st, "page_link", link)
+    monkeypatch.setattr(overview, "entity_anchor", link)
     app.run()
     assert not app.exception
     link.assert_called_once_with(
-        "views/detail.py",
-        label="Theater ansehen",
-        icon=":material/arrow_forward:",
-        query_params={"kind": "organization", "id": selected_id, "verified_only": "0"},
+        "Theater ansehen",
+        "organization",
+        selected_id,
+        name=organizations[0].name,
     )
     assert chart.call_args.kwargs["selectable"] is True
     link.reset_mock()
@@ -247,10 +247,10 @@ def test_shared_map_position_links_every_theater(homepage: HomepageFixture, monk
         Mock(return_value=str(organizations[0].id)),
     )
     link = Mock()
-    monkeypatch.setattr(overview.st, "page_link", link)
+    monkeypatch.setattr(overview, "entity_anchor", link)
     app.run()
     assert not app.exception
-    assert {call.kwargs["query_params"]["id"] for call in link.call_args_list} == {
+    assert {call.args[2] for call in link.call_args_list} == {
         str(organizations[0].id),
         str(organizations[1].id),
     }

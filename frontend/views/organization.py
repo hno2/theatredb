@@ -371,9 +371,9 @@ def render_location(data: dict) -> None:
         render_description(data["description"], "organization", data.get("id"))
 
 
-def production_card_heading(label: str, production_id: str) -> str:
+def production_card_heading(label: str, production_id: str, *, name: str | None = None) -> str:
     """Reuse the stretched production link and chevron in compact staging cards."""
-    title = entity_anchor(label, "production", production_id, path="detail")
+    title = entity_anchor(label, "production", production_id, path="detail", name=name)
     return (
         f'<div class="production-card-title"><h4>{title}</h4>'
         '<span class="production-card-chevron" aria-hidden="true">&#8250;</span></div>'
@@ -595,6 +595,7 @@ def filter_and_sort_productions(
         "Produktionen durchsuchen",
         placeholder="Nach Titel suchen",
         key=f"production_search_{scope_id}",
+        bind="query-params",
         type="search",
         live="500ms",
     ).strip()
@@ -613,12 +614,13 @@ def filter_and_sort_productions(
         if any(row.get("suggested_min_age") is None for row in productions):
             age_options.append("Nicht hinterlegt")
         with grid.cell():
-            ages = st.multiselect("Altersempfehlung", age_options, key=keys["Altersempfehlung"])
+            ages = st.multiselect("Altersempfehlung", age_options, key=keys["Altersempfehlung"], bind="query-params")
         with grid.cell():
             tags = st.multiselect(
                 "Schlagworte",
                 sorted({tag for row in productions for tag in row.get("tags") or []}),
                 key=keys["Schlagworte"],
+                bind="query-params",
                 help="Ein Treffer muss mindestens eines der gewählten Schlagworte haben.",
             )
         dated, _ = production_dates(productions)
@@ -641,6 +643,7 @@ def filter_and_sort_productions(
                 max_value=max(dates) if dates else None,
                 format="DD.MM.YYYY",
                 key=keys["Premiere im Zeitraum"],
+                bind="query-params",
                 disabled=not dates,
                 help="Start- und Enddatum einschließen. Ohne Auswahl bleiben auch undatierte Produktionen sichtbar.",
             )
@@ -649,6 +652,7 @@ def filter_and_sort_productions(
                 "Person suchen",
                 placeholder="Name aus Besetzung, Team oder Textbeiträgen",
                 key=keys["Person"],
+                bind="query-params",
                 type="search",
                 live="500ms",
             ).strip()
@@ -683,7 +687,7 @@ def filter_and_sort_productions(
         }
     with toolbar:
         sort_by, descending = render_sort(
-            THEATRE_PRODUCTION_SORTS, key=f"production_order_{scope_id}", label_visibility="collapsed"
+            THEATRE_PRODUCTION_SORTS, key=f"production_order_{scope_id}", shareable=True, label_visibility="collapsed"
         )
     if len(premiere_range) == 1:
         st.info("Bitte auch das Enddatum wählen. Der Zeitraumfilter ist noch nicht aktiv.")
@@ -724,7 +728,7 @@ def render_production_list(productions: list[dict], organization_id: str) -> Non
     ordered, page_key = filter_and_sort_productions(productions, organization_id, theatre_profile=True)
     if not ordered:
         return
-    page = st.pagination((len(ordered) + 11) // 12, key=page_key) if len(ordered) > 12 else 1
+    page = st.pagination((len(ordered) + 11) // 12, key=page_key, bind="query-params") if len(ordered) > 12 else 1
     grid = st.grid(3, min_column_width=280, gap="medium")
     for production in ordered[(page - 1) * 12 : page * 12]:
         with grid.cell():
@@ -863,7 +867,9 @@ def render_organization(data: dict) -> None:
             f"Spielzeiten :grey-badge[{len(season_years)}]",
             "Spielstätten & Menschen",
             f"Quellen & Nachweise :grey-badge[{len(sources)}]",
-        ]
+        ],
+        key=f"organization_tabs_{data['id']}",
+        bind="query-params",
     )
     with production_tab:
         render_production_list(productions, str(data["id"]))
@@ -982,6 +988,7 @@ def render_seasons(data: dict) -> None:
         years,
         format_func=lambda value: f"{value}/{(value + 1) % 100:02d}",
         key=f"public_season_{data['id']}",
+        bind="query-params",
     )
     st.caption("Nur ausdrücklich erfasste Einträge; keine vollständige Spielplan- oder Ensembleliste.")
     season_productions = [row for row in productions if row["season_start_year"] == year]

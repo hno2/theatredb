@@ -12,6 +12,7 @@ from backend.data_quality import confirm_entity_quality
 from backend.orif import ORIF_MEDIA_TYPE
 from frontend.auth import principal
 from frontend.i18n import gettext_text as _
+from frontend.navigation import entity_path
 from frontend.views.settings import theatre_filter_link_params
 
 
@@ -23,6 +24,7 @@ def render_entity_title(
     quality_verified_at: str | None = None,
 ) -> None:
     """Render a profile title with an admin-only edit shortcut."""
+    st.set_page_config(page_title=f"{title} · Abendzettel")
     user = principal()
     if not (user and user.is_admin and entity_id):
         st.title(title)
@@ -125,18 +127,32 @@ def has_coordinates(lat: float | None, lon: float | None) -> bool:
     )
 
 
-def entity_url(kind: str, entity_id: str, *, include_unverified: bool = False, path: str = "") -> str:
+def entity_url(
+    kind: str, entity_id: str, *, include_unverified: bool = False, path: str = "", name: str | None = None
+) -> str:
     """Build the shared detail URL with current theatre filters."""
     filters = theatre_filter_link_params()
     if include_unverified:
         filters["verified_only"] = "0"
-    query = urlencode({"kind": kind, "id": entity_id, **filters}, doseq=True)
-    return f"{path}?{query}"
+    if name:
+        path = entity_path(kind, entity_id, name)
+        query = urlencode(filters, doseq=True)
+    else:
+        query = urlencode({"kind": kind, "id": entity_id, **filters}, doseq=True)
+    return f"{path}?{query}" if query else path
 
 
-def entity_anchor(label: str, kind: str, entity_id: str, *, include_unverified: bool = False, path: str = "") -> str:
+def entity_anchor(
+    label: str,
+    kind: str,
+    entity_id: str,
+    *,
+    include_unverified: bool = False,
+    path: str = "",
+    name: str | None = None,
+) -> str:
     """Build a same-tab entity link for use within a line of text."""
-    url = entity_url(kind, entity_id, include_unverified=include_unverified, path=path)
+    url = entity_url(kind, entity_id, include_unverified=include_unverified, path=path, name=name or label)
     return f'<a href="{escape(url, quote=True)}" target="_self">{escape(label)}</a>'
 
 

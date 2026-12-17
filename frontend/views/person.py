@@ -77,10 +77,11 @@ def render_person(data: dict) -> None:
         st.tabs(
             [f"Werke :grey-badge[{len(works)}]", *labels],
             key=f"person_tabs_{person_id}",
+            bind="query-params",
             on_change="rerun",
         )
         if has_works
-        else st.tabs(labels, key=f"person_tabs_{person_id}", on_change="rerun")
+        else st.tabs(labels, key=f"person_tabs_{person_id}", on_change="rerun", bind="query-params")
     )
     if has_works:
         works_tab, production_tab, collaboration_tab, source_tab = tabs
@@ -111,7 +112,11 @@ def _render_works(works: list[dict], person_id: str) -> None:
     if not works:
         st.info("Für diese Person sind noch keine Werke erfasst.")
         return
-    page = st.pagination((len(works) + 11) // 12, key=f"person_works_{person_id}") if len(works) > 12 else 1
+    page = (
+        st.pagination((len(works) + 11) // 12, key=f"person_works_{person_id}", bind="query-params")
+        if len(works) > 12
+        else 1
+    )
     for work in works[(page - 1) * 12 : page * 12]:
         entity_link(work["title"], "text", work["id"])
 
@@ -126,7 +131,7 @@ def _render_productions(productions: list[dict], person_id: str) -> None:
             f"person_{person_id}",
             empty_message="Keine passenden Produktionen. Setze die Filter zurück, um alle Produktionen zu sehen.",
         )
-        page = st.pagination((len(ordered) + 11) // 12, key=page_key) if len(ordered) > 12 else 1
+        page = st.pagination((len(ordered) + 11) // 12, key=page_key, bind="query-params") if len(ordered) > 12 else 1
         for production in ordered[(page - 1) * 12 : page * 12]:
             render_production_card(production, person_profile=True)
 
@@ -139,7 +144,7 @@ def _render_collaborations(theatres: dict[str, dict], people: dict[str, dict], p
             st.info("Noch keine gemeinsamen Produktionen erfasst.")
         ordered = sorted(groups.items(), key=lambda item: (-len(item[1]["productions"]), item[1]["name"]))
         page = (
-            st.pagination((len(ordered) + 11) // 12, key=f"collaborations_{person_id}_{kind}")
+            st.pagination((len(ordered) + 11) // 12, key=f"collaborations_{person_id}_{kind}", bind="query-params")
             if len(ordered) > 12
             else 1
         )

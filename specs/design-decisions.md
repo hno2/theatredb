@@ -28,6 +28,18 @@ Short record of current design choices and constraints.
 
 ## Performance and UI
 
+- Entity URLs use single-segment name slugs with stable UUIDs (Streamlit has no
+  nested routes). The name is cosmetic; renamed entities and old `detail?kind=…&id=…`
+  links still resolve. Detail browser titles include the entity name.
+- Detail return links use this browser tab's navigation history and exact source
+  URL, including filters. Direct visits fall back to the relevant directory;
+  unavailable browser storage leaves that ordinary keyboard-accessible link intact.
+  Bind browsing filters, selected tabs and pagination to query parameters so they
+  survive the new Streamlit sessions created by ordinary links.
+- Keep page content just below Streamlit's toolbar. Detail navigation separates
+  an explicit "Zurück zu …" action from the current entity type; production theatre
+  links are labelled metadata below the title, not a second breadcrumb.
+
 - Put catalogue search and direct-to-detail suggestions before borderless filters.
   Keep entity IDs in suggestions, including alternative text titles and duplicate names.
 - Keep result counts and removable, value-labelled filter chips beside results, outside

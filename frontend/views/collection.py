@@ -287,13 +287,24 @@ if diary_tab.open:
         with filter_panel("diary_filters", 5) as grid:
             with grid.cell():
                 search = (
-                    st.text_input("Suche", type="search", live="500ms", key="diary_search", persist_state="session")
+                    st.text_input(
+                        "Suche",
+                        type="search",
+                        live="500ms",
+                        key="diary_search",
+                        persist_state="session",
+                        bind="query-params",
+                    )
                     .strip()
                     .casefold()
                 )
             with grid.cell():
                 kinds = st.multiselect(
-                    "Eintrag", ["Gesehen", "Gelesen", "Nur Bewertung"], key="diary_kind", persist_state="session"
+                    "Eintrag",
+                    ["Gesehen", "Gelesen", "Nur Bewertung"],
+                    key="diary_kind",
+                    persist_state="session",
+                    bind="query-params",
                 )
             with grid.cell():
                 theatres = st.multiselect(
@@ -301,6 +312,7 @@ if diary_tab.open:
                     sorted({e["theatre"] for e in entries if e["theatre"]}),
                     key="diary_theatre",
                     persist_state="session",
+                    bind="query-params",
                 )
             with grid.cell():
                 years = st.multiselect(
@@ -308,9 +320,12 @@ if diary_tab.open:
                     sorted({v.visited_on.year for v, _ in visits if v.visited_on}, reverse=True),
                     key="diary_year",
                     persist_state="session",
+                    bind="query-params",
                 )
             with grid.cell():
-                rated = st.checkbox("Nur mit Bewertung / Rezension", key="diary_rated", persist_state="session")
+                rated = st.checkbox(
+                    "Nur mit Bewertung / Rezension", key="diary_rated", persist_state="session", bind="query-params"
+                )
         active = {
             label: value
             for label, value in [
@@ -374,7 +389,9 @@ if diary_tab.open:
             pages = (len(shown) + 19) // 20
             if st.session_state.get("diary_page", 1) > pages:
                 st.session_state["diary_page"] = pages
-            page = st.number_input("Tagebuchseite", min_value=1, max_value=pages, step=1, key="diary_page")
+            page = st.number_input(
+                "Tagebuchseite", min_value=1, max_value=pages, step=1, key="diary_page", bind="query-params"
+            )
             st.caption("20 Besuche pro Seite. Die Karte folgt der aktuellen Seite und den Filtern.")
             shown = shown[(page - 1) * 20 : page * 20]
         rows = [

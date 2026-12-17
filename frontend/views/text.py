@@ -131,7 +131,10 @@ def _stagings(text_id: uuid.UUID, today: dt.date) -> list[dict]:
 
 def _render_staging(row: dict, text_title: str = "") -> None:
     where = theatre_label(row["theatre"] or "", row["city"])
-    parts = ['<article class="production-card">', production_card_heading(where or row["name"], str(row["id"]))]
+    parts = [
+        '<article class="production-card">',
+        production_card_heading(where or row["name"], str(row["id"]), name=row["name"]),
+    ]
     if where and row["name"].strip().casefold() != text_title.strip().casefold():
         parts.append(f'<p class="production-card-meta">{escape(row["name"])}</p>')
     label = row["premiere"] if row["status"] != "unknown" else _("Date unknown")
@@ -175,7 +178,7 @@ def _render_staging_map(rows: list[dict], text_id: str, highlighted: str | None 
             "color": [255, 170, 0, 255] if entity_id == highlighted else STATUS_COLORS[row["status"]][1],
             "radius": 11 if entity_id == highlighted else 7,
             "draw_order": draw_order,
-            "detail": entity_url("organization", entity_id, path="detail"),
+            "detail": entity_url("organization", entity_id, name=row["theatre"]),
         }
         for draw_order, (entity_id, row) in enumerate(
             sorted(
@@ -245,6 +248,7 @@ def _render_staging_browser(rows: list[dict], text_id: str, text_title: str = ""
                 list(STATUS),
                 format_func=lambda value: _(STATUS[value][1]),
                 key=keys[_("Premiere status")],
+                bind="query-params",
             )
         with grid.cell():
             selected_theatres = st.multiselect(
@@ -252,10 +256,14 @@ def _render_staging_browser(rows: list[dict], text_id: str, text_title: str = ""
                 sorted(theatres, key=theatres.__getitem__),
                 format_func=theatres.__getitem__,
                 key=keys[_("Theatres")],
+                bind="query-params",
             )
         with grid.cell():
             cities = st.multiselect(
-                _("City"), sorted({row["city"] for row in rows if row["city"]}), key=keys[_("City")]
+                _("City"),
+                sorted({row["city"] for row in rows if row["city"]}),
+                key=keys[_("City")],
+                bind="query-params",
             )
         active = {
             label: (
@@ -272,6 +280,7 @@ def _render_staging_browser(rows: list[dict], text_id: str, text_title: str = ""
         sort_by, descending = render_sort(
             THEATRE_PRODUCTION_SORTS,
             key=f"{prefix}_sort",
+            shareable=True,
             label_visibility="collapsed",
         )
     matching = [
@@ -557,7 +566,7 @@ def _highlight_html(text: str, terms: Sequence[str]) -> str:
 
 
 def _highlighted_anchor(label: str, kind: str, entity_id: str, terms: Sequence[str]) -> str:
-    url = entity_url(kind, entity_id, path="detail")
+    url = entity_url(kind, entity_id, name=label)
     return f'<a href="{escape(url, quote=True)}" target="_self">{_highlight_html(label, terms)}</a>'
 
 
@@ -879,6 +888,7 @@ def _render_text_tabs(data: dict, families: list[dict], rows: list[dict]) -> Non
             f"Quellen & Nachweise :grey-badge[{len(data.get('sources') or [])}]",
         ],
         key=f"text_tabs_{data['id']}",
+        bind="query-params",
         on_change="rerun",
     )
     if overview.open:

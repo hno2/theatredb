@@ -1,6 +1,5 @@
 from itertools import starmap
 from typing import cast
-from urllib.parse import urlencode
 
 import pandas as pd
 import streamlit as st
@@ -17,13 +16,12 @@ from backend.reconciliation import stable_digest
 from frontend.focus import focused
 from frontend.i18n import gettext_text as _
 from frontend.views.catalog_map import theatre_map
-from frontend.views.helpers import has_coordinates, theatre_city
-from frontend.views.settings import render_verified_toggle, theatre_filter_link_params, verified_only
+from frontend.views.helpers import entity_anchor, entity_url, has_coordinates, theatre_city
+from frontend.views.settings import render_verified_toggle, verified_only
 
 
 def organization_data(organizations: list[Organization]) -> pd.DataFrame:
     """Prepare directory records, including organizations without coordinates."""
-    filter_params = theatre_filter_link_params()
     return pd.DataFrame(
         [
             {
@@ -33,7 +31,7 @@ def organization_data(organizations: list[Organization]) -> pd.DataFrame:
                 "country": (org.address_country or "").strip(),
                 "lat": org.latitude,
                 "lon": org.longitude,
-                "detail": f"detail?{urlencode({'kind': 'organization', 'id': str(org.id), **filter_params}, doseq=True)}",
+                "detail": entity_url("organization", str(org.id), name=org.name),
             }
             for org in organizations
         ],
@@ -53,11 +51,9 @@ def render_location_links(data: pd.DataFrame, entity_id: str) -> None:
             with st.container(border=True):
                 st.text(theater["name"])
                 st.caption(" · ".join(part for part in (theater["city"], theater["country"]) if part))
-                st.page_link(
-                    "views/detail.py",
-                    label=_("View theatre"),
-                    icon=":material/arrow_forward:",
-                    query_params={"kind": "organization", "id": theater["id"], **theatre_filter_link_params()},
+                st.markdown(
+                    entity_anchor(_("View theatre"), "organization", theater["id"], name=theater["name"]),
+                    unsafe_allow_html=True,
                 )
 
 
@@ -67,6 +63,8 @@ def _render_theatre_search(only_verified: bool, total: int) -> None:
         placeholder=_("For example: Burgtheater, Berlin or Austria"),
         type="search",
         live="500ms",
+        key="q",
+        bind="query-params",
     ).strip()
     render_verified_toggle("_map_verified_only")
     filters = (verified_organization_filter(),) if only_verified else ()

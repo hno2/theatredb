@@ -128,7 +128,7 @@ render_season_editor({"id": st.session_state.house})
         assert session.exec(select(SeasonPerson)).one().functions == ["Intendanz", "Regie"]
         assert session.exec(select(SeasonProduction)).one().season_start_year == config.CURRENT_SEASON_START_YEAR
     link = next(item for item in app.markdown if "Hamlet</a>" in item.value)
-    assert f"detail?kind=production&amp;id={production_id}" in link.value
+    assert f"produktion-hamlet-{production_id}" in link.value
     remove = next(widget for widget in app.button if widget.label == ":material/delete:")
     assert remove.proto.type == "tertiary"
     assert "Hamlet aus dieser Spielzeit entfernen" in remove.proto.help

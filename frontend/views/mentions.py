@@ -167,7 +167,7 @@ def render_description(description: str, kind: str, entity_id: object, *, key: s
         visible = (not focused() or (item["kind"], item["id"]) in allowed) and (
             item["kind"] != "organization" or not verified_only() or item["verified"] == "True"
         )
-        item["url"] = entity_url(item["kind"], item["id"], path="detail") if visible else ""
+        item["url"] = entity_url(item["kind"], item["id"], name=item["name"]) if visible else ""
     if not any(item["url"] for item in previews):
         st.markdown(description)
         return

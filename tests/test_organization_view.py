@@ -614,7 +614,7 @@ def test_theatre_productions_use_cards_without_descriptions(profile: ProfileFixt
         element.proto.body for element in app.get("html") if '<article class="production-card">' in element.proto.body
     ]
     assert len(cards) == 4
-    card = next(value for value in cards if "id=new" in value)
+    card = next(value for value in cards if '-new"' in value)
     assert "Premiere: 01.02.2025 · 01.12.2099, 02.12.2099 19:30 (+1 weitere)</p>" in card
     assert "Beschreibung" not in card and "<img" not in card
     assert "Kritiken" not in card

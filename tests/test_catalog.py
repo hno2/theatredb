@@ -179,7 +179,7 @@ def test_text_detail_keeps_catalog_metadata_and_personal_actions(catalog_db):
     assert "Schauspiel" in [element.value for element in app.text]
     assert any("Anmelden, damit" in element.value for element in app.caption)
     html = "\n".join(item.proto.body for item in app.get("html"))
-    assert f"detail?kind=person&amp;id={person_id}" in html
+    assert f"person-z-person-{person_id}" in html
     assert "Variante" not in [element.value for element in app.text]
     assert not _production_cards(app)
     app.session_state[f"text_tabs_{text_id}"] = app.tabs[1].label
@@ -216,7 +216,7 @@ def test_text_family_uses_german_heading_and_italic_original_without_merging_ver
     app = AppTest.from_file(VIEWS / "catalog_texts.py").run()
     assert not app.exception
     html = "\n".join(item.proto.body for item in app.get("html"))
-    assert f'id={original_id}" target="_self">Das Stück</a></h4>' in html
+    assert f'text-das-stueck-{original_id}" target="_self">Das Stück</a></h4>' in html
     assert "Originaltitel: <em>The &lt;Play &amp; Story&gt;</em>" in html
     assert html.count('class="text-card-head"') == 3
 
@@ -299,7 +299,7 @@ def test_catalog_loads_url_filters_and_links_suggestions_to_details(catalog_db):
     with get_session() as session:
         production = session.exec(select(Production).where(Production.name == "Hamlet morgen")).one()
         assert any(
-            f"detail?kind=production&amp;id={production.id}" in element.value and ">Hamlet morgen</a>" in element.value
+            f"produktion-hamlet-morgen-{production.id}" in element.value and ">Hamlet morgen</a>" in element.value
             for element in app.markdown
         )
     assert not app.pills
@@ -413,9 +413,36 @@ def test_catalog_search_resets_pagination(catalog_db, monkeypatch):
     app.run()
     app.pagination[0].set_value(3).run()
     assert app.pagination[0].value == 3
+    assert app.query_params["page"] == "3"
+    restored = AppTest.from_file(VIEWS / "catalog_productions.py")
+    restored.query_params.update(exclude_planned="false", page="3")
+    restored.run()
+    assert not restored.exception
+    assert restored.pagination[0].value == 3
+    assert _production_titles(restored) == _production_titles(app)
     app.text_input(key="q").set_value("Wien").run()
     assert not app.exception
     assert app.pagination[0].value == 1
+    assert "page" not in app.query_params
+
+
+@pytest.mark.parametrize("page", ["0", "-1", "invalid"])
+def test_catalog_rejects_invalid_page_urls(catalog_db, page):
+    app = AppTest.from_file(VIEWS / "catalog_people.py")
+    app.query_params["page"] = page
+    app.run()
+    assert not app.exception
+    assert app.error[0].value == "Ungültige Seitennummer."
+
+
+def test_catalog_clamps_restored_page_after_results_shrink(catalog_db, monkeypatch):
+    monkeypatch.setattr(catalog, "PAGE_SIZE", 1)
+    app = AppTest.from_file(VIEWS / "catalog_people.py")
+    app.query_params["page"] = "999"
+    app.run()
+    assert not app.exception
+    assert app.pagination[0].value == 2
+    assert app.query_params["page"] == "2"
 
 
 @pytest.mark.parametrize(
@@ -676,14 +703,14 @@ def test_staging_cards_reuse_chevron_and_actions_hide_only_matching_title(catalo
     assert not app.exception
     cards = _production_cards(app)
     assert len(cards) == 3 and set(actions) == {"same", "different", "no-theatre"}
-    same = next(card for card in cards if "id=same" in card)
+    same = next(card for card in cards if '-same"' in card)
     assert ">Münchner Kammerspiele</a>" in same
     assert "z TEXT" not in same
-    different = next(card for card in cards if "id=different" in card)
+    different = next(card for card in cards if '-different"' in card)
     assert ">Thalia Theater · Hamburg</a>" in different
     assert '<p class="production-card-meta">&lt;Other &amp; title&gt;</p>' in different
     assert all('class="production-card-chevron"' in card for card in cards)
-    no_theatre = next(card for card in cards if "id=no-theatre" in card)
+    no_theatre = next(card for card in cards if '-no-theatre"' in card)
     assert ">Z Text</a>" in no_theatre
 
 
@@ -1182,8 +1209,7 @@ def test_suggestions_keep_duplicate_names_and_text_variant_identity(catalog_db):
     app.run()
     assert not app.exception
     assert any(
-        f'detail?kind=text&amp;id={text_id}"' in element.value and ">Variante</a>" in element.value
-        for element in app.markdown
+        f'text-variante-{text_id}"' in element.value and ">Variante</a>" in element.value for element in app.markdown
     )
     assert app.text_input(key="q").value == "Vari"
 
@@ -1367,7 +1393,7 @@ render_production_card({
 """).run()
     assert not app.exception
     card = _production_cards(app)[0]
-    assert '<h4><a href="detail?kind=production&amp;id=production"' in card
+    assert '<h4><a href="produktion-hamlet-script-alert-title-script-production"' in card
     assert "Produktion ansehen" not in card
     assert 'class="production-card-chevron" aria-hidden="true"' in card
     assert ">Bühne · Wien</a>" in card

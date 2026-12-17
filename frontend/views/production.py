@@ -52,7 +52,9 @@ def _organization_anchor(label: str, organization: dict) -> str:
         and organization.get("general_verification_evidence") is not None
         and organization.get("update_scope") in (None, "productions")
     )
-    return entity_anchor(label, "organization", organization["id"], include_unverified=not verified)
+    return entity_anchor(
+        label, "organization", organization["id"], include_unverified=not verified, name=organization["name"]
+    )
 
 
 def _director_ids(data: dict) -> set[str]:
@@ -239,7 +241,7 @@ def _render_connections(data: dict) -> None:
     )
     director_links = list(
         dict.fromkeys(
-            entity_anchor(f"Mehr von {person['name']} →", "person", person["id"])
+            entity_anchor(f"Mehr von {person['name']} →", "person", person["id"], name=person["name"])
             for credit in data.get("memberships") or []
             if canonical_role(credit.get("role_name")) == "director"
             and (person := credit.get("person") or {}).get("id")
@@ -303,24 +305,24 @@ def _render_text_credit(text: dict, production_title: str, cast_ids: set[str]) -
         return
     line = " · ".join(parts) or f"Text: „{escape(title)}“"
     if text.get("id"):
-        line += f" · {entity_anchor('Zum Text', 'text', str(text['id']))}"
+        line += f" · {entity_anchor('Zum Text', 'text', str(text['id']), name=title)}"
     if help_text:
         line = f'<span tabindex="0" title="{escape(help_text, quote=True)}">{line}</span>'
     st.caption(f"<p>{line}</p>", unsafe_allow_html=True)
 
 
 def _render_heading(data: dict, organization: dict, memberships: list[dict]) -> DeltaGenerator:
-    if organization.get("id"):
-        historical_name = historical_organization_name(organization, data)
-        name = f"{historical_name} (heute: {organization['name']})" if historical_name else organization["name"]
-        theatre = _organization_anchor(theatre_label(name, organization.get("address_locality")), organization)
-        st.markdown(f"<p>{theatre}</p>", unsafe_allow_html=True)
     render_entity_title(
         data["name"],
         "production",
         data.get("id"),
         quality_verified_at=data.get("quality_verified_at"),
     )
+    if organization.get("id"):
+        historical_name = historical_organization_name(organization, data)
+        name = f"{historical_name} (heute: {organization['name']})" if historical_name else organization["name"]
+        theatre = _organization_anchor(theatre_label(name, organization.get("address_locality")), organization)
+        st.markdown(f'<p class="production-theatre"><span>Theater</span>{theatre}</p>', unsafe_allow_html=True)
     actions = st.container(key="production-actions")
     premiere = premiere_label(data)
     upcoming = upcoming_performance_text(data)

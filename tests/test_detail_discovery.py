@@ -4,6 +4,7 @@ from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
+import streamlit as st
 from sqlmodel import Session, SQLModel, create_engine
 from streamlit.testing.v1 import AppTest
 
@@ -11,6 +12,7 @@ from backend import entity_management, user_management
 from backend.data_quality import apply_quality_action
 from backend.models import Organization, Person, Production, Text
 from frontend import auth
+from frontend.navigation import entity_path, entity_route
 from frontend.views import discovery, organization
 
 
@@ -21,6 +23,60 @@ def public_ratings(monkeypatch):
 
 DETAIL_PAGE = Path(__file__).resolve().parents[1] / "frontend" / "views" / "detail.py"
 APP = DETAIL_PAGE.parents[1] / "app.py"
+
+
+@pytest.mark.parametrize(
+    ("kind", "model", "prefix"),
+    [
+        ("organization", Organization, "theater"),
+        ("person", Person, "person"),
+        ("production", Production, "produktion"),
+        ("text", Text, "text"),
+    ],
+)
+def test_readable_routes_keep_identity_through_renames_and_duplicate_names(kind, model, prefix) -> None:
+    first, second = model(), model()
+    path = entity_path(kind, str(first.id), 'Bühne & "Été" <script>')
+    assert path == f"{prefix}-buehne-ete-script-{first.id}"
+    assert entity_route(f"https://example.test/abendzettel/{path}?verified_only=0") == (path, kind, str(first.id))
+    assert entity_path(kind, str(second.id), 'Bühne & "Été" <script>') != path
+    renamed = entity_path(kind, str(first.id), "Neuer Name")
+    assert entity_route(renamed) == (renamed, kind, str(first.id))
+    symbol_path = entity_path(kind, str(first.id), "🎭")
+    assert entity_route(symbol_path) == (symbol_path, kind, str(first.id))
+    assert len(entity_path(kind, str(first.id), "a" * 1000)) < 130
+    assert entity_route(f"{prefix}-name-not-a-uuid") is None
+    assert entity_route("detail?kind=person&id=legacy") is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "model"), [("organization", Organization), ("person", Person), ("production", Production), ("text", Text)]
+)
+def test_readable_detail_routes_override_conflicting_legacy_query(monkeypatch, tmp_path, kind, model) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'readable-routes.db'}")
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+    monkeypatch.setattr(auth, "current_user", lambda: None)
+    record = model(**({"title": "Readable title"} if model is Text else {"name": "Readable title"}))
+    with Session(engine) as session:
+        session.add(record)
+        session.commit()
+        entity_id = str(record.id)
+    path = entity_path(kind, entity_id, "Old name")
+    monkeypatch.setattr(type(st.context), "url", property(lambda _: f"https://example.test/{path}"))
+    try:
+        app = AppTest.from_file(APP)
+        app.query_params["verified_only"] = "0"
+        app.run()
+        app.query_params.update(kind="unknown", id="wrong", verified_only="0")
+        app.switch_page("views/detail.py").run()
+        assert not app.exception
+        assert app.title[0].value == "Readable title"
+        assert app.session_state["_entity_route"] == (path, kind, entity_id)
+        assert 'aria-label="Zurück"' in app.markdown[0].value
+    finally:
+        organization.load_organization_profile.clear()
+        engine.dispose()
 
 
 @pytest.mark.parametrize(
@@ -127,7 +183,7 @@ def test_detail_entry_shows_links_without_dropdowns_or_open_button(directory) ->
     assert_page_call(directory, Organization, "", 0, verified=True)
     assert not app.selectbox
     assert not app.button
-    assert any("?kind=organization&amp;id=theatre" in element.value for element in app.markdown)
+    assert any('href="theater-buehne-theatre"' in element.value for element in app.markdown)
     assert any(element.value == "Wien · Österreich" for element in app.text)
 
 
@@ -141,6 +197,8 @@ def test_missing_detail_keeps_same_tab_directory_link(monkeypatch) -> None:
     assert app.error[0].value == "Not found"
     assert not app.button
     assert 'href="produktionen" target="_self"' in app.markdown[0].value
+    assert "← Zurück zu Produktionen</a>" in app.markdown[0].value
+    assert "<span>Produktion</span>" in app.markdown[0].value
 
 
 def test_production_directory_has_direct_links_and_theatre_context(directory) -> None:
@@ -161,8 +219,8 @@ def test_production_directory_has_direct_links_and_theatre_context(directory) ->
     assert not app.exception
     assert_page_call(directory, Production, "", 0)
     html = "\n".join(element.proto.body for element in app.get("html"))
-    assert "?kind=production&amp;id=production" in html
-    assert "?kind=organization&amp;id=theatre" in html
+    assert 'href="produktion-hamlet-production"' in html
+    assert 'href="theater-buehne-wien-theatre"' in html
     assert ">Bühne · Wien</a>" in html
     assert "Premiere: 04.03.2026" in html
 

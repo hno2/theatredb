@@ -95,8 +95,8 @@ def test_entity_link_replaces_query_and_escapes_source_text(monkeypatch) -> None
     parser = LinkParser()
     parser.feed(html)
     assert parser.attributes["target"] == "_self"
-    assert urlsplit(parser.attributes["href"]).path == "detail"
-    assert parse_qs(urlsplit(parser.attributes["href"]).query) == {"kind": ["production"], "id": [entity_id]}
+    assert urlsplit(parser.attributes["href"]).path == f"produktion-script-alert-name-script-buehne-{entity_id}"
+    assert parse_qs(urlsplit(parser.attributes["href"]).query) == {}
     assert "<script>" not in html
     assert "&lt;script&gt;" in html
 
@@ -163,7 +163,10 @@ def test_production_profile_shows_theatre_navigation_facts_and_cast_without_tabs
     assert not any("weitere Produktion" in element.label for element in app.expander)
     back = app.markdown[0].value
     assert ">Theater · Wien</a>" in back
-    assert "?kind=organization&amp;id=theatre&amp;verified_only=0" in back
+    assert "<span>Theater</span>" in back
+    elements = list(app.main)
+    assert elements.index(app.title[0]) < elements.index(app.markdown[0])
+    assert "theater-theater-theatre?verified_only=0" in back
     html = "\n".join(element.value for element in app.markdown)
     assert (
         "Premiere: 03.01.2026 · Vorstellungen: 01.12.2099, 02.12.2099 (+1 weitere) · 90 Minuten · Ab 0 Jahren" in html
@@ -172,10 +175,10 @@ def test_production_profile_shows_theatre_navigation_facts_and_cast_without_tabs
     assert "<strong>Schauspiel</strong>:" in html and ">Alex</a> (Hamlet)" in html
     assert "Eine Produktion" in html
     assert "Gleiche Textgrundlage" not in html
-    assert "?kind=production&amp;id=current" not in html
-    assert "?kind=production&amp;id=away" not in html
-    assert "?kind=production&amp;id=no-cast" in html
-    assert "?kind=person&amp;id=alice" in html
+    assert 'produktion-heute-current"' not in html
+    assert 'produktion-anderswo-away"' not in html
+    assert "produktion-ohne-besetzung-no-cast" in html
+    assert "person-alex-alice" in html
     assert not app.json
     assert not app.get("download_button")
     app.session_state["production_technical_current"] = True
@@ -382,23 +385,21 @@ def test_related_production_previews_are_distinct_sorted_and_limited(credits) ->
     assert not overflow.proto.expanded
     overflow_rows = overflow.markdown[0].value
     assert overflow_rows.count('target="_self"') == 3
-    assert [overflow_rows.index(f"id={entry}") for entry in ("entry-2020", "entry-2018", "undated")] == sorted(
-        overflow_rows.index(f"id={entry}") for entry in ("entry-2020", "entry-2018", "undated")
+    assert [overflow_rows.index(f'-{entry}"') for entry in ("entry-2020", "entry-2018", "undated")] == sorted(
+        overflow_rows.index(f'-{entry}"') for entry in ("entry-2020", "entry-2018", "undated")
     )
-    rows = [
-        element.value for element in app.markdown if "id=entry-" in element.value and element.value != overflow_rows
-    ]
+    rows = [element.value for element in app.markdown if "-entry-" in element.value and element.value != overflow_rows]
     assert len(rows) == 3
     for row in rows:
         assert row.count('target="_self"') == 5
-        indices = [row.index(f"id=entry-{year}") for year in range(2025, 2020, -1)]
+        indices = [row.index(f'-entry-{year}"') for year in range(2025, 2020, -1)]
         assert indices == sorted(indices)
     assert ">Stück 2025 · Wien · 2025</a>" in rows[0]
     assert ">Stück 2025 · 2025</a>" in rows[1]
     assert ">Stück 2025 · Bühne am Fluss · Wien · 2025</a>" in rows[2]
     footers = "\n".join(element.value for element in app.caption)
-    assert 'id=theatre&amp;verified_only=0" target="_self">Mehr vom Theater →</a>' in footers
-    assert 'id=alice" target="_self">Mehr von Alex →</a>' in footers
+    assert '-theatre?verified_only=0" target="_self">Mehr vom Theater →</a>' in footers
+    assert 'person-alex-alice" target="_self">Mehr von Alex →</a>' in footers
     assert sum(caption.value == "8 erfasste Premieren" for caption in app.caption) == 2
     assert not any(heading.value == "Premieren im Zeitverlauf" for heading in app.subheader)
     charts = app.get("vega_lite_chart")
@@ -492,7 +493,7 @@ def test_person_profile_has_linked_collaborations_and_biography(credits) -> None
     cards = [
         element.proto.body for element in app.get("html") if '<article class="production-card">' in element.proto.body
     ]
-    current_card = next(card for card in cards if "id=current" in card)
+    current_card = next(card for card in cards if 'produktion-heute-current"' in card)
     assert "Heute" in current_card and ">Theater</a>" in current_card
     assert "Regie: Alex, &lt;Alex &amp; Co&gt;" in current_card
     assert current_card.count("&lt;Alex &amp; Co&gt;") == 1
@@ -510,9 +511,9 @@ def test_person_profile_has_linked_collaborations_and_biography(credits) -> None
     app.run()
     assert not app.exception
     html = "\n".join(element.value for element in app.markdown)
-    assert "?kind=person&amp;id=bob" in html
-    assert "?kind=person&amp;id=alice" not in html
-    assert "?kind=production&amp;id=other" in html
+    assert "person-alex-bob" in html
+    assert "person-alex-alice" not in html
+    assert "produktion-gestern-other" in html
 
 
 @pytest.mark.parametrize("role", ["author", "composer"])
@@ -531,8 +532,8 @@ def test_author_and_composer_profiles_start_with_numbered_works(credits, monkeyp
     assert [tab.label for tab in app.tabs][:2] == ["Werke :grey-badge[2]", "Produktionen :grey-badge[3]"]
     assert "Werke" in [item.value for item in app.subheader]
     html = "\n".join(element.value for element in app.markdown)
-    assert "?kind=text&amp;id=text-1" in html
-    assert "?kind=text&amp;id=text-2" in html
+    assert "text-ein-werk-text-1" in html
+    assert "text-zweites-werk-text-2" in html
 
 
 def test_person_collaborations_are_lazy_and_paged(credits) -> None:
@@ -556,22 +557,22 @@ def test_person_collaborations_are_lazy_and_paged(credits) -> None:
         return [item.proto.body for item in app.get("html") if '<article class="production-card">' in item.proto.body]
 
     assert len(cards()) == 12
-    assert any("id=production-0" in card for card in cards())
+    assert any('-production-0"' in card for card in cards())
     app.pagination[0].set_value(2).run()
     assert not app.exception
-    assert any("id=production-12" in card for card in cards())
-    assert not any('id=production-0"' in card for card in cards())
+    assert any('-production-12"' in card for card in cards())
+    assert not any('-production-0"' in card for card in cards())
     app.session_state["person_tabs_alice"] = "Zusammenarbeit :grey-badge[30]"
     app.run()
     assert not app.exception
     html = "\n".join(element.value for element in app.markdown)
-    assert "id=collaborator-0" in html
-    assert "id=collaborator-12" not in html
+    assert '-collaborator-0"' in html
+    assert '-collaborator-12"' not in html
     app.pagination(key="collaborations_alice_person").set_value(2).run()
     assert not app.exception
     html = "\n".join(element.value for element in app.markdown)
-    assert "id=collaborator-12" in html
-    assert "id=collaborator-0" not in html
+    assert '-collaborator-12"' in html
+    assert '-collaborator-0"' not in html
 
 
 def test_person_productions_search_filter_sort_and_keep_missing_dates_last(credits) -> None:
@@ -750,8 +751,8 @@ def test_production_shows_text_credits_inline(credits, title: str, lead: str) ->
     credit = next(row for row in app.caption if f">{lead} <a" in row.value)
     assert f">{lead} <a" in credit.value
     assert "Übersetzung:" in credit.value
-    assert "?kind=person&amp;id=author" in credit.value
-    assert "?kind=person&amp;id=translator" in credit.value
+    assert "person-autorin-author" in credit.value
+    assert "person-uebersetzer-translator" in credit.value
     assert 'title="Sprache: de\n\nErschienen: 1920\n\nBearbeitung: Person nicht verknüpft"' in credit.value
     assert not credit.proto.help
 
@@ -769,7 +770,7 @@ def test_production_text_credit_links_to_personal_text_page(credits) -> None:
     assert not app.exception
     credit = next(row.value for row in app.caption if "Von <a" in row.value)
     assert "Von <a" in credit
-    assert "?kind=text&amp;id=text-id" in credit
+    assert "text-heute-text-id" in credit
 
 
 def test_production_combines_text_and_cast_credits_by_task(credits) -> None:
@@ -789,11 +790,11 @@ def test_production_combines_text_and_cast_credits_by_task(credits) -> None:
     assert not app.exception
     cast = next(element.value for element in app.markdown if "<strong>Text</strong>" in element.value)
     assert all(f"<strong>{role}</strong>:" in cast for role in ("Text", "Regie", "Schauspiel"))
-    assert cast.count("id=alice") == 3
-    assert "<strong>Musik</strong>:" in cast and "id=bob" in cast
+    assert cast.count("person-alex-alice") == 3
+    assert "<strong>Musik</strong>:" in cast and "person-alex-bob" in cast
     credit = next(row.value for row in app.caption if "Nach „Die Vorlage“" in row.value)
-    assert "id=alice" not in credit
-    assert "id=translator" in credit
+    assert "person-alex-alice" not in credit
+    assert "-translator" in credit
 
 
 @pytest.mark.parametrize(
@@ -824,7 +825,7 @@ def test_cast_groups_people_by_task_and_omits_shared_characters(monkeypatch, cha
     assert html.count("<p>") == 2
     assert html.count("<strong>Schauspiel</strong>:") == 1
     assert html.count("<strong>Musik</strong>:") == 1
-    assert html.count("id=simon") == html.count("id=annabel") == 2
+    assert html.count("person-simon-klug-simon") == html.count("person-annabel-lauter-annabel") == 2
     for character in expected:
         assert html.count(character) == 1
     if not expected:

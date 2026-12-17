@@ -375,6 +375,38 @@ def _render_theatre_filters(query: str, values: dict, resets: dict, only_verifie
     )
 
 
+def _page_number(signature: str) -> int:
+    if st.session_state.get("_catalog_page_signature", signature) != signature:
+        st.session_state["page"] = 1
+        st.query_params.pop("page", None)
+    st.session_state["_catalog_page_signature"] = signature
+    try:
+        page = int(st.session_state.get("page", st.query_params.get("page", "1")))
+        if page < 1:
+            raise ValueError
+    except ValueError:
+        st.error("Ungültige Seitennummer.")
+        st.stop()
+    return page
+
+
+def _sync_page() -> None:
+    page = st.session_state["page"]
+    if page == 1:
+        st.query_params.pop("page", None)
+    else:
+        st.query_params["page"] = str(page)
+
+
+def _render_pagination(pages: int, page: int) -> None:
+    st.session_state["page"] = page
+    if int(st.query_params.get("page", "1")) > pages:
+        _sync_page()
+    if pages > 1:
+        # Native binding would re-read the original, possibly out-of-range URL after we clamp the results.
+        st.pagination(pages, key="page", on_change=_sync_page)
+
+
 def _theatre_results(
     query: str,
     filters: Sequence[ColumnElement[bool]],
@@ -398,7 +430,7 @@ def _theatre_results(
         *_viewport_filter(viewport),
     ]
     page_key = f"catalog_organization_page_{hash((query, repr(values), only_verified, sort_by, descending, bbox))}"
-    page = st.session_state.get(page_key, 1)
+    page = _page_number(page_key)
     entries, visible_total = catalog_page(
         Organization,
         query,
@@ -454,8 +486,7 @@ def _theatre_results(
             + " Setze die Filter zurück oder passe die Suche an."
             + (" In den Einstellungen kannst du auch ungeprüfte Theater einblenden." if only_verified else "")
         )
-    if pages > 1:
-        st.pagination(pages, key=page_key, default=page)
+    _render_pagination(pages, page)
 
 
 def render_statistics() -> None:
@@ -612,7 +643,7 @@ def render_catalog(kind: str) -> None:
 
     filter_key = repr((values, only_verified, dt.datetime.now(ZoneInfo("Europe/Berlin")).date()))
     page_key = f"catalog_{kind}_page_{hash((query, filter_key, sort_by, descending, len(upcoming)))}"
-    page = st.session_state.get(page_key, 1)
+    page = _page_number(page_key)
     entries, total, pages, page = _fetch_catalog_page(
         kind, model, query, page_filters, page=page, sort_by=sort_by, descending=descending
     )
@@ -644,5 +675,4 @@ def render_catalog(kind: str) -> None:
                 return
             with st.container(gap="small"):
                 _render_entries(kind, entries, highlight_terms=parsed_query.terms)
-            if pages > 1:
-                st.pagination(pages, key=page_key, default=page)
+            _render_pagination(pages, page)

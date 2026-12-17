@@ -285,7 +285,7 @@ def test_unified_search_renders_production_and_filter_link(search_db):
     app.run(timeout=10)
     assert not app.exception
     assert any(heading.value == "Produktionen · 1" for heading in app.header)
-    assert any(f"id={first.id}" in element.proto.body for element in app.get("html"))
+    assert any(f"-{first.id}" in element.proto.body for element in app.get("html"))
     assert any("organization_id=" in element.proto.url for element in app.get("link_button"))
     app.text_input(key="q").set_value("wrong=filter").run()
     assert not app.exception

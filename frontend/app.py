@@ -5,10 +5,47 @@ import streamlit as st
 from frontend.analytics import render_tracker
 from frontend.auth import current_user, login_button, restore_login_intent
 from frontend.i18n import gettext_text as _
+from frontend.navigation import entity_route, render_history
+from frontend.views.settings import theatre_filter_link_params
 
 _STATIC = Path(__file__).parent / "static"
 st.set_page_config(page_title="Abendzettel", page_icon=str(_STATIC / "abendzettel-favicon.svg"), layout="wide")
 st.logo(str(_STATIC / "abendzettel-wordmark.svg"), size="large")
+st.html("""
+    <style>
+    /* shortcut: Streamlit has no content-padding API; recheck this selector after upgrades. */
+    [data-testid="stMainBlockContainer"] { padding-top: 4rem; }
+    nav[data-entity-navigation] {
+        display: flex; align-items: center; justify-content: space-between;
+        gap: 1rem; margin-bottom: .5rem; font-size: .875rem;
+    }
+    nav[data-entity-navigation] a[data-entity-back] {
+        display: inline-flex; align-items: center; min-height: 2.5rem;
+        padding: .375rem 0; border-radius: 2px;
+        color: color-mix(in srgb, currentColor 75%, transparent);
+        text-decoration: none; overflow-wrap: anywhere;
+    }
+    nav[data-entity-navigation] a[data-entity-back]:hover {
+        text-decoration: underline;
+    }
+    nav[data-entity-navigation] a[data-entity-back]:focus-visible {
+        outline: 2px solid currentColor; outline-offset: 3px;
+    }
+    nav[data-entity-navigation] > span {
+        flex-shrink: 0; font-size: .75rem; letter-spacing: .08em; text-transform: uppercase;
+        color: color-mix(in srgb, currentColor 65%, transparent);
+    }
+    .production-theatre {
+        margin: 0; font-size: .9375rem;
+    }
+    .production-theatre > span {
+        color: color-mix(in srgb, currentColor 70%, transparent); margin-right: .5rem;
+    }
+    @media (max-width: 640px) {
+        nav[data-entity-navigation] { flex-wrap: wrap; gap: .5rem; }
+    }
+    </style>
+""")
 
 user = current_user()
 st.session_state["_principal"] = user
@@ -64,6 +101,10 @@ pages = {
 }
 if not (user and user.is_admin):
     del pages[_("Management")]
+route = entity_route(st.context.url)
+st.session_state["_entity_route"] = route
+if route:
+    pages[_("Discover")].append(st.Page("views/detail.py", title=_("Details"), url_path=route[0], visibility="hidden"))
 nav = st.navigation(pages)
 intent = restore_login_intent()
 if intent:
@@ -87,3 +128,4 @@ with st.sidebar:
             st.button(_("Sign out"), icon=":material/logout:", on_click=st.logout)
     st.page_link("views/legal.py", label="Impressum · Datenschutz · Nutzungsbedingungen")
 nav.run()
+render_history(theatre_filter_link_params())
