@@ -10,6 +10,7 @@ from sqlalchemy import ColumnElement, event
 from sqlmodel import Session, col, select, update
 from streamlit.testing.v1 import AppTest
 
+from backend.entity_management import create_entity
 from backend.import_status import scrape_overview, theatre_status
 from backend.ingestion.staged_to_db import import_staged_productions
 from backend.models import (
@@ -17,6 +18,7 @@ from backend.models import (
     EntityType,
     ImportRun,
     Organization,
+    Performance,
     Person,
     Production,
     ProductionMembership,
@@ -27,6 +29,7 @@ from backend.models import (
     SourceRecord,
     Text,
     TextContribution,
+    Venue,
 )
 from backend.people import names_match
 from backend.production_import import (
@@ -168,6 +171,12 @@ def test_source_schedule_replaces_covered_dates_venues_and_season_entries(db, th
     assert upload(theatre, record)["created"] == ["Schedule play"]
     production = rows(db, Production)[0]
     production_id = production.id
+    venue = save(db, Venue(name="Großes Haus", organization_id=theatre.id))[0]
+    create_entity(
+        Performance,
+        payload={"production_id": production_id, "date": "2026-10-03T19:30", "venue_id": venue.id},
+        actor_id="test",
+    )
     assert rows(db, SeasonProduction)[0].date == dt.date(2026, 10, 3)
 
     updated = {
@@ -193,6 +202,7 @@ def test_source_schedule_replaces_covered_dates_venues_and_season_entries(db, th
     assert production.id == production_id
     assert production.performance_dates == ["2026-10-03T20:00"]
     assert production.performance_venues == {"2026-10-03T20:00": "Naturkundemuseum"}
+    assert rows(db, Performance) == []
     assert rows(db, SeasonProduction)[0].date == dt.date(2026, 10, 4)
 
     cancelled = {

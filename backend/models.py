@@ -551,6 +551,8 @@ class Organization(SourceMixin, DomainModel, table=True):
     longitude: float | None = None
     description: str | None = None
     productions: list[Production] = Relationship(back_populates="organization")
+    hosted_venues: list[Venue] = Relationship(back_populates="organization")
+    venue_links: list[OrganizationVenue] = Relationship()
     memberships: list[OrganizationMembership] = Relationship(back_populates="organization")
     alternative_names: list[OrganizationName] = Relationship(back_populates="organization")
     founded: dt.datetime | None = Field(default=None, sa_type=DateTime)
@@ -835,6 +837,51 @@ class OrganizationMembership(DomainModel, table=True):
 
     organization: Organization = Relationship(back_populates="memberships")
     person: Person = Relationship(back_populates="organization_memberships")
+
+
+class Venue(SQLModel, table=True):
+    """A physical performance venue, optionally operated by an organization."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    name: str = Field(index=True, min_length=1)
+    organization_id: uuid.UUID | None = Field(default=None, foreign_key="organization.id", index=True)
+    capacity: int | None = Field(default=None, ge=0)
+    street_address: str | None = None
+    postal_code: str | None = None
+    address_locality: str | None = None
+    address_country: str | None = None
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+
+    organization: Organization | None = Relationship(back_populates="hosted_venues")
+
+    __table_args__ = (
+        UniqueConstraint("organization_id", "name", name="uq_venue_organization_name"),
+        CheckConstraint("length(trim(name)) > 0", name="ck_venue_name"),
+        CheckConstraint("capacity IS NULL OR capacity >= 0", name="ck_venue_capacity"),
+        CheckConstraint("latitude IS NULL OR latitude BETWEEN -90 AND 90", name="ck_venue_latitude"),
+        CheckConstraint("longitude IS NULL OR longitude BETWEEN -180 AND 180", name="ck_venue_longitude"),
+    )
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        """Require a nonempty venue name."""
+        value = value.strip()
+        if not value:
+            raise ValueError("Spielstätten benötigen einen Namen.")
+        return value
+
+
+class OrganizationVenue(SQLModel, table=True):
+    """An organization explicitly uses a venue, independently of its productions."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    organization_id: uuid.UUID = Field(foreign_key="organization.id", index=True)
+    venue_id: uuid.UUID = Field(foreign_key="venue.id", index=True)
+    venue: Venue = Relationship()
+
+    __table_args__ = (UniqueConstraint("organization_id", "venue_id", name="uq_organization_venue"),)
 
 
 class OrganizationSeason(SQLModel, table=True):
@@ -1129,6 +1176,7 @@ class Production(SourceMixin, DomainModel, table=True):
     premiere_precision: DatePrecision | None = None
     performance_dates: list[PerformanceDate] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     performance_venues: PerformanceVenues = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    performances: list[Performance] = Relationship()
 
     organization_id: uuid.UUID | None = Field(default=None, foreign_key="organization.id", index=True)
     organization: Organization | None = Relationship(back_populates="productions")
@@ -1140,6 +1188,24 @@ class Production(SourceMixin, DomainModel, table=True):
     url: str | None = None
     tags: list[str] = Field(default_factory=list, sa_column=Column(JSON))
     critics: list[str] = Field(default_factory=list, sa_column=Column(JSON))
+
+
+class Performance(SQLModel, table=True):
+    """An explicitly recorded performance at a specific venue."""
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    production_id: uuid.UUID = Field(foreign_key="production.id", index=True)
+    date: str
+    venue_id: uuid.UUID = Field(foreign_key="venue.id", index=True)
+    venue: Venue = Relationship()
+
+    __table_args__ = (UniqueConstraint("production_id", "date", name="uq_performance_production_date"),)
+
+    @field_validator("date")
+    @classmethod
+    def validate_date(cls, value: str) -> str:
+        """Require a local date or minute-precision date-time."""
+        return performance_date(value)
 
 
 def _value_enum_column(enum: type[StrEnum]) -> Column:
@@ -1303,6 +1369,22 @@ def _normalize_domain_row(_mapper: object, _connection: object, target: DomainMo
 for _model in (Organization, OrganizationName, Person, OrganizationMembership, Text, Production, AwardNomination):
     event.listen(_model, "before_insert", _normalize_domain_row)
     event.listen(_model, "before_update", _normalize_domain_row)
+
+
+def _normalize_performance(_mapper: object, _connection: object, target: Performance) -> None:
+    target.date = performance_date(target.date)
+
+
+event.listen(Performance, "before_insert", _normalize_performance)
+event.listen(Performance, "before_update", _normalize_performance)
+
+
+def _normalize_venue(_mapper: object, _connection: object, target: Venue) -> None:
+    target.name = Venue.validate_name(target.name)
+
+
+event.listen(Venue, "before_insert", _normalize_venue)
+event.listen(Venue, "before_update", _normalize_venue)
 
 for _search_model, _search_fields in (
     (Organization, ("name", "address_locality", "address_country")),

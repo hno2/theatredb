@@ -58,7 +58,7 @@ def test_graph_batches_relationships_and_sources_without_changing_shape(monkeypa
     event.listen(engine, "before_cursor_execute", lambda *args: queries.append(args[2]))
     actual = entity_management.get_entity_graph(Production, str(production_id))
     assert actual == expected
-    assert len(queries) < 20
+    assert len(queries) <= 20
     assert all(credit["person"]["sources"] for credit in actual["memberships"])
     engine.dispose()
 

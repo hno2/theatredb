@@ -38,6 +38,7 @@ from backend.locations import split_country
 from backend.models import Critique, EntitySource, EntityType, Organization, Source
 from backend.reconciliation import canonical_url, normalize, propose_record, save_source_record, validate_payload
 from backend.user_management import get_session, init_db
+from backend.venues import import_venues
 from backend.writes import EntityWriter, resolve_id
 
 LOG = logging.getLogger(__name__)
@@ -594,7 +595,7 @@ def _match_organization(
     return None, len(matches) > 1
 
 
-def ingest_organizations(
+def ingest_organizations(  # ruff: ignore[complex-structure]
     session: Session,
     records: list[StagedOrganization],
     *,
@@ -669,8 +670,13 @@ def ingest_organizations(
             )
             by_source_id[record.external_id] = target.id
             updates, has_conflict = _merge_organization_updates(target, incoming)
+            venues_changed, venue_conflict = import_venues(writer, target, record.venues)
+            has_conflict = has_conflict or venue_conflict
+            if venue_conflict:
+                updates.pop("venues", None)
             if updates:
                 writer.update(target, updates)
+            if updates or venues_changed:
                 counts["updated"] += 1
             else:
                 counts["unchanged"] += 1

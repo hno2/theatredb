@@ -38,6 +38,8 @@ from backend.search_normalization import fold_search, manual_search
 from backend.seasons import season_entries
 from backend.taxonomy import production_card_tags, production_tags
 from backend.user_management import get_session
+from backend.venues import import_venues, include_performance_date
+from backend.writes import EntityWriter
 
 from .models import (
     EntitySource,
@@ -48,6 +50,8 @@ from .models import (
     OrganizationName,
     OrganizationSeason,
     OrganizationSeasonCheck,
+    OrganizationVenue,
+    Performance,
     Person,
     Production,
     ProductionMembership,
@@ -63,6 +67,7 @@ from .models import (
     TextContribution,
     TextLineage,
     TextTitle,
+    Venue,
 )
 
 ModelT = TypeVar("ModelT", bound=SQLModel)
@@ -436,6 +441,17 @@ def _text_snapshot(text: Text) -> dict[str, Any]:
     return {**_snapshot(text), "contributions": contributions}
 
 
+def _venue_snapshot(venue: Venue) -> dict[str, Any]:
+    return {
+        **_snapshot(venue),
+        "organization": _public_snapshot(venue.organization) if venue.organization else None,
+    }
+
+
+def _performance_snapshot(performance: Performance) -> dict[str, Any]:
+    return {**_snapshot(performance), "venue": _venue_snapshot(performance.venue)}
+
+
 def get_people_productions(person_ids: list[str], *, focused: bool = False) -> list[dict[str, Any]]:
     """Fetch distinct productions and credits for people, without recursive graphs."""
     if not person_ids:
@@ -454,6 +470,9 @@ def get_people_productions(person_ids: list[str], *, focused: bool = False) -> l
             .where(col(Production.id).in_(matching))
             .options(
                 selectinload(cast(InstrumentedAttribute, Production.organization)),
+                selectinload(cast(InstrumentedAttribute, Production.performances))
+                .joinedload(cast(InstrumentedAttribute, Performance.venue))
+                .joinedload(cast(InstrumentedAttribute, Venue.organization)),
                 selectinload(cast(InstrumentedAttribute, Production.memberships)).selectinload(
                     cast(InstrumentedAttribute, ProductionMembership.person)
                 ),
@@ -464,7 +483,9 @@ def get_people_productions(person_ids: list[str], *, focused: bool = False) -> l
             .order_by(col(Production.name), col(Production.id))
         )
         if focused:
-            stmt = stmt.where(production_filter())
+            stmt = stmt.where(production_filter()).options(
+                with_loader_criteria(Organization, entity_filter(Organization))
+            )
         productions = session.exec(stmt).all()
         card_tags = production_card_tags(session, productions)
         return [
@@ -472,6 +493,7 @@ def get_people_productions(person_ids: list[str], *, focused: bool = False) -> l
                 **_snapshot(production),
                 "card_tags": card_tags[production.id],
                 "organization": _public_snapshot(production.organization) if production.organization else None,
+                "performances": [_performance_snapshot(performance) for performance in production.performances],
                 "memberships": [
                     {**_snapshot(membership), "person": _snapshot(membership.person)}
                     for membership in production.memberships
@@ -511,6 +533,7 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False, foc
         if focused:
             filters += (entity_filter(Organization),)
             production_relation = production_relation.and_(production_filter())
+        owner_filters = [with_loader_criteria(Organization, entity_filter(Organization))] if focused else []
         productions = selectinload(production_relation)
         organization = session.exec(
             select(Organization)
@@ -523,10 +546,14 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False, foc
                 productions.selectinload(cast(InstrumentedAttribute, Production.texts))
                 .selectinload(cast(InstrumentedAttribute, Text.contributions))
                 .joinedload(cast(InstrumentedAttribute, TextContribution.person)),
+                productions.selectinload(cast(InstrumentedAttribute, Production.performances))
+                .joinedload(cast(InstrumentedAttribute, Performance.venue))
+                .joinedload(cast(InstrumentedAttribute, Venue.organization)),
                 selectinload(cast(InstrumentedAttribute, Organization.memberships)).joinedload(
                     cast(InstrumentedAttribute, OrganizationMembership.person)
                 ),
                 selectinload(cast(InstrumentedAttribute, Organization.alternative_names)),
+                *owner_filters,
             )
         ).one_or_none()
         if organization is None:
@@ -554,6 +581,25 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False, foc
             season_people = [row for row in season_people if UUID(row["person_id"]) in people_ids]
             season_productions = [row for row in season_productions if UUID(row["production_id"]) in production_ids]
         card_tags = production_card_tags(session, organization.productions)
+        played_venues = (
+            select(Performance.venue_id)
+            .join(Production, col(Production.id) == col(Performance.production_id))
+            .where(Production.organization_id == resolved_id)
+        )
+        if focused:
+            played_venues = played_venues.where(production_filter())
+        venues = session.exec(
+            select(Venue)
+            .where(
+                (col(Venue.organization_id) == resolved_id)
+                | col(Venue.id).in_(
+                    select(OrganizationVenue.venue_id).where(OrganizationVenue.organization_id == resolved_id)
+                )
+                | col(Venue.id).in_(played_venues)
+            )
+            .options(selectinload(cast(InstrumentedAttribute, Venue.organization)), *owner_filters)
+            .order_by(col(Venue.name), col(Venue.id))
+        ).all()
         form_matches = session.exec(
             select(ProductionTag.production_id, ProductionTag.tag_code)
             .join(Production, col(Production.id) == col(ProductionTag.production_id))
@@ -572,6 +618,7 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False, foc
                 **_snapshot(production),
                 "card_tags": card_tags[production.id],
                 "form_codes": forms.get(production.id, []),
+                "performances": [_performance_snapshot(performance) for performance in production.performances],
                 "memberships": [
                     {**_snapshot(membership), "person": _snapshot(membership.person)}
                     for membership in production.memberships
@@ -582,6 +629,7 @@ def get_organization_profile(entity_id: str, *, verified_only: bool = False, foc
         ]
         return {
             **_public_snapshot(organization),
+            "physical_venues": [_venue_snapshot(venue) for venue in venues],
             "season_checks": [
                 {
                     "season_start_year": check.season_start_year,
@@ -1378,6 +1426,37 @@ def catalog_suggestions(
         ]
 
 
+def _include_performance_date(session: Session, performance: Performance, actor_id: str | None) -> None:
+    writer = EntityWriter(session, actor_id)
+    include_performance_date(writer, performance)
+    writer.finish()
+
+
+def _import_organization_venues(session: Session, organization: Organization, actor_id: str | None) -> None:
+    if organization.venues:
+        writer = EntityWriter(session, actor_id)
+        _, conflict = import_venues(writer, organization, organization.venues)
+        if conflict:
+            raise ValueError("Spielstättendaten widersprechen vorhandenen Spielstätten.")
+        writer.finish()
+
+
+def _remove_unlisted_performances(
+    session: Session, production: Production, dates: list[str], actor_id: str | None
+) -> None:
+    for performance in session.exec(select(Performance).where(Performance.production_id == production.id)).all():
+        if performance.date not in dates:
+            add_scd2_event(
+                session,
+                entity_name="performance",
+                entity_id=str(performance.id),
+                operation="delete",
+                snapshot=_snapshot(performance),
+                actor_id=actor_id,
+            )
+            session.delete(performance)
+
+
 def create_entity[ModelT: SQLModel](
     model_cls: type[ModelT],
     *,
@@ -1424,8 +1503,12 @@ def create_entity[ModelT: SQLModel](
                 return existing
 
         entity = model_cls.model_validate(payload)
+        if isinstance(entity, Performance):
+            _include_performance_date(session, entity, actor_id)
         session.add(entity)
         session.flush()
+        if isinstance(entity, Organization):
+            _import_organization_venues(session, entity, actor_id)
 
         entity_id = _entity_id(entity)
         _attach_missing_sources(session, model_cls, entity_id, source_links)
@@ -1514,11 +1597,17 @@ def _update_entity[ModelT: SQLModel](
         if field in payload and f"{field}_precision" not in payload:
             data.pop(f"{field}_precision", None)
     validated = model_cls.model_validate({**data, **payload})
+    if isinstance(validated, Performance):
+        _include_performance_date(session, validated, actor_id)
+    if isinstance(entity, Production) and isinstance(validated, Production) and "performance_dates" in payload:
+        _remove_unlisted_performances(session, entity, validated.performance_dates, actor_id)
     changed_fields = set(payload)
     changed_fields.update(f"{field}_precision" for field in getattr(model_cls, "date_fields", ()) if field in payload)
     for key in changed_fields:
         setattr(entity, key, getattr(validated, key))
     session.add(entity)
+    if isinstance(entity, Organization) and "venues" in payload and data.get("venues") != entity.venues:
+        _import_organization_venues(session, entity, actor_id)
 
     add_scd2_event(
         session,
@@ -1579,7 +1668,7 @@ def _check_organization_names(session: Session, entity: Organization) -> None:
         raise ValueError("Weitere Namen zuerst entfernen, bevor dieses Theater gelöscht werden kann.")
 
 
-def delete_entity[ModelT: SQLModel](
+def delete_entity[ModelT: SQLModel](  # ruff: ignore[complex-structure]
     model_cls: type[ModelT],
     *,
     entity_id: str,
@@ -1599,13 +1688,23 @@ def delete_entity[ModelT: SQLModel](
             references = [
                 select(SeasonPerson.id).where(SeasonPerson.organization_id == entity.id),
                 select(SeasonProduction.id).where(SeasonProduction.organization_id == entity.id),
+                select(Venue.id).where(Venue.organization_id == entity.id),
+                select(OrganizationVenue.id).where(OrganizationVenue.organization_id == entity.id),
             ]
         elif isinstance(entity, Person):
             references = [select(SeasonPerson.id).where(SeasonPerson.person_id == entity.id)]
         elif isinstance(entity, Production):
-            references = [select(SeasonProduction.id).where(SeasonProduction.production_id == entity.id)]
+            references = [
+                select(SeasonProduction.id).where(SeasonProduction.production_id == entity.id),
+                select(Performance.id).where(Performance.production_id == entity.id),
+            ]
+        elif isinstance(entity, Venue):
+            references = [
+                select(OrganizationVenue.id).where(OrganizationVenue.venue_id == entity.id),
+                select(Performance.id).where(Performance.venue_id == entity.id),
+            ]
         if any(session.exec(statement).first() for statement in references):
-            raise ValueError("Spielzeiteinträge zuerst entfernen, bevor dieser Datensatz gelöscht werden kann.")
+            raise ValueError("Spielzeiteinträge, Vorstellungen oder verknüpfte Spielstätten zuerst entfernen.")
 
         if isinstance(entity, Organization):
             seasons = session.exec(

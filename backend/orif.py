@@ -136,25 +136,25 @@ def _credits(production: dict) -> tuple[list[dict], list[dict]]:
 
 def _premiere_event(
     production: dict,
-    organization: dict,
     performers: list[dict],
     *,
     venue_name: str | None = None,
+    venue: dict | None = None,
     event_types: list[str] | None = None,
 ) -> dict | None:
     """ORIF requires a time, so premieres with less than minute precision cannot be exported."""
     if not production.get("premiere") or production.get("premiere_precision") != "minute":
         return None
     start = dt.datetime.fromisoformat(production["premiere"]).replace(tzinfo=LOCAL_TIMEZONE)
-    address = _address(organization)
-    known_venues = organization.get("venues") or {}
+    venue = venue or {}
+    address = _address(venue)
     place = _compact(
         {
             "@type": "Place",
-            "name": venue_name or organization.get("name"),
-            "address": address if not venue_name or venue_name in known_venues else None,
-            "latitude": organization.get("latitude") if not venue_name or venue_name in known_venues else None,
-            "longitude": organization.get("longitude") if not venue_name or venue_name in known_venues else None,
+            "name": venue.get("name") or venue_name,
+            "address": address,
+            "latitude": venue.get("latitude"),
+            "longitude": venue.get("longitude"),
         }
     )
     return _compact(
@@ -164,7 +164,7 @@ def _premiere_event(
             "startDate": start.isoformat(),
             "duration": production.get("duration"),
             "url": production.get("url"),
-            "location": [place] if venue_name or address else None,
+            "location": [place] if venue.get("name") or venue_name else None,
             "performer": performers,
             "eventType": ["Premiere", *(event_types or [])],
         }
@@ -173,7 +173,6 @@ def _premiere_event(
 
 def production_to_orif(production: dict, organization: dict | None = None) -> dict:
     """Map a production dict (memberships with person, optional texts with contributions) to ORIF."""
-    organization = organization or production.get("organization") or {}
     texts = list(production.get("texts") or [])
     if not texts and (legacy_text := production.get("text")):
         texts = [legacy_text]
@@ -182,6 +181,7 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
     tags = {tag.casefold() for tag in tag_list}
     event_types = ["GuestPerformance"] if GUEST_TAG.casefold() in tags else []
     performance_venues = production.get("performance_venues") or {}
+    linked_venues = {row["date"]: row["venue"] for row in production.get("performances") or [] if row.get("venue")}
     premiere_key = (
         dt.datetime.fromisoformat(production["premiere"]).isoformat(timespec="minutes")
         if production.get("premiere")
@@ -190,17 +190,20 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
     premiere_venue = performance_venues.get(premiere_key) or (
         performance_venues.get(premiere_key[:10]) if premiere_key else None
     )
-    event = _premiere_event(production, organization, performers, venue_name=premiere_venue, event_types=event_types)
+    premiere_place = linked_venues.get(premiere_key) or (linked_venues.get(premiere_key[:10]) if premiere_key else None)
+    event = _premiere_event(
+        production, performers, venue_name=premiere_venue, venue=premiere_place, event_types=event_types
+    )
     events = [event] if event else []
     premiere_start = event["startDate"] if event else None
-    for date in sorted(set(production.get("performance_dates") or [])):
+    for date in sorted(set(production.get("performance_dates") or []) | linked_venues.keys()):
         if len(date) == 10:
             continue
         performance = _premiere_event(
             {**production, "premiere": date, "premiere_precision": "minute"},
-            organization,
             performers,
             venue_name=performance_venues.get(date) or performance_venues.get(date[:10]),
+            venue=linked_venues.get(date) or linked_venues.get(date[:10]),
             event_types=event_types,
         )
         if performance is None:

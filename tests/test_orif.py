@@ -68,7 +68,7 @@ def test_export_maps_renamed_fields_credits_and_premiere_event() -> None:
     ]
     [event] = production["events"]
     assert event["startDate"] == "2026-03-01T19:30:00+01:00"
-    assert event["location"][0]["latitude"] == pytest.approx(52.5)
+    assert "location" not in event
     assert event["performer"] == [
         {
             "@type": "PerformanceRole",
@@ -166,7 +166,7 @@ def test_performance_dates_export_and_round_trip_without_duplicate_premiere() ->
     assert len({event["identifier"] for event in events}) == 3
     assert events[0]["location"] == [{"@type": "Place", "name": "Naturkundemuseum"}]
     assert events[2]["location"][0]["name"] == "Großes Haus"
-    assert events[2]["location"][0]["address"]["addressLocality"] == "Berlin"
+    assert "address" not in events[2]["location"][0]
     events[-1]["startDate"] = "2026-07-01T18:00:00Z"
     [record] = validate_records(document)
     assert record["performance_dates"] == ["2026-03-01T19:30", "2026-07-01T15:00", "2026-07-01T20:00"]

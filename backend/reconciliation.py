@@ -41,7 +41,9 @@ from backend.models import (
     OrganizationFollow,
     OrganizationName,
     OrganizationSeasonCheck,
+    OrganizationVenue,
     Outing,
+    Performance,
     Person,
     PlaylistItem,
     Production,
@@ -54,6 +56,7 @@ from backend.models import (
     TextContribution,
     TextLineage,
     TextTitle,
+    Venue,
     normalize_character_name,
 )
 from backend.people import (
@@ -2685,11 +2688,38 @@ def _merge_author_texts(writes: EntityWriter, person_id: uuid.UUID) -> None:
         _apply_entity_merge(writes, preview, choices=_text_title_choices(preview), require_choices=True, automatic=True)
 
 
+def _prepare_venue_merge(writes: EntityWriter, target_id: uuid.UUID, duplicate_id: uuid.UUID) -> None:
+    existing_venues = set(
+        writes.session.exec(select(OrganizationVenue.venue_id).where(OrganizationVenue.organization_id == target_id))
+    )
+    duplicates = writes.session.exec(
+        select(OrganizationVenue).where(OrganizationVenue.organization_id == duplicate_id)
+    ).all()
+    existing_names = set(writes.session.exec(select(Venue.name).where(Venue.organization_id == target_id)))
+    duplicate_names = set(writes.session.exec(select(Venue.name).where(Venue.organization_id == duplicate_id)))
+    if any(link.venue_id in existing_venues for link in duplicates) or existing_names & duplicate_names:
+        raise ValueError("Gemeinsame Spielstätten vor dem Zusammenführen prüfen.")
+
+
+def _prepare_performance_merge(writes: EntityWriter, target_id: uuid.UUID, duplicate_id: uuid.UUID) -> None:
+    existing_dates = set(writes.session.exec(select(Performance.date).where(Performance.production_id == target_id)))
+    performances = writes.session.exec(select(Performance).where(Performance.production_id == duplicate_id)).all()
+    if any(performance.date in existing_dates for performance in performances):
+        raise ValueError("Vorstellungen am selben Termin vor dem Zusammenführen prüfen.")
+    target = writes.session.get(Production, target_id)
+    if target is None:
+        raise ValueError("Produktion existiert nicht.")
+    dates = sorted(set(target.performance_dates) | {performance.date for performance in performances})
+    if dates != target.performance_dates:
+        writes.update(target, {"performance_dates": dates})
+
+
 def _prepare_link_merge(writes: EntityWriter, kind: EntityType, target_id: uuid.UUID, duplicate_id: uuid.UUID) -> None:
     """Resolve uniquely keyed child rows before foreign keys move to the target."""
     from backend.models import OrganizationSeason, SeasonPerson, SeasonProduction  # ruff: ignore[import-outside-top-level]
 
     if kind == EntityType.ORGANIZATION:
+        _prepare_venue_merge(writes, target_id, duplicate_id)
         existing_years = set(
             writes.session.exec(
                 select(OrganizationSeason.season_start_year).where(OrganizationSeason.organization_id == target_id)
@@ -2724,6 +2754,7 @@ def _prepare_link_merge(writes: EntityWriter, kind: EntityType, target_id: uuid.
     if kind == EntityType.TEXT:
         _prepare_text_merge(writes, target_id, duplicate_id)
     elif kind == EntityType.PRODUCTION:
+        _prepare_performance_merge(writes, target_id, duplicate_id)
         prepare_production_merge(writes.session, target_id, duplicate_id)
         _deduplicate_production_texts(writes, target_id, duplicate_id)
 
@@ -2965,6 +2996,9 @@ def _apply_entity_merge(
     ).all()
     undo_case_ids: list[uuid.UUID] = []
     excluded = {"id"} | QUALITY_FIELDS
+    if isinstance(target, Production) and "performance_dates" in result:
+        linked_dates = session.exec(select(Performance.date).where(Performance.production_id == target.id))
+        result["performance_dates"] = sorted(set(result["performance_dates"]) | set(linked_dates))
     writes.update(target, {field: result[field] for field in result.keys() - excluded})
     for duplicate in preview["records"][1:]:
         duplicate_id = duplicate["record"]["id"]

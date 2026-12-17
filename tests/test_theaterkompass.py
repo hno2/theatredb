@@ -8,7 +8,7 @@ import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from backend.ingestion import theaterkompass
-from backend.models import Critique, Organization, ReconciliationCase, Source
+from backend.models import Critique, Organization, ReconciliationCase, Source, Venue
 
 
 def _org_detail_html() -> str:
@@ -230,6 +230,11 @@ def test_ingest_organizations_creates_fills_blanks_and_queues_conflicts_and_ambi
         assert refreshed.type == "Staatstheater"
         assert refreshed.postal_code == "10117"
         assert refreshed.venues == {"Großes Haus": 500, "Studio": 120}
+        venues = session.exec(select(Venue).where(Venue.organization_id == existing.id).order_by(Venue.name)).all()
+        assert [(venue.name, venue.capacity, venue.address_locality) for venue in venues] == [
+            ("Großes Haus", 500, None),
+            ("Studio", 120, None),
+        ]
 
         cases = session.exec(select(ReconciliationCase)).all()
         assert {case.reason for case in cases} == {"Theaterkompass Konflikt", "Theaterkompass Mehrdeutig"}
@@ -238,7 +243,37 @@ def test_ingest_organizations_creates_fills_blanks_and_queues_conflicts_and_ambi
         second = theaterkompass.ingest_organizations(session, records)
         session.commit()
         assert second == {"created": 0, "updated": 0, "unchanged": 2, "conflicts": 1, "queued": 1}
+        assert len(session.exec(select(Venue)).all()) == 2
         assert len(session.exec(select(ReconciliationCase)).all()) == 2
+    engine.dispose()
+
+
+def test_venue_import_keeps_editorial_capacity_and_queues_conflict():
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    record = theaterkompass.StagedOrganization.model_validate(
+        {
+            "external_id": "10",
+            "source_url": "https://theaterkompass.de/theaterverzeichnisse/organisation/10",
+            "name": "Theater",
+            "venues": {"Saal": 100},
+        }
+    )
+    with Session(engine) as session:
+        theaterkompass.ingest_organizations(session, [record])
+        session.commit()
+        venue = session.exec(select(Venue)).one()
+        venue.capacity = 200
+        session.add(venue)
+        session.commit()
+        updated = record.model_copy(update={"venues": {"Saal": 100, "Studio": 50}})
+        result = theaterkompass.ingest_organizations(session, [updated])
+        session.commit()
+        assert result["conflicts"] == 1
+        assert [(venue.name, venue.capacity) for venue in session.exec(select(Venue).order_by(Venue.name))] == [
+            ("Saal", 200),
+            ("Studio", 50),
+        ]
     engine.dispose()
 
 

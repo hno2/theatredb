@@ -9,7 +9,7 @@ from typing import Any, Literal, get_origin
 
 from sqlmodel import Session, SQLModel, select
 
-from backend.models import EntityRedirect, EntitySource, EntityType, SourceRecord
+from backend.models import EntityRedirect, EntitySource, EntityType, Organization, Performance, Production, SourceRecord
 from backend.scd2 import add_scd2_event, add_scd2_events
 
 
@@ -58,6 +58,12 @@ class EntityWriter:
             tuple[type[SQLModel], str], tuple[SQLModel, Literal["insert", "update", "delete"], dict | None]
         ] = {}
 
+    def _import_organization_venues(self, organization: Organization) -> None:
+        from backend.venues import import_venues  # ruff: ignore[import-outside-top-level]
+
+        if organization.venues and import_venues(self, organization, organization.venues)[1]:
+            raise ValueError("Spielstättendaten widersprechen vorhandenen Spielstätten.")
+
     def track(self, entity: SQLModel) -> None:
         """Capture a row before a domain helper changes it directly."""
         key = (type(entity), str(entity.model_dump()["id"]))
@@ -76,9 +82,15 @@ class EntityWriter:
     def create[Model: SQLModel](self, model: type[Model], values: dict[str, Any]) -> Model:
         """Validate and insert a row; history waits for the complete command."""
         entity = model.model_validate(values)
+        if isinstance(entity, Performance):
+            from backend.venues import include_performance_date  # ruff: ignore[import-outside-top-level]
+
+            include_performance_date(self, entity)
         self.session.add(entity)
         self.record(entity, "insert")
         self.session.flush()
+        if isinstance(entity, Organization) and entity.venues:
+            self._import_organization_venues(entity)
         return entity
 
     def update[Model: SQLModel](self, entity: Model, changes: dict[str, Any]) -> bool:
@@ -87,11 +99,27 @@ class EntityWriter:
             raise ValueError("Entity ID cannot be changed")
         before = entity_snapshot(entity)
         validated = revalidate(entity, changes)
+        if isinstance(validated, Performance):
+            from backend.venues import include_performance_date  # ruff: ignore[import-outside-top-level]
+
+            include_performance_date(self, validated)
+        if isinstance(entity, Production) and isinstance(validated, Production) and "performance_dates" in changes:
+            for performance in self.session.exec(select(Performance).where(Performance.production_id == entity.id)):
+                if performance.date not in validated.performance_dates:
+                    self.record(performance, "delete")
+                    self.session.delete(performance)
         self.track(entity)
         for field in changes:
             setattr(entity, field, getattr(validated, field))
         self.session.add(entity)
         self.session.flush()
+        if (
+            isinstance(entity, Organization)
+            and "venues" in changes
+            and entity.venues
+            and before.get("venues") != entity_snapshot(entity)["venues"]
+        ):
+            self._import_organization_venues(entity)
         return entity_snapshot(entity) != before
 
     def finish(self) -> None:
