@@ -5,25 +5,55 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import uuid
+from base64 import b64encode
 from collections.abc import Callable
 from html import escape
 from urllib.parse import quote
 
 import streamlit as st
+import streamlit.components.v2 as components
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
+from streamlit.delta_generator import DeltaGenerator
 
-from backend import library, social
-from backend.models import LibraryVisit
+from backend import library, profile_images, social
+from backend.models import LibraryVisit, User
 from backend.user_management import get_session
 from frontend.auth import Principal, login_button, principal
 
 NUDGE = "Anmelden, damit Merkliste, Sterne und Rezensionen erhalten bleiben."
 logger = logging.getLogger(__name__)
 _STAR_PATH = "M12 2L15.1 8.3L22 9.3L17 14.2L18.2 21L12 17.8L5.8 21L7 14.2L2 9.3L8.9 8.3Z"
+_REMOTE_AVATAR = components.component(
+    "production_remote_avatar",
+    js="""
+export default function ({parentElement, data, setStateValue}) {
+    const previous = parentElement.firstElementChild
+    if (previous?.getAttribute("href") === data.href &&
+        previous.getAttribute("aria-label") === data.label &&
+        previous.firstElementChild?.getAttribute("src") === data.url) return
+    const link = document.createElement("a")
+    link.href = data.href
+    link.target = "_self"
+    link.style.display = "block"
+    link.setAttribute("aria-label", data.label)
+    const image = document.createElement("img")
+    image.alt = ""
+    image.referrerPolicy = "no-referrer"
+    image.style.cssText = "display:block;width:32px;height:32px;object-fit:cover;border-radius:50%"
+    image.onload = () => setStateValue("error", null)
+    image.onerror = () => setStateValue("error", "Das Profilbild konnte nicht geladen werden.")
+    image.src = data.url
+    link.appendChild(image)
+    parentElement.replaceChildren(link)
+}
+""",
+)
 
 
-def render_rating(rating: float, *, label: str = "Deine Bewertung", count: int | None = None) -> None:
+def render_rating(
+    rating: float, *, label: str = "Deine Bewertung", count: int | None = None, show_label: bool = True
+) -> None:
     """Render continuous star fills, not rounded half-stars, with an accessible numeric label."""
     stars = []
     for index in range(5):
@@ -50,7 +80,7 @@ def render_rating(rating: float, *, label: str = "Deine Bewertung", count: int |
             f'mask:url(&quot;data:image/svg+xml,{filled}&quot;) center / contain no-repeat;"></span></span>'
         )
     text = f"{label}: {rating:g} von 5 Sternen" + (f" · {count} Bewertungen" if count is not None else "")
-    prefix = "Ø" if count is not None else ("Du" if label == "Deine Bewertung" else label)
+    prefix = ("Ø" if count is not None else ("Du" if label == "Deine Bewertung" else label)) if show_label else ""
     value = f"{rating:g}".replace(".", ",")
     total = f'<span class="rating-count" style="opacity:.7">#{count}</span>' if count is not None else ""
     st.html(
@@ -59,7 +89,8 @@ def render_rating(rating: float, *, label: str = "Deine Bewertung", count: int |
         'style="display:inline-flex;max-width:100%;color:var(--st-text-color);opacity:.75;'
         'font-size:.875rem;line-height:1.4;">'
         '<span aria-hidden="true" style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;min-width:0;">'
-        f'<span style="overflow-wrap:anywhere;">{escape(prefix)} <span class="rating-value">{value}</span></span>'
+        f'<span style="overflow-wrap:anywhere;">{escape(prefix)}{" " if prefix else ""}'
+        f'<span class="rating-value">{value}</span></span>'
         f'<span style="display:flex;">{"".join(stars)}</span>{total}</span></span>',
         width="content",
     )
@@ -249,7 +280,15 @@ def _visits(user: Principal, visits: list, label: str, *, prefix: str = "") -> N
         )
 
 
-def _opinion_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict, *, prefix: str = "") -> None:
+def _opinion_form(
+    user: Principal,
+    kind: str,
+    target_id: uuid.UUID,
+    state: dict,
+    *,
+    prefix: str = "",
+    stars_container: DeltaGenerator | None = None,
+) -> None:
     key = f"{prefix}opinion_{user.id}_{target_id}"
 
     def submit(field: str) -> None:
@@ -280,7 +319,7 @@ def _opinion_form(user: Principal, kind: str, target_id: uuid.UUID, state: dict,
         f'.st-key-{key}_stars [data-testid="stFeedbackButtonActive"] img {{ visibility: hidden; }}</style>'
     )
     st.markdown("**Deine Bewertung**")
-    st.feedback(
+    (stars_container or st).feedback(
         "stars",
         key=f"{key}_stars",
         on_change=submit,
@@ -381,19 +420,28 @@ def render_card_actions(production_id: str | uuid.UUID) -> None:
     _render_card_actions(user, "production", target_id, state, key)
 
 
-def _render_card_actions(user: Principal, kind: str, target_id: uuid.UUID, state: dict, key: str) -> None:
+def _render_card_actions(
+    user: Principal,
+    kind: str,
+    target_id: uuid.UUID,
+    state: dict,
+    key: str,
+    *,
+    show_rating: bool = True,
+    extra_action: Callable[[], None] | None = None,
+) -> None:
     watches, want, rating = state["watches"], state["want"], state["rating"]
     visits = state["reads"] if kind == "text" else watches
     label = "Gelesen" if kind == "text" else "Gesehen"
     scope = f".st-key-card-controls-{key}"
-    widgets = ", ".join(f".st-key-{key}_{action}" for action in ("seen", "want", "rating", "list"))
+    widgets = ", ".join(f".st-key-{key}_{action}" for action in ("seen", "want", "rating", "list", "together"))
     buttons = f"{scope} :is({widgets}) button"
     with st.container(
         horizontal=True,
         horizontal_alignment="right",
         vertical_alignment="center",
         width="content",
-        wrap=False,
+        wrap=True,
         gap=2,
         key=f"card-controls-{key}",
     ):
@@ -404,6 +452,8 @@ def _render_card_actions(user: Principal, kind: str, target_id: uuid.UUID, state
                 "padding: 0; display: flex; align-items: center; justify-content: center; }"
                 f"{buttons} > div {{ width: 100%; height: 100%; display: flex; "
                 "align-items: center; justify-content: center; gap: 0; margin: 0; }"
+                f"{buttons} p {{ position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; "
+                "overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }"
                 f'{buttons}[aria-haspopup="dialog"] > div > div[aria-hidden="true"] {{ display: none; }}'
                 f'{buttons} span[aria-hidden="true"][translate="no"] {{ position: relative; '
                 "display: inline-flex; align-items: center; justify-content: center; "
@@ -440,9 +490,14 @@ def _render_card_actions(user: Principal, kind: str, target_id: uuid.UUID, state
                 "width: 1rem; height: 1rem; background: currentColor; "
                 f'mask: url("data:image/svg+xml,{svg}") center / contain no-repeat; }}'
             )
+        if state["playlists"]:
+            styles.append(
+                f'{scope} .st-key-{key}_list button span[aria-hidden="true"][translate="no"] '
+                "{ color: var(--st-green-color, #1d5c4a); }"
+            )
         st.html(f"<style>{''.join(styles)}</style>")
         with st.popover(
-            "",
+            label,
             icon=":material/menu_book:" if kind == "text" else ":material/visibility:",
             type="tertiary",
             help=f"{len(visits)} mal {label.lower()}" if visits else label,
@@ -453,7 +508,7 @@ def _render_card_actions(user: Principal, kind: str, target_id: uuid.UUID, state
                 _visits(user, watches, "Gesehen", prefix=f"{key}_")
             _visit_form(user, kind, target_id, "read" if kind == "text" else "watched", {}, prefix=f"{key}_")
         st.button(
-            "",
+            "Gemerkt" if want else "Merken",
             icon=":material/bookmark:",
             type="tertiary",
             help="Gemerkt: von der Merkliste nehmen" if want else "Merken",
@@ -462,51 +517,173 @@ def _render_card_actions(user: Principal, kind: str, target_id: uuid.UUID, state
             args=(library.set_want, user.id, kind, target_id, not want),
             kwargs={"done": "Von der Merkliste entfernt" if want else "Auf der Merkliste gespeichert"},
         )
+        if show_rating:
+            with st.popover(
+                "Bewerten",
+                icon=":material/star:",
+                type="tertiary",
+                help=f"{rating} von 5 Sternen" if rating else "Bewerten",
+                key=f"{key}_rating",
+            ):
+                _opinion_form(user, kind, target_id, state, prefix=f"{key}_")
         with st.popover(
-            "",
-            icon=":material/star:",
-            type="tertiary",
-            help=f"{rating} von 5 Sternen" if rating else "Bewerten",
-            key=f"{key}_rating",
-        ):
-            _opinion_form(user, kind, target_id, state, prefix=f"{key}_")
-        with st.popover(
-            "",
-            icon=":material/playlist_add:",
+            "Liste",
+            icon=":material/playlist_add_check:" if state["playlists"] else ":material/playlist_add:",
             type="tertiary",
             help="Zu einer Liste hinzufügen",
             key=f"{key}_list",
         ):
             _playlist_form(user, kind, target_id, state, prefix=f"{key}_")
+        if extra_action:
+            with st.container(key=f"{key}_together", width="content"):
+                extra_action()
 
 
-def render_actions(kind: str, target_id: str | uuid.UUID, productions: dict[str, str] | None = None) -> None:
+def _render_profile_avatar(name: str, image_url: str | None, href: str | None, *, key: str) -> None:
+    label = "Dein Profil" if href == "profil" else f"Profil von {name}"
+    if image_url and not image_url.startswith(profile_images.PREFIX) and href:
+        image = _REMOTE_AVATAR(
+            key=key,
+            data={"url": image_url.removeprefix("google:"), "href": href, "label": label},
+            width=32,
+            height=32,
+            on_error_change=lambda: None,
+        )
+        if image.get("error"):
+            st.warning(image["error"])
+        return
+    if not image_url:
+        avatar = f'<span class="production-friend-initial" aria-hidden="true">{escape(name[:1].upper())}</span>'
+    else:
+        try:
+            path = profile_images.image_path(image_url)
+            if path is None:
+                raise ValueError("Ungültiges Profilbild.")
+            data = b64encode(path.read_bytes()).decode("ascii")
+            avatar = f'<img class="production-friend-initial" src="data:image/png;base64,{data}" alt="">'
+        except OSError, ValueError:
+            st.warning("Das Profilbild konnte nicht geladen werden.")
+            avatar = '<span class="production-friend-initial" aria-hidden="true"></span>'
+    if href:
+        avatar = f'<a href="{escape(href, quote=True)}" target="_self" aria-label="{escape(label)}">{avatar}</a>'
+    st.html(avatar, width="content")
+
+
+def _render_friend_ratings(user: Principal, target_id: str | uuid.UUID) -> None:
+    with get_session() as session:
+        friends = social.friend_ratings(session, user.id, uuid.UUID(str(target_id)))
+    for name, rating, handle, image_url in friends:
+        with st.container(horizontal=True, vertical_alignment="center", gap="xsmall", width="content"):
+            href = f"nutzer?name={quote(handle)}" if handle else None
+            _render_profile_avatar(name, image_url, href, key=f"friend_avatar_{handle}")
+            label = escape(name)
+            if handle:
+                label = f'<a href="{href}" target="_self">{label}</a>'
+            st.html(f'<span class="production-friend-name">{label}</span>', width="content")
+            render_rating(rating, label=name, show_label=False)
+
+
+def _render_production_actions(
+    user: Principal | None,
+    target_id: str | uuid.UUID,
+    action_slot: DeltaGenerator,
+    extra_action: Callable[[], None] | None,
+) -> None:
+    state = None
+    image_url = None
+    target = uuid.UUID(str(target_id)) if user else None
+    if user and target is not None:
+        with get_session() as session:
+            state = library.status(session, user.id, "production", target)
+            account = session.get(User, user.id)
+            image_url = account.image_url if account else None
+    with action_slot:
+        if user and target is not None and state is not None:
+            _render_card_actions(
+                user,
+                "production",
+                target,
+                state,
+                f"detail_{user.id}_{target}",
+                show_rating=False,
+                extra_action=extra_action,
+            )
+        else:
+            with st.container(key="production-anonymous-actions", horizontal=True, width="content", gap=2):
+                for label, icon in (
+                    ("Gesehen", ":material/visibility:"),
+                    ("Merken", ":material/bookmark:"),
+                    ("Liste", ":material/playlist_add:"),
+                ):
+                    with st.popover(label, icon=icon, type="tertiary", help=label):
+                        _nudge(f"nudge_{label}_{target_id}", "production", target_id, label)
+
+    render_rating_summary("production", target_id)
+    with st.container(key="production-friends", gap="xsmall"):
+        st.caption("Du und deine Freunde" if user else "Deine Bewertung")
+        with st.container(horizontal=True, gap="medium", wrap=True, vertical_alignment="center"):
+            with st.container(
+                key="production-own-rating",
+                horizontal=True,
+                gap="xsmall",
+                width="content",
+                vertical_alignment="center",
+            ):
+                _render_profile_avatar("Du", image_url, "profil" if user else None, key="own_avatar")
+                st.caption("Du", width="content")
+                if user and target is not None and state is not None:
+                    stars = st.container(width="content")
+                    with (
+                        st.container(key="production-review", width="content"),
+                        st.popover(
+                            "Rezension bearbeiten",
+                            icon=":material/edit_note:",
+                            type="tertiary",
+                            help="Rezension bearbeiten",
+                        ),
+                    ):
+                        _opinion_form(user, "production", target, state, stars_container=stars)
+                else:
+                    with st.popover("☆☆☆☆☆", type="tertiary", help="Bewerten"):
+                        _nudge(f"nudge_Bewerten_{target_id}", "production", target_id, "Bewerten")
+            if user:
+                _render_friend_ratings(user, target_id)
+
+
+def render_actions(
+    kind: str,
+    target_id: str | uuid.UUID,
+    productions: dict[str, str] | None = None,
+    *,
+    extra_action: Callable[[], None] | None = None,
+    action_slot: DeltaGenerator | None = None,
+) -> None:
     """Merken / Gelesen / Gesehen / Bewerten / Liste; anonymous visitors get a gentle login nudge instead."""
     user = principal()
     if user and (intent := st.session_state.pop("_collection_intent", None)):
         st.info(f"Willkommen zurück. „{intent}“ ist unten verfügbar; bitte bestätige deine Eingabe dort.")
     if user:
         visit_feedback(user, key=f"detail_{kind}_{target_id}")
+    if kind == "production":
+        _render_production_actions(user, target_id, action_slot or st.container(), extra_action)
+        return
     render_rating_summary(kind, target_id)
-    if user and kind == "production":
-        with get_session() as session:
-            friends = social.friend_ratings(session, user.id, uuid.UUID(str(target_id)))
-        if friends:
-            with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
-                st.caption("Freunde", width="content")
-                for name, rating in friends:
-                    render_rating(rating, label=name)
-    row = st.columns(5 if kind == "text" else 4)
+    row = st.columns(5)
     if user is None:
         labels = [
             ("Merken", ":material/bookmark_border:"),
-            *([("Gelesen", ":material/menu_book:")] if kind == "text" else []),
+            ("Gelesen", ":material/menu_book:"),
             ("Gesehen", ":material/visibility:"),
             ("Bewerten", ":material/star_border:"),
             ("Liste", ":material/playlist_add:"),
         ]
         for column, (label, icon) in zip(row, labels, strict=True):
-            with column.popover(label, icon=icon, help=label, width="stretch"):
+            with column.popover(
+                label,
+                icon=icon,
+                help=label,
+                width="stretch",
+            ):
                 _nudge(f"nudge_{label}_{target_id}", kind, target_id, label)
         return
     target_id = uuid.UUID(str(target_id))
@@ -525,17 +702,16 @@ def render_actions(kind: str, target_id: str | uuid.UUID, productions: dict[str,
         kwargs={"done": "Von der Merkliste entfernt" if want else "Auf der Merkliste gespeichert"},
         width="stretch",
     )
-    if kind == "text":
-        reads = state["reads"]
-        with row[1].popover(
-            f"Gelesen {len(reads)}" if reads else "Gelesen",
-            icon=":material/menu_book:",
-            type="primary" if reads else "secondary",
-            help="Diese Fassung gelesen",
-            width="stretch",
-        ):
-            _visits(user, reads, "Gelesen")
-            _visit_form(user, kind, target_id, "read", {})
+    reads = state["reads"]
+    with row[1].popover(
+        f"Gelesen {len(reads)}" if reads else "Gelesen",
+        icon=":material/menu_book:",
+        type="primary" if reads else "secondary",
+        help="Diese Fassung gelesen",
+        width="stretch",
+    ):
+        _visits(user, reads, "Gelesen")
+        _visit_form(user, kind, target_id, "read", {})
     watches = state["watches"]
     seen = len(watches) + state["production_watches"]
     with row[-3].popover(

@@ -1,13 +1,16 @@
-from collections import defaultdict
+from calendar import Calendar
+from collections import Counter, defaultdict
+from datetime import date, datetime
 from html import escape
 
 import altair as alt
 import streamlit as st
+from streamlit.delta_generator import DeltaGenerator
 
 from backend.config import canonical_role, role_label
 from backend.models import TagLayer, TagStatus
 from backend.orif import orif_documents
-from backend.taxonomy import FACETS, LAYER_LABELS, ORIGIN_LABELS, unmapped_source_tags
+from backend.taxonomy import FACETS, ORIGIN_LABELS, unmapped_source_tags
 from frontend.public_data import get_people_productions
 from frontend.views.helpers import entity_anchor, render_entity_title, render_orif_download, render_tags, theatre_label
 from frontend.views.mentions import render_description
@@ -26,6 +29,21 @@ from frontend.views.personal import render_actions
 from frontend.views.together import render_together
 
 RELATED_LIMIT = 5
+MONTHS = (
+    "Januar",
+    "Februar",
+    "März",
+    "April",
+    "Mai",
+    "Juni",
+    "Juli",
+    "August",
+    "September",
+    "Oktober",
+    "November",
+    "Dezember",
+)
+WEEKDAYS = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
 
 
 def _organization_anchor(label: str, organization: dict) -> str:
@@ -256,6 +274,7 @@ def _render_connections(data: dict) -> None:
 
 
 def _render_text_credit(text: dict, production_title: str, cast_ids: set[str]) -> None:
+    title = (text.get("title") or "").strip()
     languages = ", ".join(text.get("languages") or []) or text.get("language")
     published = domain_date_label(text, "published") if text.get("published") else text.get("published_year")
     details = [f"Sprache: {languages}" if languages else "", f"Erschienen: {published}" if published else ""]
@@ -270,9 +289,8 @@ def _render_text_credit(text: dict, production_title: str, cast_ids: set[str]) -
         else:
             details.append(f"{role}: Person nicht verknüpft")
 
-    title = text["title"]
     authors = ", ".join(name for name, roles in credits.items() if roles.keys() == {"Text"})
-    if title.strip().casefold() != production_title.strip().casefold():
+    if title and title.casefold() != production_title.strip().casefold():
         credit = f"Nach „{escape(title)}“" + (f" von {authors}" if authors else "")
     else:
         credit = f"Von {authors}" if authors else ""
@@ -281,39 +299,51 @@ def _render_text_credit(text: dict, production_title: str, cast_ids: set[str]) -
         if roles.keys() != {"Text"}:
             parts.append(f"{escape(', '.join(sorted(roles, key=_role_order)))}: {name}")
     help_text = "\n\n".join(filter(None, details)) or None
+    if not parts and not title:
+        return
     line = " · ".join(parts) or f"Text: „{escape(title)}“"
     if text.get("id"):
         line += f" · {entity_anchor('Zum Text', 'text', str(text['id']))}"
-    st.caption(f"<p>{line}</p>", unsafe_allow_html=True, help=help_text)
+    if help_text:
+        line = f'<span tabindex="0" title="{escape(help_text, quote=True)}">{line}</span>'
+    st.caption(f"<p>{line}</p>", unsafe_allow_html=True)
 
 
-def _render_heading(data: dict, organization: dict, memberships: list[dict]) -> None:
+def _render_heading(data: dict, organization: dict, memberships: list[dict]) -> DeltaGenerator:
     if organization.get("id"):
         historical_name = historical_organization_name(organization, data)
         name = f"{historical_name} (heute: {organization['name']})" if historical_name else organization["name"]
-        back = _organization_anchor(f"← {theatre_label(name, organization.get('address_locality'))}", organization)
-        st.markdown(f"<p>{back}</p>", unsafe_allow_html=True)
+        theatre = _organization_anchor(theatre_label(name, organization.get("address_locality")), organization)
+        st.markdown(f"<p>{theatre}</p>", unsafe_allow_html=True)
     render_entity_title(
         data["name"],
         "production",
         data.get("id"),
         quality_verified_at=data.get("quality_verified_at"),
     )
-    cast_ids = {credit["person"]["id"] for credit in memberships}
-    for text in _production_texts(data):
-        _render_text_credit(text, data["name"], cast_ids)
+    actions = st.container(key="production-actions")
     premiere = premiere_label(data)
+    upcoming = upcoming_performance_text(data)
     facts = [
         f"Premiere: {premiere}" if premiere != "Nicht hinterlegt" else "",
-        upcoming_performance_text(data) or "",
+        f"Vorstellungen: {upcoming}" if upcoming else "",
         f"{data['duration']} Minuten" if data.get("duration") is not None else "",
         f"Ab {data['suggested_min_age']} Jahren" if data.get("suggested_min_age") is not None else "",
     ]
     if any(facts):
-        st.markdown(" · ".join(filter(None, facts)), help="Die Premiere ist kein aktueller Aufführungstermin.")
+        st.markdown(
+            '<span tabindex="0" title="Die Premiere ist kein aktueller Aufführungstermin.">'
+            + escape(" · ".join(filter(None, facts)))
+            + "</span>",
+            unsafe_allow_html=True,
+        )
     if data.get("premiere") and premiere == "Nicht hinterlegt":
         st.warning(f"Ungültiges Premierendatum: {data['premiere']}")
+    cast_ids = {credit["person"]["id"] for credit in memberships}
+    for text in _production_texts(data):
+        _render_text_credit(text, data["name"], cast_ids)
     _render_taxonomy(data)
+    return actions
 
 
 def _render_taxonomy(data: dict) -> None:
@@ -323,10 +353,10 @@ def _render_taxonomy(data: dict) -> None:
         # Before the legacy backfill ran, keep showing the source's free-text tags.
         render_tags(data.get("tags") or [])
         return
-    for layer, label in LAYER_LABELS.items():
-        if layer_rows := [row for row in rows if row["layer"] == layer]:
-            with st.container(horizontal=True, gap="xsmall", vertical_alignment="center"):
-                st.caption(label)
+    for facet, (layer, label) in FACETS.items():
+        if layer_rows := [row for row in rows if row["facet"] == facet]:
+            with st.container(horizontal=True, gap="xsmall", vertical_alignment="center", width="content"):
+                st.caption(label, width="content")
                 for row in layer_rows:
                     st.badge(
                         row["label"],
@@ -352,13 +382,139 @@ def _render_overview(data: dict, memberships: list[dict]) -> None:
         _render_cast(memberships, _production_texts(data))
 
 
+def _render_performances(data: dict) -> None:
+    venues = {row["date"]: row.get("venue") for row in data.get("performances") or []}
+    dates = sorted(set(data.get("performance_dates") or []) | venues.keys())
+    if not dates:
+        return
+    labels = data.get("performance_venues") or {}
+    st.subheader("Vorstellungen")
+    counts: Counter[date] = Counter()
+    for value in dates:
+        try:
+            counts[datetime.fromisoformat(value).date()] += 1
+        except ValueError:
+            continue
+    with st.grid(2, min_column_width=280):
+        with st.container():
+            if counts:
+                _render_performance_calendar(counts)
+        with st.container():
+            for value in dates:
+                try:
+                    formatted = datetime.fromisoformat(value).strftime("%d.%m.%Y %H:%M" if "T" in value else "%d.%m.%Y")
+                except ValueError:
+                    formatted = value
+                venue = venues.get(value) or {}
+                venue_name = venue.get("name") or labels.get(value) or labels.get(value[:10])
+                parts = [escape(formatted)]
+                if venue_name:
+                    parts.append(escape(venue_name))
+                if city := venue.get("address_locality"):
+                    parts.append(escape(city))
+                if owner := venue.get("organization"):
+                    parts.append(entity_anchor(owner["name"], "organization", owner["id"]))
+                st.markdown(" · ".join(parts), unsafe_allow_html=True)
+
+
+def _render_performance_calendar(counts: Counter[date]) -> None:
+    months = sorted({day.replace(day=1) for day in counts})
+    current = date.today().replace(day=1)
+    default = next((month for month in months if month >= current), months[-1])
+    month = st.selectbox(
+        "Monat",
+        months,
+        index=months.index(default),
+        format_func=lambda value: f"{MONTHS[value.month - 1]} {value.year}",
+        key="production_performance_month",
+    )
+    cells = [
+        {"day": day, "weekday": WEEKDAYS[weekday], "week": week, "count": counts[date(month.year, month.month, day)]}
+        for week, days in enumerate(Calendar().monthdayscalendar(month.year, month.month))
+        for weekday, day in enumerate(days)
+        if day
+    ]
+    base = alt.Chart(alt.InlineData(values=cells)).encode(
+        x=alt.X("weekday:N", sort=list(WEEKDAYS), axis=alt.Axis(title=None, orient="top", labelAngle=0, ticks=False)),
+        y=alt.Y("week:O", axis=None),
+    )
+    maximum = max(2, *counts.values())
+    heatmap = base.mark_rect(cornerRadius=4, stroke="#f8faf8", strokeWidth=2).encode(
+        color=alt.Color("count:Q", scale=alt.Scale(domain=[0, maximum], range=["#f1f5f2", "#1d5c4a"]), legend=None),
+        tooltip=[alt.Tooltip("day:O", title="Tag"), alt.Tooltip("count:Q", title="Vorstellungen")],
+    )
+    numbers = base.mark_text().encode(
+        text=alt.Text("day:O"),
+        color=alt.condition(alt.datum.count > maximum / 2, alt.value("white"), alt.value("#172a21")),
+    )
+    st.altair_chart(
+        (heatmap + numbers).properties(height=180),
+        width="stretch",
+        alt=f"Vorstellungen im {MONTHS[month.month - 1]} {month.year}",
+    )
+
+
 def render_production(data: dict) -> None:
     """Show the production, cast, related productions and citations in one view."""
     organization = data.get("organization") or {}
     memberships = _named_credits(data.get("memberships") or [])
-    _render_heading(data, organization, memberships)
-    render_actions("production", data["id"])
-    render_together(data["id"])
+    st.html("""
+        <style>
+        .st-key-production-intro h1 {
+            font-size: clamp(2.5rem, 5vw, 4rem); line-height: 1.05; letter-spacing: -.035em;
+        }
+        .st-key-production-intro .st-key-entity-title button { opacity: .65; }
+        .st-key-production-intro .rating-summary[data-average="true"] { opacity: 1 !important; }
+        .st-key-production-intro .rating-summary[data-average="true"] .rating-value {
+            font-size: 1.75rem; font-weight: 700; color: var(--st-green-color, #1d5c4a);
+        }
+        .st-key-production-friends {
+            border-top: 1px solid var(--st-border-color, #ddd); padding-top: 1rem;
+        }
+        .st-key-production-own-rating {
+            border-right: 1px solid var(--st-border-color, #ddd); padding-right: 1rem;
+        }
+        .production-friend-name {
+            display: flex; align-items: center; min-width: 3.5rem; overflow-wrap: anywhere;
+        }
+        .production-friend-name a {
+            color: var(--st-green-color, #1d5c4a); text-decoration: underline;
+        }
+        .production-friend-initial {
+            display: grid; place-items: center; width: 2rem; height: 2rem;
+            border-radius: 50%; background: #e7eee9; color: #1d5c4a; font-weight: 600; object-fit: cover;
+        }
+        .st-key-production-friends a:has(> .production-friend-initial) { text-decoration: none; }
+        .st-key-production-own-rating [data-testid="stFeedback"] [role="radiogroup"] { gap: 0; }
+        .st-key-production-own-rating [data-testid="stFeedback"] button {
+            color: var(--st-green-color, #1d5c4a); flex: 0 0 .875rem; min-width: 0; padding: 0;
+        }
+        .st-key-production-own-rating [data-testid="stFeedback"] button > span { width: .875rem; height: .875rem; }
+        .st-key-production-own-rating [data-testid="stFeedback"] button > span > span { font-size: .875rem; }
+        @media (max-width: 640px) {
+            .st-key-production-friends [data-testid="stLayoutWrapper"]:has(> .st-key-production-own-rating) {
+                flex: 1 0 100%;
+            }
+            .st-key-production-own-rating {
+                border-right: 0; border-bottom: 1px solid var(--st-border-color, #ddd);
+                padding-right: 0; padding-bottom: 1rem;
+            }
+        }
+        :is(.st-key-production-anonymous-actions, .st-key-production-review) [data-testid="stPopoverButton"] {
+            width: 24px; min-width: 24px; height: 24px; min-height: 24px; padding: 0;
+        }
+        :is(.st-key-production-anonymous-actions, .st-key-production-review) [data-testid="stPopoverButton"] p {
+            position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+            overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+        }
+        :is(.st-key-production-anonymous-actions, .st-key-production-review)
+        [data-testid="stPopoverButton"] > div > div[aria-hidden="true"] { display: none; }
+        </style>
+    """)
+    with st.container(key="production-intro", gap="medium"):
+        with st.container(gap="small"):
+            actions = _render_heading(data, organization, memberships)
+        render_actions("production", data["id"], action_slot=actions, extra_action=lambda: render_together(data["id"]))
     sources = list(data.get("sources") or [])
     for label, url in (("Offizielle Seite", data.get("url")), ("Theater-Website", organization.get("url"))):
         if (valid_url := web_url(url)) and is_theapolis_url(valid_url):
@@ -368,6 +524,7 @@ def render_production(data: dict) -> None:
             render_web_link(label, url)
 
     _render_overview(data, memberships)
+    _render_performances(data)
     _render_connections(data)
     if critics := data.get("critics"):
         st.subheader("Kritiken")

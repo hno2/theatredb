@@ -2,13 +2,14 @@ import datetime as dt
 import importlib
 import json
 from functools import partial
+from unittest.mock import Mock
 from urllib.parse import unquote
 
 import pytest
 from sqlmodel import Session, col, select
 from streamlit.testing.v1 import AppTest
 
-from backend import library, social, user_management
+from backend import library, profile_images, social, user_management
 from backend.ingestion.staging import StagedProduction
 from backend.models import (
     LibraryEntry,
@@ -223,7 +224,7 @@ def test_stars_preserve_continuous_fill_and_distinguish_average(rating, partial)
     assert "color:var(--st-text-color)" in average
 
 
-def test_production_detail_separates_common_and_friends_ratings_without_repeating_own(app_db):
+def test_production_detail_separates_common_and_friends_ratings_without_repeating_own(app_db, tmp_path, monkeypatch):
     with Session(app_db) as session:
         production = Production(name="Ratings")
         session.add(production)
@@ -251,9 +252,47 @@ render_actions("production", st.session_state.target)
     ratings = [item.proto.body for item in app.get("html") if 'class="rating-summary"' in item.proto.body]
     assert len(ratings) == 2
     assert 'Ø <span class="rating-value">3</span>' in ratings[0] and ">#4</span>" in ratings[0]
-    assert 'Ben &lt;3 <span class="rating-value">4</span>' in ratings[1]
+    assert 'aria-label="Ben &lt;3: 4 von 5 Sternen"' in ratings[1]
+    assert any(
+        'href="nutzer?name=ben" target="_self" aria-label="Profil von Ben &lt;3">'
+        '<span class="production-friend-initial"' in item.proto.body
+        for item in app.get("html")
+    )
+    assert any('href="profil" target="_self" aria-label="Dein Profil"' in item.proto.body for item in app.get("html"))
+    monkeypatch.setattr(profile_images, "IMAGE_DIR", tmp_path)
+    with Session(app_db) as session:
+        image_ref = f"upload:{owner}"
+        image_path = profile_images.image_path(image_ref)
+        owner_account, friend_account = session.get(User, owner), session.get(User, friend)
+        assert image_path is not None and owner_account is not None and friend_account is not None
+        image_path.write_bytes(b"test image")
+        owner_account.image_url = image_ref
+        friend_account.image_url = "google:https://example.org/avatar.png"
+        session.commit()
+    remote_avatar = Mock(return_value={})
+    monkeypatch.setattr(personal, "_REMOTE_AVATAR", remote_avatar)
+    app.run()
+    html = [item.proto.body for item in app.get("html")]
+    assert any('src="data:image/png;base64,dGVzdCBpbWFnZQ=="' in value for value in html)
+    assert remote_avatar.call_args.kwargs["data"] == {
+        "url": "https://example.org/avatar.png",
+        "href": "nutzer?name=ben",
+        "label": "Profil von Ben <3",
+    }
+    image_path.unlink()
+    app.run()
+    assert any("Profilbild konnte nicht geladen werden" in warning.value for warning in app.warning)
     assert all("Deine Bewertung" not in rating and "PRIVATE REVIEW" not in rating for rating in ratings)
-    assert any(item.proto.popover.label == "Du: 2 ★" for item in app.get("popover"))
+    assert app.feedback[0].value == 1
+    assert any(
+        item.proto.popover.help == "1 mal gesehen" and item.proto.popover.label == "Gesehen"
+        for item in app.get("popover")
+    )
+    assert any(
+        item.proto.popover.help == "Zu einer Liste hinzufügen" and item.proto.popover.label == "Liste"
+        for item in app.get("popover")
+    )
+    assert any("_list button span" in item.proto.body for item in app.get("html"))
     app.session_state.who = None
     app.run()
     assert not app.exception
@@ -657,9 +696,14 @@ render_card_actions(st.session_state.target)
     app.session_state.target = target
     app.session_state.who = auth.Principal(user, "Reader", is_admin=False)
     app.run()
+    assert app.feedback[0].value is None
     app.text_area[0].input("Mein Eindruck").run()
     assert app.text_area[1].value == "Mein Eindruck"
     app.feedback[1].set_value(4).run()
+    assert app.feedback[0].value == 4
+    app.feedback[0].set_value(2).run()
+    assert app.feedback[1].value == 2
+    app.feedback[0].set_value(4).run()
     assert app.feedback[0].value == 4
     with Session(app_db) as session:
         state = library.status(session, user, "production", target)

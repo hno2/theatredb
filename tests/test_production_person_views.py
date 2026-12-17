@@ -162,10 +162,12 @@ def test_production_profile_shows_theatre_navigation_facts_and_cast_without_tabs
     assert not app.tabs
     assert not any("weitere Produktion" in element.label for element in app.expander)
     back = app.markdown[0].value
-    assert "← Theater · Wien" in back
+    assert ">Theater · Wien</a>" in back
     assert "?kind=organization&amp;id=theatre&amp;verified_only=0" in back
     html = "\n".join(element.value for element in app.markdown)
-    assert "Premiere: 03.01.2026 · 01.12.2099, 02.12.2099 (+1 weitere) · 90 Minuten · Ab 0 Jahren" in html
+    assert (
+        "Premiere: 03.01.2026 · Vorstellungen: 01.12.2099, 02.12.2099 (+1 weitere) · 90 Minuten · Ab 0 Jahren" in html
+    )
     assert "<strong>Regie</strong>:" in html
     assert "<strong>Schauspiel</strong>:" in html and ">Alex</a> (Hamlet)" in html
     assert "Eine Produktion" in html
@@ -241,6 +243,50 @@ def test_empty_production_omits_empty_sections_but_flags_invalid_data(credits) -
     assert any("Ungültiges Premierendatum" in element.value for element in app.warning)
     assert any("Kein gültiger HTTP(S)-Link" in element.value for element in app.warning)
     assert not app.get("link_button")
+
+
+def test_performance_calendar_counts_distinct_times_and_keeps_unavailable_data_out_of_labels() -> None:
+    app = AppTest.from_string(
+        "import streamlit as st\n"
+        "from frontend.views.production import _render_performances\n"
+        "_render_performances(st.session_state.data)"
+    )
+    app.session_state.data = {
+        "performance_dates": ["2026-12-20T14:00", "2026-12-20T19:00", "2026-12-28", "2027-01-03", "invalid"],
+        "performances": [{"date": "2026-12-20T14:00", "venue": None}],
+    }
+    app.run()
+    assert not app.exception
+    app.selectbox[0].set_value(date(2026, 12, 1)).run()
+    chart = app.get("vega_lite_chart")[0].proto
+    rows = pa.ipc.open_stream(chart.datasets[0].data.data).read_all().to_pylist()
+    assert {row["day"]: row["count"] for row in rows if row["count"]} == {20: 2, 28: 1}
+    assert json.loads(chart.spec)["layer"][0]["encoding"]["color"]["scale"]["domain"] == [0, 2]
+    assert "Spielstätte nicht hinterlegt" not in " ".join(row.value for row in app.markdown)
+    assert any(row.value == "invalid" for row in app.markdown)
+    app.selectbox[0].set_value(date(2027, 1, 1)).run()
+    rows = pa.ipc.open_stream(app.get("vega_lite_chart")[0].proto.datasets[0].data.data).read_all().to_pylist()
+    assert {row["day"]: row["count"] for row in rows if row["count"]} == {3: 1}
+
+
+def test_production_omits_blank_text_credit(credits) -> None:
+    current, *_ = credits
+    current["texts"] = [{"title": None}, {"title": ""}]
+    app = AppTest.from_string(PRODUCTION_SCRIPT)
+    app.session_state.profile = current
+    app.run()
+    assert not app.exception
+    assert not any("Text:" in row.value or "Zum Text" in row.value for row in app.caption)
+
+
+def test_production_keeps_authors_when_text_title_is_missing(credits) -> None:
+    current, *_ = credits
+    current["texts"] = [{"title": None, "contributions": [{"role": "author", "person": {"id": "a", "name": "Autor"}}]}]
+    app = AppTest.from_string(PRODUCTION_SCRIPT)
+    app.session_state.profile = current
+    app.run()
+    assert not app.exception
+    assert any("Von " in row.value and ">Autor</a>" in row.value for row in app.caption)
 
 
 def test_year_only_premiere_and_legacy_theapolis_links_are_not_official(credits) -> None:
@@ -701,12 +747,13 @@ def test_production_shows_text_credits_inline(credits, title: str, lead: str) ->
     app.run()
     assert not app.exception
     assert not any(element.value == "Textgrundlage" for element in app.subheader)
-    credit = app.caption[0]
-    assert credit.value.startswith(f"<p>{lead} <a")
+    credit = next(row for row in app.caption if f">{lead} <a" in row.value)
+    assert f">{lead} <a" in credit.value
     assert "Übersetzung:" in credit.value
     assert "?kind=person&amp;id=author" in credit.value
     assert "?kind=person&amp;id=translator" in credit.value
-    assert credit.proto.help == "Sprache: de\n\nErschienen: 1920\n\nBearbeitung: Person nicht verknüpft"
+    assert 'title="Sprache: de\n\nErschienen: 1920\n\nBearbeitung: Person nicht verknüpft"' in credit.value
+    assert not credit.proto.help
 
 
 def test_production_text_credit_links_to_personal_text_page(credits) -> None:
@@ -720,7 +767,7 @@ def test_production_text_credit_links_to_personal_text_page(credits) -> None:
     app.session_state.profile = current
     app.run()
     assert not app.exception
-    credit = app.caption[0].value
+    credit = next(row.value for row in app.caption if "Von <a" in row.value)
     assert "Von <a" in credit
     assert "?kind=text&amp;id=text-id" in credit
 
@@ -744,9 +791,9 @@ def test_production_combines_text_and_cast_credits_by_task(credits) -> None:
     assert all(f"<strong>{role}</strong>:" in cast for role in ("Text", "Regie", "Schauspiel"))
     assert cast.count("id=alice") == 3
     assert "<strong>Musik</strong>:" in cast and "id=bob" in cast
-    assert "Nach „Die Vorlage“" in app.caption[0].value
-    assert "id=alice" not in app.caption[0].value
-    assert "id=translator" in app.caption[0].value
+    credit = next(row.value for row in app.caption if "Nach „Die Vorlage“" in row.value)
+    assert "id=alice" not in credit
+    assert "id=translator" in credit
 
 
 @pytest.mark.parametrize(

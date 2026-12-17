@@ -62,10 +62,16 @@ def render_together(production_id: str | uuid.UUID) -> None:
         wanting = social.friends_wanting(session, user.id, [target]).get(target, {})
         production = session.get(Production, target)
         dates = social.future_dates(production, today, today + dt.timedelta(days=PLAN_DAYS)) if production else []
-    if wanting:
-        st.caption(":material/group: Auch auf der Merkliste von " + ", ".join(sorted(wanting.values())))
     key = f"outing_{target}"
-    with st.popover("Gemeinsam ansehen", icon=":material/group_add:", key=f"{key}_popover"):
+    with st.popover(
+        "Gemeinsam ansehen",
+        icon=":material/group_add:",
+        type="tertiary",
+        help="Gemeinsam ansehen",
+        key=f"{key}_popover",
+    ):
+        if wanting:
+            st.caption(":material/group: Auch auf der Merkliste von " + ", ".join(sorted(wanting.values())))
         if not names:
             st.caption("Füge zuerst Freundinnen oder Freunde hinzu.")
             st.page_link("views/social.py", label="Zu Freunde", icon=":material/group:")

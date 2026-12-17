@@ -175,9 +175,17 @@ def test_production_friend_ratings_exclude_private_pending_inactive_and_nonfrien
     session.get(User, inactive).is_active = False
     session.commit()
 
-    assert social.friend_ratings(session, owner, production) == [("@ben", 4)]
-    assert social.friend_ratings(session, owner, other) == [("@ben", 5)]
+    assert social.friend_ratings(session, owner, production) == [("@ben", 4, "ben", None)]
+    assert social.friend_ratings(session, owner, other) == [("@ben", 5, "ben", None)]
     assert social.friend_ratings(session, stranger, production) == []
+    session.get(User, friend).image_url = "google:https://example.org/avatar.png"
+    session.flush()
+    assert social.friend_ratings(session, owner, production) == [
+        ("@ben", 4, "ben", "google:https://example.org/avatar.png")
+    ]
+    session.get(User, friend).handle = None
+    session.flush()
+    assert social.friend_ratings(session, owner, production) == [("Unbenannt", 4, None, None)]
     assert library.rating_summary(session, "production", production) == (3.0, 5)
     session.get(User, friend).share_with_friends = False
     session.flush()

@@ -145,7 +145,9 @@ def _sharing_friends(session: Session, user_id: uuid.UUID) -> dict[uuid.UUID, Us
     return {user.id: user for user in users}
 
 
-def friend_ratings(session: Session, user_id: uuid.UUID, production_id: uuid.UUID) -> list[tuple[str, int]]:
+def friend_ratings(
+    session: Session, user_id: uuid.UUID, production_id: uuid.UUID
+) -> list[tuple[str, int, str | None, str | None]]:
     """Current production ratings of accepted, active friends who enabled sharing."""
     sharing = _sharing_friends(session, user_id)
     if not sharing:
@@ -158,7 +160,16 @@ def friend_ratings(session: Session, user_id: uuid.UUID, production_id: uuid.UUI
         )
     ).all()
     return sorted(
-        [(public_name(sharing[friend_id]), rating) for friend_id, rating in rows if rating is not None],
+        [
+            (
+                public_name(sharing[friend_id]),
+                rating,
+                sharing[friend_id].handle,
+                sharing[friend_id].image_url if sharing[friend_id].handle else None,
+            )
+            for friend_id, rating in rows
+            if rating is not None
+        ],
         key=lambda row: row[0].casefold(),
     )
 
