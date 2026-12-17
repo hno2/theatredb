@@ -743,7 +743,7 @@ def test_profile_batches_productions_and_credits_without_recursive_queries(monke
     try:
         data = entity_management.get_organization_profile(theatre_id)
         # Names, taxonomy and season entries are loaded in batches alongside the base profile.
-        assert len(statements) <= 14, statements
+        assert len(statements) <= 16, statements
         assert len(data["productions"]) == count
         assert data["venues"] == {"Studio": 100}
         assert data["alternative_names"][0]["name"] == "Altes Theater"

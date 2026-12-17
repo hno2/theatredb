@@ -40,6 +40,14 @@ management and private user collections.
   group related versions; `based_on` links separate works.
 - A **production** is a staging, not an individual performance. Premiere dates
   and recent premieres are not evidence of scheduled or completed shows.
+- A **venue** is a separate physical place with its own address and optional
+  operator. An organization can use another organization's venue. A production's
+  individual performance dates can be linked to different venues; the producing
+  organization's address does not establish a performance location. Deleting a
+  venue assignment leaves the date; removing a date removes its assignment.
+  Existing organization venue names are migrated without copying the
+  organization's address. The old names remain as import evidence, not the
+  editable venue catalogue.
 - Imported and editor-approved tags remain distinct. Published taxonomy is
   used for public facets; rejected suggestions do not become public tags.
 - Description mentions link only to uniquely supported catalogue records.

@@ -221,6 +221,9 @@ def test_organization_tabs_bulk_add_and_remove(seasons):
     assert [tab.label for tab in app.tabs] == [
         "Allgemein",
         "Aktuelle Spielzeit :grey-badge[0]",
+        "Location",
+        "Betriebene Spielstätten :grey-badge[0]",
+        "Genutzte Spielstätten :grey-badge[0]",
         "Weitere Namen :grey-badge[0]",
         "Leitung & Menschen :grey-badge[0]",
         "Datenqualität",

@@ -3,7 +3,17 @@ from uuid import UUID
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend.models import Organization, Person, Production, ProductionMembership, ProductionText, TagStatus, Text
+from backend.models import (
+    Organization,
+    Performance,
+    Person,
+    Production,
+    ProductionMembership,
+    ProductionText,
+    TagStatus,
+    Text,
+    Venue,
+)
 from backend.taxonomy import (
     FACETS,
     LAYER_LABELS,
@@ -16,6 +26,7 @@ from backend.taxonomy import (
 from backend.user_management import get_session
 from frontend.management.texts import text_labels
 from frontend.management.uifactory import _actor_id, render_sqlmodel_crud
+from frontend.management.venues import venue_labels
 
 
 def _tag_editor(row: dict) -> None:
@@ -147,12 +158,32 @@ def main() -> None:
                 "kind": "fk_select",
                 "fk_model": Organization,
                 "fk_display": "name",
-                "label": "Venue",
+                "label": "Produzierende Organisation",
             },
             "texts": {"exclude": True},
             "memberships": {"exclude": True},
         },
         inline_relations=[
+            {
+                "model": Performance,
+                "fk_field": "production_id",
+                "title": "Vorstellungen & Spielstätten",
+                "order_by": "date",
+                "caption": (
+                    "Der Termin wird zum Spielplan hinzugefügt. Das Entfernen der Zuordnung behält den Termin; "
+                    "das Entfernen des Termins entfernt die Zuordnung."
+                ),
+                "field_overrides": {
+                    "date": {"label": "Termin (JJJJ-MM-TT oder JJJJ-MM-TTTHH:MM)"},
+                    "venue_id": {
+                        "kind": "fk_select",
+                        "fk_model": Venue,
+                        "fk_display": "name",
+                        "fk_labels": venue_labels,
+                        "label": "Spielstätte",
+                    },
+                },
+            },
             {
                 "model": ProductionText,
                 "fk_field": "production_id",

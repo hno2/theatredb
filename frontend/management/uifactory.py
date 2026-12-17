@@ -41,6 +41,7 @@ from backend.models import (
     TextContribution,
     TextLineage,
     TextTitle,
+    Venue,
 )
 from backend.reconciliation import count_people_for_merge, search_people_for_merge, stable_digest
 from backend.search_normalization import configure_search, manual_search
@@ -298,7 +299,7 @@ def _render_fk_select(field: _FieldUI, d: FormValue, *, form_key: str, accept_ne
         options=options,
         default=default_choice,
         max_selections=1,
-        accept_new_options=accept_new,
+        accept_new_options=accept_new and field.fk_model is not Venue,
         key=f"{form_key}_fk_pick_{field.name}",
     )
 
@@ -931,6 +932,8 @@ def _render_inline_relations(  # ruff: ignore[complex-structure]
                     )
 
         st.subheader(f":material/group: {title}")
+        if caption := relation.get("caption"):
+            st.caption(caption)
 
         if relation.get("editable_table", False):
             relation_key = f"{child_name}_{fk_field}"
@@ -969,7 +972,7 @@ def _render_inline_relations(  # ruff: ignore[complex-structure]
                     new_vals[fk_field] = parent_id
                     resolved = _resolve_new_entities(new_vals, actor)
                     create_entity(child_model, payload=resolved, actor_id=actor)
-                except Exception as exc:  # ruff: ignore[blind-except]
+                except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
                     _FormErrors(*_extract_validation_errors(exc)).save(add_form_key)
                 else:
                     add_errors.clear(add_form_key)
@@ -1446,7 +1449,7 @@ def _render_edit_form(
             try:
                 resolved = _resolve_new_entities(_resolve_form_values(fields, vals), actor)
                 update_entity(model_cls, entity_id=str(sel_row["id"]), payload=resolved, actor_id=actor)
-            except Exception as exc:  # ruff: ignore[blind-except]
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
                 _FormErrors(*_extract_validation_errors(exc)).save(edit_form_key)
             else:
                 _clear_choice_caches()
@@ -1473,7 +1476,7 @@ def _render_add_form(model_cls: type[SQLModel], fields: list[_FieldUI], actor: s
             try:
                 resolved = _resolve_new_entities(_resolve_form_values(fields, vals), actor)
                 create_entity(model_cls, payload=resolved, actor_id=actor)
-            except Exception as exc:  # ruff: ignore[blind-except]
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
                 _FormErrors(*_extract_validation_errors(exc)).save(add_form_key)
             else:
                 _clear_choice_caches()

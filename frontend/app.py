@@ -53,6 +53,7 @@ pages = {
         st.Page("management/reconciliation.py", title=_("Reconciliation & duplicates"), icon=":material/merge:"),
         st.Page("management/authority_bulk.py", title=_("Authority matching"), icon=":material/verified:"),
         st.Page("management/organizations.py", title=_("Organizations"), icon=":material/event_seat:"),
+        st.Page("management/venues.py", title="Spielstätten", icon=":material/location_on:"),
         st.Page("management/persons.py", title=_("People"), icon=":material/person:"),
         st.Page("management/productions.py", title=_("Productions"), icon=":material/local_activity:"),
         st.Page("management/texts.py", title=_("Texts"), icon=":material/menu_book:"),

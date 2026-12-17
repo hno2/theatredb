@@ -55,8 +55,10 @@ pages.
   - All other memberships become `creator` roles with the German role label.
 - Event:
   - Each timed performance becomes an event; a matching timed premiere is
-    exported once with `eventType: ["Premiere"]`. Events include `duration`,
-    `url`, and the theatre as `location`.
+    exported once with `eventType: ["Premiere"]`. A linked venue supplies the
+    event location and its own address; imported unlinked venue names are
+    exported without an inferred address. An organization's business address
+    is not treated as an event location.
   - A `Gastspiel` tag adds `GuestPerformance` to every event's `eventType`.
   - Only active dates are stored, so all exported events are scheduled;
     cancelled and rescheduled source events stay crawl evidence (staged

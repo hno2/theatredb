@@ -6,13 +6,22 @@ import streamlit as st
 from backend.data_quality import QUALITY_FIELDS
 from backend.entity_management import get_unique_field_values, update_entity
 from backend.locations import GeocodeError, geocode_address
-from backend.models import EntityType, Organization, OrganizationMembership, OrganizationName, Person
+from backend.models import (
+    EntityType,
+    Organization,
+    OrganizationMembership,
+    OrganizationName,
+    OrganizationVenue,
+    Person,
+    Venue,
+)
 from frontend.auth import principal
 from frontend.management.authority import render_authority_panel
 from frontend.management.filters import field_value_options
 from frontend.management.quality import render_quality_editor
 from frontend.management.seasons import current_season_count, render_season_editor
 from frontend.management.uifactory import render_sqlmodel_crud
+from frontend.management.venues import VENUE_FIELDS, venue_labels
 from frontend.views.catalog_map import location_map
 
 
@@ -128,7 +137,7 @@ def main() -> None:
                 "label": "Schlagworte",
                 "options": tags if tags is not None else get_unique_field_values(Organization, "tags"),
             },
-            "venues": {"kind": "venues", "label": "Spielstätten"},
+            "venues": {"exclude": True},
         },
         selected_callback=_selected,
         tabbed_relations=True,
@@ -139,6 +148,28 @@ def main() -> None:
         ],
         trailing_tabs=[("Datenqualität", render_quality_editor, None)],
         inline_relations=[
+            {
+                "model": Venue,
+                "fk_field": "organization_id",
+                "title": "Betriebene Spielstätten",
+                "order_by": "name",
+                "field_overrides": VENUE_FIELDS,
+            },
+            {
+                "model": OrganizationVenue,
+                "fk_field": "organization_id",
+                "title": "Genutzte Spielstätten",
+                "caption": "Die Zuordnung belegt für sich genommen keine einzelne Vorstellung.",
+                "field_overrides": {
+                    "venue_id": {
+                        "kind": "fk_select",
+                        "fk_model": Venue,
+                        "fk_display": "name",
+                        "fk_labels": venue_labels,
+                        "label": "Spielstätte",
+                    },
+                },
+            },
             {
                 "model": OrganizationName,
                 "fk_field": "organization_id",

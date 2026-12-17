@@ -1,11 +1,10 @@
 import json
 from datetime import datetime as dt
 from pathlib import Path
-from typing import Any, cast
 
 import pytest
-from sqlalchemy import event, update
-from sqlmodel import Session, col, select
+from sqlalchemy import event
+from sqlmodel import Session, select
 from streamlit.testing.v1 import AppTest
 
 from backend.entity_management import update_entities
@@ -720,11 +719,7 @@ def test_organization_editor_preserves_venues_and_offers_existing_tags_and_types
     assert "Tanz" in tags.options
     kind = app.selectbox(key=f"edit_organization_{identifier}_field_type")
     assert kind.value == "Stadttheater" and "Festival" in kind.options
-    venue_editor = app.dataframe[1]
-    assert venue_editor.value.to_dict("records") == [
-        {"Name": "Großes Haus", "Plätze": "500"},
-        {"Name": "Studio", "Plätze": ""},
-    ]
+    assert len(app.dataframe) == 1
     tags.set_value(["Oper", "Tanz"])
     kind.select("Festival")
     next(button for button in app.button if button.label == "Save").click().run()
@@ -734,31 +729,6 @@ def test_organization_editor_preserves_venues_and_offers_existing_tags_and_types
         assert saved is not None
         assert saved.tags == ["Oper", "Tanz"] and saved.type == "Festival"
         assert saved.venues == {"Großes Haus": 500, "Studio": None}
-
-
-def test_organization_editor_rejects_duplicate_venues(db) -> None:
-    with Session(db) as session:
-        theater = Organization(name="Theater", venues={"Studio": 100})
-        session.add(theater)
-        session.commit()
-        identifier = theater.id
-    app = AppTest.from_file(str(PRODUCTION_APP.with_name("organizations.py"))).run()
-    key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
-    app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
-    app.run()
-    venue_key = f"edit_organization_{identifier}_field_venues"
-    app.session_state[venue_key] = {
-        "edited_rows": {},
-        "added_rows": [{"Name": "Studio", "Plätze": "200"}],
-        "deleted_rows": [],
-    }
-    next(button for button in app.button if button.label == "Save").click().run()
-    assert not app.exception
-    assert any("eindeutige" in error.value for error in app.error), [error.value for error in app.error]
-    with Session(db) as session:
-        saved = session.get(Organization, identifier)
-        assert saved is not None
-        assert saved.venues == {"Studio": 100}
 
 
 def test_organization_table_edits_and_deletes_selected_record(db) -> None:
@@ -783,38 +753,6 @@ def test_organization_table_edits_and_deletes_selected_record(db) -> None:
     assert not app.exception
     with Session(db) as session:
         assert session.get(Organization, identifier) is None
-
-
-def test_organization_editor_handles_legacy_venue_list(db) -> None:
-    with Session(db) as session:
-        theater = Organization(name="Theater")
-        session.add(theater)
-        session.flush()
-        identifier = theater.id
-        session.exec(
-            update(Organization)
-            .where(col(Organization.id) == identifier)
-            .values(venues=cast(Any, [{"Großes Haus": "500"}, {"Studio": ""}]))
-        )
-        session.commit()
-    with pytest.warns(UserWarning, match="(?s)Pydantic serializer warnings:.*field_name='venues'"):
-        app = AppTest.from_file(str(PRODUCTION_APP.with_name("organizations.py"))).run()
-    key = app.dataframe[0].proto.id.rsplit("-", 1)[1]
-    app.session_state[key] = {"edited_rows": {0: {"Auswahl": True}}, "added_rows": [], "deleted_rows": []}
-    with pytest.warns(UserWarning, match="(?s)Pydantic serializer warnings:.*field_name='venues'"):
-        app.run()
-    assert not app.exception
-    assert app.dataframe[1].value.to_dict("records") == [
-        {"Name": "Großes Haus", "Plätze": "500"},
-        {"Name": "Studio", "Plätze": ""},
-    ]
-    with pytest.warns(UserWarning, match="(?s)Pydantic serializer warnings:.*field_name='venues'"):
-        next(button for button in app.button if button.label == "Save").click().run()
-    assert not app.exception and not app.error
-    with Session(db) as session:
-        saved = session.get(Organization, identifier)
-        assert saved is not None
-        assert saved.venues == {"Großes Haus": 500, "Studio": None}
 
 
 def test_person_table_starts_with_name_type_and_life_dates(db) -> None:
@@ -874,6 +812,7 @@ def test_production_tabs_and_multiple_selection_roundtrip(db) -> None:
     assert [tab.label for tab in app.tabs] == [
         "Edit",
         "Profil & Inhalt",
+        "Vorstellungen & Spielstätten :grey-badge[0]",
         "Texte :grey-badge[0]",
         "Cast & Crew :grey-badge[0]",
     ]

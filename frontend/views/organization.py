@@ -337,6 +337,7 @@ def render_web_link(label: str, value: str | None, *, official: bool = False) ->
 def render_location(data: dict) -> None:
     """Show an address and map, keeping missing location data explicit."""
     st.subheader("Standort")
+    st.caption("Adresse der Organisation; nicht zwingend eine Spielstätte.")
     address_column, map_column = st.columns([1, 2], gap="large")
     with address_column:
         if data.get("street_address"):
@@ -912,20 +913,51 @@ def render_organization_names(names: list[dict]) -> None:
                 st.caption(f"Beleg: {name['evidence']}")
 
 
-def render_house(data: dict) -> None:
+def render_house(data: dict) -> None:  # ruff: ignore[complex-structure]
     """Show recorded venues and memberships without claiming current employment."""
     render_organization_names(data.get("alternative_names") or [])
-    venues = data.get("venues") or []
-    if isinstance(venues, dict):
-        venues = [venues]
-    st.subheader(f"Spielstätten :grey-badge[{sum(len(venue) for venue in venues)}]")
-    if not venues:
-        st.info("Noch keine Spielstätten hinterlegt.")
-    for venue in venues:
-        for name, seats in venue.items():
+    if "physical_venues" in data:
+        physical_venues = data["physical_venues"]
+        st.subheader(f"Spielstätten :grey-badge[{len(physical_venues)}]")
+        if not physical_venues:
+            st.info("Noch keine Spielstätten hinterlegt.")
+        for venue in physical_venues:
             with st.container(border=True):
-                st.text(name)
-                st.caption(f"Plätze: {seats}" if seats else "Platzzahl nicht hinterlegt")
+                st.text(venue["name"])
+                if (owner := venue.get("organization")) and owner["id"] != data["id"]:
+                    st.markdown(
+                        "Betrieben von " + entity_anchor(owner["name"], "organization", owner["id"]),
+                        unsafe_allow_html=True,
+                    )
+                address = ", ".join(
+                    filter(
+                        None,
+                        [
+                            venue.get("street_address"),
+                            " ".join(filter(None, [venue.get("postal_code"), venue.get("address_locality")])),
+                            venue.get("address_country"),
+                        ],
+                    )
+                )
+                if address:
+                    st.caption(address)
+                st.caption(
+                    f"Plätze: {venue['capacity']}"
+                    if venue.get("capacity") is not None
+                    else "Platzzahl nicht hinterlegt"
+                )
+    else:
+        venues = data.get("venues") or []
+        if isinstance(venues, dict):
+            venues = [venues]
+        st.subheader(f"Spielstätten :grey-badge[{sum(len(venue) for venue in venues)}]")
+        if not venues:
+            st.info("Noch keine Spielstätten hinterlegt.")
+        for venue in venues:
+            for name, seats in venue.items():
+                with st.container(border=True):
+                    st.text(name)
+                    st.caption(f"Plätze: {seats}" if seats else "Platzzahl nicht hinterlegt")
     memberships = data.get("memberships") or []
     people = {person["id"] for membership in memberships if (person := membership.get("person") or {}).get("id")}
     st.subheader(f"Menschen am Theater :grey-badge[{len(people)}]")
