@@ -163,7 +163,7 @@ def test_production_profile_shows_theatre_navigation_facts_and_cast_without_tabs
     assert not any("weitere Produktion" in element.label for element in app.expander)
     back = app.markdown[0].value
     assert ">Theater · Wien</a>" in back
-    assert "<span>Theater</span>" in back
+    assert 'title="Produzierende Organisation"' in back
     elements = list(app.main)
     assert elements.index(app.title[0]) < elements.index(app.markdown[0])
     assert "theater-theater-theatre?verified_only=0" in back
@@ -322,6 +322,9 @@ def test_production_preserves_sources_tags_and_critics(credits) -> None:
     assert not app.exception
     assert any(element.value == ":gray-badge[Drama]" for element in app.markdown)
     assert any(element.value == "Eine Kritik" for element in app.markdown)
+    assert list(app.main).index(next(element for element in app.subheader if element.value == "Kritiken")) < list(
+        app.main
+    ).index(next(element for element in app.header if element.value == "Weitere Produktionen"))
     assert app.subheader[-1].value == "Quellen & Nachweise"
     assert app.markdown[-1].value == (
         '<p><a href="https://archive.example/production" target="_blank" rel="noopener noreferrer">'
@@ -331,6 +334,20 @@ def test_production_preserves_sources_tags_and_critics(credits) -> None:
         "https://theatre.example",
         "https://theatre.example/production",
     }
+
+
+def test_production_hides_form_but_keeps_other_taxonomy(credits) -> None:
+    current, *_ = credits
+    current["taxonomy"] = [
+        {"facet": facet, "label": label, "status": "published", "origin": "manual", "evidence": None}
+        for facet, label in (("form", "Musical"), ("premiere", "Uraufführung"))
+    ]
+    app = AppTest.from_string(PRODUCTION_SCRIPT)
+    app.session_state.profile = current
+    app.run()
+    assert not app.exception
+    assert not any(caption.value == "Sparte" for caption in app.caption)
+    assert any(caption.value == "Premierenstatus" for caption in app.caption)
 
 
 @pytest.mark.parametrize("status", ["published", "rejected"])
@@ -729,7 +746,7 @@ def test_missing_detail_stops_before_render(monkeypatch) -> None:
     assert not app.title
 
 
-@pytest.mark.parametrize(("title", "lead"), [("Die Vorlage", "Nach „Die Vorlage“ von"), ("Heute", "Von")])
+@pytest.mark.parametrize(("title", "lead"), [("Die Vorlage", "Nach „Die Vorlage“ von"), ("Heute", "Text: „Heute“ von")])
 def test_production_shows_text_credits_inline(credits, title: str, lead: str) -> None:
     current, *_ = credits
     current["memberships"][0]["role_name"] = "director"
@@ -768,8 +785,9 @@ def test_production_text_credit_links_to_personal_text_page(credits) -> None:
     app.session_state.profile = current
     app.run()
     assert not app.exception
-    credit = next(row.value for row in app.caption if "Von <a" in row.value)
-    assert "Von <a" in credit
+    credit = next(row.value for row in app.caption if "text-heute-text-id" in row.value)
+    assert ">Heute</a>" in credit and "von <a" in credit
+    assert "Zum Text" not in credit
     assert "text-heute-text-id" in credit
 
 

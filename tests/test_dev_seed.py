@@ -34,6 +34,8 @@ def test_seed_creates_linked_catalogue_and_friends_without_overwriting_edits(ses
     assert len(friends) == 3
     for production in session.exec(select(Production)).all():
         assert library.rating_summary(session, "production", production.id) == (3.75, 4)
+        assert production.description and len(production.critics) == 2
+        assert library.status(session, dev.id, "production", production.id)["review"]
     assert all(session.get(User, friend).share_with_friends for friend in friends)
     assert len([event for event in social.feed(session, dev.id) if event["kind"] == "watched"]) == 12
     today = dt.date.today()

@@ -126,8 +126,9 @@ uv run python -m backend.db seed-dev --confirm-database YOUR_DATABASE_NAME
 
 The seed creates a fictional catalogue, `dev:local` if needed, and three sharing
 friends with recent visits, public profile descriptions and sample image URLs.
-Each production has four ratings (average 3.75), so public and personal stars
-can be compared immediately. Already-seeded databases are left unchanged;
+Each production has a placeholder description, critic excerpts, and four ratings
+with private reviews (average 3.75), so public and personal stars can be compared
+immediately. Already-seeded databases are left unchanged;
 use a fresh disposable database to see updated fixtures.
 It leaves existing dev-account settings and fixture
 edits unchanged; partial fixtures or conflicting handles are errors. Start the

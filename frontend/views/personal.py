@@ -313,10 +313,19 @@ def _opinion_form(
         st.session_state[f"{key}_review"] = state["review"] or ""
 
     star = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='{_STAR_PATH}'/></svg>", safe="")
+    outline = quote(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.5'>"
+        f"<path d='{_STAR_PATH}'/></svg>",
+        safe="",
+    )
     st.html(
         f'<style>.st-key-{key}_stars [data-testid="stFeedbackButtonActive"] span:has(> img) '
         f'{{ background: currentColor; opacity: .75; mask: url("data:image/svg+xml,{star}") center / contain no-repeat; }}'
-        f'.st-key-{key}_stars [data-testid="stFeedbackButtonActive"] img {{ visibility: hidden; }}</style>'
+        f'.st-key-{key}_stars [data-testid="stFeedbackButtonActive"] img {{ visibility: hidden; }}'
+        f'.st-key-production-own-rating .st-key-{key}_stars [data-testid="stFeedbackButton"] > span '
+        f'{{ background: currentColor; opacity: .75; mask: url("data:image/svg+xml,{outline}") center / contain no-repeat; }}'
+        f'.st-key-production-own-rating .st-key-{key}_stars [data-testid="stFeedbackButton"] > span > span '
+        "{ visibility: hidden; }</style>"
     )
     st.markdown("**Deine Bewertung**")
     (stars_container or st).feedback(
@@ -461,14 +470,7 @@ def _render_card_actions(
             )
         ]
         for action, active, shape in (
-            (
-                "seen",
-                bool(visits),
-                (
-                    "<path fill-rule='evenodd' d='M1 12Q12 -2 23 12Q12 26 1 12M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0-10'/>"
-                    "<circle cx='12' cy='12' r='2.5'/>"
-                ),
-            ),
+            ("seen", bool(visits), ""),
             ("want", want, "<path d='M5 4Q5 2 7 2H17Q19 2 19 4V22L12 18L5 22Z'/>"),
             (
                 "rating",
@@ -479,13 +481,17 @@ def _render_card_actions(
             if not active:
                 continue
             selector = f'{scope} .st-key-{key}_{action} button span[aria-hidden="true"][translate="no"]'
-            if action == "seen" and kind == "text":
+            if action in ("seen", "want"):
+                styles.append(
+                    f".st-key-production-actions {scope} .st-key-{key}_{action} button {{ background: #d7e8dc; }}"
+                )
+            if action == "seen":
                 styles.append(f"{selector} {{ color: #1d5c4a; }}")
                 continue
             svg = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>{shape}</svg>", safe="")
             color = "var(--st-text-color)" if action == "rating" else "var(--st-green-color, #1d5c4a)"
             styles.append(
-                f"{selector} {{ color: {color}; font-size: 0; }}"
+                f"{selector} {{ color: {color}; font-size: 0 !important; }}"
                 f'{selector}::after {{ content: ""; position: absolute; inset: 0; '
                 "width: 1rem; height: 1rem; background: currentColor; "
                 f'mask: url("data:image/svg+xml,{svg}") center / contain no-repeat; }}'
@@ -592,8 +598,9 @@ def _render_production_actions(
     state = None
     image_url = None
     target = uuid.UUID(str(target_id)) if user else None
-    if user and target is not None:
-        with get_session() as session:
+    with get_session() as session:
+        summary = library.rating_summary(session, "production", target_id)
+        if user and target is not None:
             state = library.status(session, user.id, "production", target)
             account = session.get(User, user.id)
             image_url = account.image_url if account else None
@@ -618,19 +625,25 @@ def _render_production_actions(
                     with st.popover(label, icon=icon, type="tertiary", help=label):
                         _nudge(f"nudge_{label}_{target_id}", "production", target_id, label)
 
-    render_rating_summary("production", target_id)
     with st.container(key="production-friends", gap="xsmall"):
         st.caption("Du und deine Freunde" if user else "Deine Bewertung")
-        with st.container(horizontal=True, gap="medium", wrap=True, vertical_alignment="center"):
-            with st.container(
-                key="production-own-rating",
-                horizontal=True,
-                gap="xsmall",
-                width="content",
-                vertical_alignment="center",
-            ):
+        if summary:
+            average, ratings = st.columns([1, 5], vertical_alignment="center", gap="small")
+            with average:
+                render_rating(summary[0], label="Durchschnitt", count=summary[1])
+        else:
+            ratings = st.container()
+        with ratings, st.grid(2, min_column_width=245, gap="small"):
+            with st.container(key="production-own-rating", horizontal=True, gap="xsmall", vertical_alignment="center"):
                 _render_profile_avatar("Du", image_url, "profil" if user else None, key="own_avatar")
-                st.caption("Du", width="content")
+                st.html(
+                    '<span style="display:flex;align-items:center;gap:.5rem">'
+                    '<span class="production-friend-name"><a href="profil" target="_self">Du</a></span>'
+                    f'<span style="opacity:.75">{state["rating"] or "-"}</span></span>'
+                    if user and state is not None
+                    else '<span class="production-friend-name">Du</span>',
+                    width="content",
+                )
                 if user and target is not None and state is not None:
                     stars = st.container(width="content")
                     with (
@@ -648,6 +661,9 @@ def _render_production_actions(
                         _nudge(f"nudge_Bewerten_{target_id}", "production", target_id, "Bewerten")
             if user:
                 _render_friend_ratings(user, target_id)
+        if state and state["review"]:
+            st.caption("Deine Rezension · privat")
+            st.text(state["review"])
 
 
 def render_actions(

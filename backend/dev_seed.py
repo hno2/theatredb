@@ -40,9 +40,15 @@ def _fixtures_exist(roots: list[Organization | Text | Production | User | None],
 
 
 def _seed_ratings(session: Session, users: list[User], productions: list[Production]) -> None:
-    for user, rating in zip(users, (3, 3, 4, 5), strict=True):
+    reviews = (
+        "Lorem ipsum dolor sit amet, consectetur adipiscing elit.",
+        "Lorem ipsum dolor sit amet, sed do eiusmod tempor incididunt.",
+        "Ut enim ad minim veniam, quis nostrud exercitation ullamco.",
+        "Duis aute irure dolor in reprehenderit in voluptate velit esse.",
+    )
+    for user, rating, review in zip(users, (3, 3, 4, 5), reviews, strict=True):
         for production in productions:
-            library.set_opinion(session, user.id, "production", production.id, rating, None)
+            library.set_opinion(session, user.id, "production", production.id, rating, review)
 
 
 def _seed(session: Session) -> bool:
@@ -67,6 +73,11 @@ def _seed(session: Session) -> bool:
             id=_id(f"production:{key}"),
             name=name,
             organization_id=organizations[org].id,
+            description="Lorem ipsum dolor sit amet, consectetur adipiscing elit. Eine Geschichte für die Bühne.",
+            critics=[
+                "Lorem ipsum dolor sit amet, consectetur adipiscing elit.",
+                "Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.",
+            ],
             performance_dates=[
                 (today - dt.timedelta(days=10 + index)).isoformat(),
                 (today + dt.timedelta(days=7 + index * 3)).isoformat(),

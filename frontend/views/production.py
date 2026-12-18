@@ -292,10 +292,15 @@ def _render_text_credit(text: dict, production_title: str, cast_ids: set[str]) -
             details.append(f"{role}: Person nicht verknüpft")
 
     authors = ", ".join(name for name, roles in credits.items() if roles.keys() == {"Text"})
+    title_link = (
+        entity_anchor(title, "text", str(text["id"]), name=title) if title and text.get("id") else escape(title)
+    )
     if title and title.casefold() != production_title.strip().casefold():
-        credit = f"Nach „{escape(title)}“" + (f" von {authors}" if authors else "")
+        credit = f"Nach „{title_link}“" + (f" von {authors}" if authors else "")
     else:
-        credit = f"Von {authors}" if authors else ""
+        credit = f"Text: „{title_link}“" if title_link else ""
+        if authors:
+            credit += f" von {authors}" if credit else f"Von {authors}"
     parts = [credit] if credit else []
     for name, roles in credits.items():
         if roles.keys() != {"Text"}:
@@ -303,9 +308,7 @@ def _render_text_credit(text: dict, production_title: str, cast_ids: set[str]) -
     help_text = "\n\n".join(filter(None, details)) or None
     if not parts and not title:
         return
-    line = " · ".join(parts) or f"Text: „{escape(title)}“"
-    if text.get("id"):
-        line += f" · {entity_anchor('Zum Text', 'text', str(text['id']), name=title)}"
+    line = " · ".join(parts)
     if help_text:
         line = f'<span tabindex="0" title="{escape(help_text, quote=True)}">{line}</span>'
     st.caption(f"<p>{line}</p>", unsafe_allow_html=True)
@@ -322,7 +325,14 @@ def _render_heading(data: dict, organization: dict, memberships: list[dict]) -> 
         historical_name = historical_organization_name(organization, data)
         name = f"{historical_name} (heute: {organization['name']})" if historical_name else organization["name"]
         theatre = _organization_anchor(theatre_label(name, organization.get("address_locality")), organization)
-        st.markdown(f'<p class="production-theatre"><span>Theater</span>{theatre}</p>', unsafe_allow_html=True)
+        st.markdown(
+            '<p class="production-theatre"><span title="Produzierende Organisation" '
+            'aria-label="Produzierende Organisation" role="img">'
+            '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">'
+            '<path d="M12 2 2 7v2h20V7L12 2ZM4 10v8H2v2h20v-2h-2v-8h-2v8h-3v-8h-2v8h-2v-8H9v8H6v-8H4Z"/>'
+            f"</svg></span>{theatre}</p>",
+            unsafe_allow_html=True,
+        )
     actions = st.container(key="production-actions")
     premiere = premiere_label(data)
     upcoming = upcoming_performance_text(data)
@@ -356,6 +366,8 @@ def _render_taxonomy(data: dict) -> None:
         render_tags(data.get("tags") or [])
         return
     for facet, (layer, label) in FACETS.items():
+        if facet == "form":
+            continue
         if layer_rows := [row for row in rows if row["facet"] == facet]:
             with st.container(horizontal=True, gap="xsmall", vertical_alignment="center", width="content"):
                 st.caption(label, width="content")
@@ -380,6 +392,10 @@ def _render_overview(data: dict, memberships: list[dict]) -> None:
         if description:
             st.subheader("Beschreibung")
             render_description(description, "production", data.get("id"))
+        if critics := data.get("critics"):
+            st.subheader("Kritiken")
+            for critic in critics:
+                st.markdown(critic)
     with cast:
         _render_cast(memberships, _production_texts(data))
 
@@ -470,38 +486,71 @@ def render_production(data: dict) -> None:
         .st-key-production-intro .rating-summary[data-average="true"] .rating-value {
             font-size: 1.75rem; font-weight: 700; color: var(--st-green-color, #1d5c4a);
         }
+        .st-key-production-intro [data-testid="stMarkdownContainer"]:has(> .production-theatre) {
+            margin-bottom: 0;
+        }
+        .st-key-production-intro .production-theatre {
+            display: flex; align-items: center;
+        }
+        .st-key-production-intro .production-theatre > span {
+            display: inline-flex; flex-shrink: 0; align-items: center;
+        }
+        .st-key-production-actions [class*="st-key-card-controls-"],
+        .st-key-production-anonymous-actions {
+            background: color-mix(in srgb, var(--st-green-color, #1d5c4a) 7%, var(--st-background-color, #fcfcfa));
+            border: 1px solid color-mix(in srgb, var(--st-green-color, #1d5c4a) 18%, transparent);
+            border-radius: .6rem; justify-content: flex-start;
+            padding: 0; gap: 0;
+        }
+        .st-key-production-intro .st-key-production-actions [class*="st-key-card-controls-"] button,
+        .st-key-production-intro .st-key-production-anonymous-actions [data-testid="stPopoverButton"] {
+            width: auto; min-width: 36px; height: 44px; min-height: 44px; padding: 0 .75rem; border-radius: 0;
+        }
+        .st-key-production-intro .st-key-production-actions [class*="st-key-card-controls-"] > :first-child button,
+        .st-key-production-intro .st-key-production-anonymous-actions > :first-child button {
+            border-radius: .55rem 0 0 .55rem;
+        }
+        .st-key-production-intro .st-key-production-actions [class*="st-key-card-controls-"] > :last-child button,
+        .st-key-production-intro .st-key-production-anonymous-actions > :last-child button {
+            border-radius: 0 .55rem .55rem 0;
+        }
+        .st-key-production-intro .st-key-production-actions [class*="st-key-card-controls-"] button > div {
+            gap: .35rem;
+        }
+        .st-key-production-intro .st-key-production-actions [class*="st-key-card-controls-"] button p,
+        .st-key-production-intro .st-key-production-anonymous-actions [data-testid="stPopoverButton"] p {
+            position: static; width: auto; height: auto; margin: 0;
+            display: block; overflow: visible; clip-path: none; white-space: nowrap;
+            font-size: .875rem; line-height: 1.25;
+        }
+        .st-key-production-intro .st-key-production-actions [class*="st-key-card-controls-"]
+        button span[aria-hidden="true"][translate="no"] {
+            width: 1.25rem; height: 1.25rem; font-size: 1.25rem;
+        }
+        .st-key-production-intro .st-key-production-actions [class*="st-key-card-controls-"]
+        button span[aria-hidden="true"][translate="no"]::after { width: 1.25rem; height: 1.25rem; }
         .st-key-production-friends {
             border-top: 1px solid var(--st-border-color, #ddd); padding-top: 1rem;
         }
-        .st-key-production-own-rating {
-            border-right: 1px solid var(--st-border-color, #ddd); padding-right: 1rem;
-        }
         .production-friend-name {
-            display: flex; align-items: center; min-width: 3.5rem; overflow-wrap: anywhere;
+            display: flex; align-items: center; width: 3.25rem; overflow-wrap: anywhere;
         }
         .production-friend-name a {
-            color: var(--st-green-color, #1d5c4a); text-decoration: underline;
+            color: var(--st-green-color, #1d5c4a); text-decoration: none;
         }
         .production-friend-initial {
             display: grid; place-items: center; width: 2rem; height: 2rem;
             border-radius: 50%; background: #e7eee9; color: #1d5c4a; font-weight: 600; object-fit: cover;
         }
         .st-key-production-friends a:has(> .production-friend-initial) { text-decoration: none; }
+        .st-key-production-friends .rating-summary { font-size: 1rem !important; }
+        .st-key-production-own-rating [data-testid="stFeedback"] { margin-left: -.1rem; }
         .st-key-production-own-rating [data-testid="stFeedback"] [role="radiogroup"] { gap: 0; }
         .st-key-production-own-rating [data-testid="stFeedback"] button {
-            color: var(--st-green-color, #1d5c4a); flex: 0 0 .875rem; min-width: 0; padding: 0;
+            color: var(--st-green-color, #1d5c4a); flex: 0 0 1rem; min-width: 0; padding: 0;
         }
-        .st-key-production-own-rating [data-testid="stFeedback"] button > span { width: .875rem; height: .875rem; }
-        .st-key-production-own-rating [data-testid="stFeedback"] button > span > span { font-size: .875rem; }
-        @media (max-width: 640px) {
-            .st-key-production-friends [data-testid="stLayoutWrapper"]:has(> .st-key-production-own-rating) {
-                flex: 1 0 100%;
-            }
-            .st-key-production-own-rating {
-                border-right: 0; border-bottom: 1px solid var(--st-border-color, #ddd);
-                padding-right: 0; padding-bottom: 1rem;
-            }
-        }
+        .st-key-production-own-rating [data-testid="stFeedback"] button > span { width: 1rem; height: 1rem; }
+        .st-key-production-own-rating [data-testid="stFeedback"] button > span > span { font-size: 1rem; }
         :is(.st-key-production-anonymous-actions, .st-key-production-review) [data-testid="stPopoverButton"] {
             width: 24px; min-width: 24px; height: 24px; min-height: 24px; padding: 0;
         }
@@ -511,10 +560,21 @@ def render_production(data: dict) -> None:
         }
         :is(.st-key-production-anonymous-actions, .st-key-production-review)
         [data-testid="stPopoverButton"] > div > div[aria-hidden="true"] { display: none; }
+        @media (max-width: 640px) {
+            .st-key-production-intro .st-key-production-actions [class*="st-key-card-controls-"] button,
+            .st-key-production-intro .st-key-production-anonymous-actions [data-testid="stPopoverButton"] {
+                width: 44px; min-width: 44px; padding: 0;
+            }
+            .st-key-production-intro .st-key-production-actions [class*="st-key-card-controls-"] button p,
+            .st-key-production-intro .st-key-production-anonymous-actions [data-testid="stPopoverButton"] p {
+                position: absolute; width: 1px; height: 1px; margin: -1px;
+                overflow: hidden; clip-path: inset(50%);
+            }
+        }
         </style>
     """)
-    with st.container(key="production-intro", gap="medium"):
-        with st.container(gap="small"):
+    with st.container(key="production-intro", gap="small"):
+        with st.container(gap="xsmall"):
             actions = _render_heading(data, organization, memberships)
         render_actions("production", data["id"], action_slot=actions, extra_action=lambda: render_together(data["id"]))
     sources = list(data.get("sources") or [])
@@ -528,10 +588,6 @@ def render_production(data: dict) -> None:
     _render_overview(data, memberships)
     _render_performances(data)
     _render_connections(data)
-    if critics := data.get("critics"):
-        st.subheader("Kritiken")
-        for critic in critics:
-            st.markdown(critic)
     details = st.expander("Technische Angaben", key=f"production_technical_{data['id']}", on_change="rerun")
     if details.open:
         with details:

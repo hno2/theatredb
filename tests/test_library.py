@@ -237,7 +237,7 @@ def test_production_detail_separates_common_and_friends_ratings_without_repeatin
         social.request_friend(session, owner, "ben")
         social.request_friend(session, friend, "reader")
         for user, rating in zip(users, (2, 4, 5, 1), strict=True):
-            library.set_opinion(session, user, "production", target, rating, "PRIVATE REVIEW")
+            library.set_opinion(session, user, "production", target, rating, "MY REVIEW" if user == owner else "SECRET")
         session.commit()
     app = AppTest.from_string("""
 import streamlit as st
@@ -249,6 +249,8 @@ render_actions("production", st.session_state.target)
     app.session_state.who = auth.Principal(owner, "Reader", is_admin=False)
     app.run()
     assert not app.exception
+    assert any(item.value == "MY REVIEW" for item in app.text)
+    assert all("SECRET" not in item.value for item in app.text)
     ratings = [item.proto.body for item in app.get("html") if 'class="rating-summary"' in item.proto.body]
     assert len(ratings) == 2
     assert 'Ø <span class="rating-value">3</span>' in ratings[0] and ">#4</span>" in ratings[0]
@@ -782,7 +784,10 @@ def test_seen_card_action_remains_tertiary_after_visit(app_db):
     assert not app.exception
     seen = next(item for item in app.get("popover") if item.proto.popover.help == "1 mal gesehen")
     assert seen.proto.popover.type == "tertiary"
-    assert "_seen " in app.get("html")[0].proto.body
+    style = app.get("html")[0].proto.body
+    assert "_seen " in style
+    assert '_seen button span[aria-hidden="true"][translate="no"]::after' not in style
+    assert "_seen button { background:" in style
     delete = next(button for button in app.button if button.help == "Eintrag löschen")
     assert not delete.label and delete.proto.type == "tertiary"
     delete.click().run()
