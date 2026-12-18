@@ -496,8 +496,59 @@ def _conflict_case(case_id: str) -> None:
         st.error(f"Datenabgleich fehlgeschlagen: {exc}")
 
 
+def _venue_conflict_case(case_id: str, review: dict) -> None:
+    st.subheader(review["incoming_label"])
+    st.caption("Spielstätten anhand der importierten Bezeichnung zuordnen oder unzugeordnet lassen.")
+    selections = {}
+    for row in review["venue_matches"]:
+        labels = _unique(
+            {
+                candidate["id"]: " · ".join(
+                    part
+                    for part in (
+                        candidate["name"],
+                        candidate["operator"],
+                        candidate["street_address"],
+                        candidate["postal_code"],
+                        candidate["locality"],
+                        candidate["country"],
+                    )
+                    if part
+                )
+                + f" [{candidate['id'][:8]}]"
+                for candidate in row["candidates"]
+            }
+        )
+        labels[""] = (
+            f"Bestand behalten: {row['existing_name']} [{row['existing_id'][:8]}]"
+            if row["existing_id"]
+            else "Nicht zuordnen"
+        )
+        if row["existing_id"]:
+            labels["remove"] = "Bestehende Zuordnung entfernen"
+        selected = st.selectbox(
+            f"{row['date']} · {row['label']}",
+            ["", *[key for key in labels if key]],
+            format_func=labels.__getitem__,
+            key=f"venue_review_{case_id}_{row['date']}",
+        )
+        if selected:
+            selections[row["date"]] = selected
+    revision_key = f"venue_revision_{case_id}"
+    shown_revision = st.session_state.get(revision_key, review["revision"])
+    st.session_state[revision_key] = review["revision"]
+    if st.button("Spielstätten speichern", key=f"venue_resolve_{case_id}"):
+        resolve_production_case(case_id, revision=shown_revision, actor_id=_actor(), venue_choices=selections)
+        st.session_state["_flash"] = f"Gespeichert: {review['incoming_label']}"
+        st.session_state.pop("conflict_case", None)
+        st.rerun()
+
+
 def _render_conflict_case(case_id: str) -> None:
     suggested = production_review(case_id)
+    if suggested.get("venue_only"):
+        _venue_conflict_case(case_id, suggested)
+        return
     candidates = {row["id"]: row for row in suggested["candidates"]}
     options = [*candidates, NEW_PRODUCTION]
     default = suggested["target"]["id"] if suggested["target"] else NEW_PRODUCTION

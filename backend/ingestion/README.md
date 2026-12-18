@@ -48,6 +48,13 @@ uv run python -m backend.ingestion.staged_to_db \
 The upload also accepts an Open Repertoire v2 document. Matching stays within
 the selected theatre. Reuploads are idempotent; ambiguous matches wait in
 **Produktionskonflikte**. Missing credits do not delete existing credits.
+Performance venue labels match case-insensitively against venue names. A unique
+venue operated or explicitly used by the theatre is linked automatically;
+multiple associated matches, matches elsewhere and conflicting existing links
+require review. Unknown labels remain unlinked. Reviewed choices remain in
+effect on reimport while the matching evidence is unchanged. Existing labels
+are matched on import, not retroactively when a venue is added; managed crawls
+skip unchanged records.
 For productions tagged Schauspiel, Performance or Jugend, `Chor` imports as
 an actor with character `Chor`; opera, musical and concert tags take
 precedence. Reimports do not remove existing person types.

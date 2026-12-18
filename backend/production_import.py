@@ -43,6 +43,8 @@ from backend.models import (
     EntityType,
     ImportRun,
     Organization,
+    OrganizationVenue,
+    Performance,
     Person,
     Production,
     ProductionMembership,
@@ -53,6 +55,7 @@ from backend.models import (
     SourceRecord,
     Text,
     TextContribution,
+    Venue,
     normalize_character_name,
     normalize_person_name,
 )
@@ -954,6 +957,146 @@ def _replace_source_schedule(
     return writes.update(production, {"performance_dates": dates, "performance_venues": venues})
 
 
+def _venue_matches(session: Session, production: Production, item: dict) -> list[dict]:
+    labels = item["incoming"].get("performance_venues", {})
+    if not labels:
+        return []
+    linked = {
+        row.date: row for row in session.exec(select(Performance).where(Performance.production_id == production.id))
+    }
+    associated = {
+        row.venue_id
+        for row in session.exec(
+            select(OrganizationVenue).where(OrganizationVenue.organization_id == production.organization_id)
+        ).all()
+    }
+    venues = session.exec(select(Venue)).all()
+    venues_by_id = {venue.id: venue for venue in venues}
+    organizations = {org.id: org.name for org in session.exec(select(Organization)).all()}
+    result = []
+    for date, label in sorted(labels.items()):
+        if date not in production.performance_dates or production.performance_venues.get(date) != label:
+            continue
+        name = " ".join(label.casefold().split())
+        existing = linked.get(date)
+        existing_venue = venues_by_id.get(existing.venue_id) if existing else None
+        if existing_venue and " ".join(existing_venue.name.casefold().split()) == name:
+            continue
+        matches = [venue for venue in venues if " ".join(venue.name.casefold().split()) == name]
+        if matches or existing:
+            result.append(
+                {
+                    "date": date,
+                    "label": label,
+                    "existing_id": str(existing.venue_id) if existing else None,
+                    "existing_name": existing_venue.name if existing_venue else None,
+                    "candidates": sorted(
+                        [
+                            {
+                                "id": str(venue.id),
+                                "name": venue.name,
+                                "operator": organizations.get(venue.organization_id) if venue.organization_id else None,
+                                "locality": venue.address_locality,
+                                "street_address": venue.street_address,
+                                "postal_code": venue.postal_code,
+                                "country": venue.address_country,
+                                "associated": venue.organization_id == production.organization_id
+                                or venue.id in associated,
+                            }
+                            for venue in matches
+                        ],
+                        key=lambda candidate: (candidate["name"], candidate["operator"] or "", candidate["id"]),
+                    ),
+                }
+            )
+    return result
+
+
+def _venue_match_digest(row: dict) -> str:
+    return stable_digest({key: value for key, value in row.items() if key not in {"existing_id", "existing_name"}})
+
+
+def _sync_venue_review(
+    session: Session,
+    production: Production,
+    item: dict,
+    organization: Organization,
+    source_id: uuid.UUID,
+    captured_at: dt.datetime | None,
+    actor_id: str | None,
+) -> tuple[bool, bool]:
+    reviewed = {
+        digest
+        for case in session.exec(
+            select(ReconciliationCase).where(
+                ReconciliationCase.operation == OPERATION,
+                ReconciliationCase.status == "approved",
+                ReconciliationCase.source_id == source_id,
+                ReconciliationCase.record_key == item["record_key"],
+            )
+        ).all()
+        if case.context.get("venue_only") and case.target_id == production.id
+        for digest in case.context.get("decision", {}).get("reviewed_matches", [])
+    }
+    writes = EntityWriter(session, actor_id)
+    changed = False
+    for row in _venue_matches(session, production, item):
+        associated = [candidate for candidate in row["candidates"] if candidate["associated"]]
+        if _venue_match_digest(row) not in reviewed and not row["existing_id"] and len(associated) == 1:
+            writes.create(
+                Performance,
+                {"production_id": production.id, "date": row["date"], "venue_id": associated[0]["id"]},
+            )
+            changed = True
+    writes.finish()
+    matches = [row for row in _venue_matches(session, production, item) if _venue_match_digest(row) not in reviewed]
+    key = stable_digest(["performance_venue_review", str(source_id), str(production.id), matches]) if matches else None
+    pending = session.exec(
+        select(ReconciliationCase).where(
+            ReconciliationCase.operation == OPERATION,
+            ReconciliationCase.status == "pending",
+            ReconciliationCase.source_id == source_id,
+            ReconciliationCase.record_key == item["record_key"],
+        )
+    ).all()
+    for case in pending:
+        if case.context.get("venue_only") and case.key != key:
+            case.status, case.decision_note = "rejected", "Durch neueren Upload ersetzt"
+            case.decided_at = dt.datetime.now(dt.UTC)
+            session.add(case)
+    if not key:
+        return changed, False
+    case = session.exec(select(ReconciliationCase).where(ReconciliationCase.key == key)).first()
+    if case:
+        if case.status == "rejected" and case.decision_note == "Durch neueren Upload ersetzt":
+            case.status, case.decision_note, case.decided_at = "pending", None, None
+            session.add(case)
+        return changed, case.status == "pending"
+    case = ReconciliationCase(
+        key=key,
+        entity_type=EntityType.PRODUCTION,
+        operation=OPERATION,
+        source_id=source_id,
+        record_key=item["record_key"],
+        incoming=item["incoming"],
+        context={
+            "venue_only": True,
+            "organization_id": str(organization.id),
+            "suggested_target_id": str(production.id),
+            "credits": [],
+            "authors": [],
+            "external_url": item["record_key"],
+            "venue_dates": [row["date"] for row in matches],
+        },
+        reason="Spielstätten zuordnen",
+        captured_at=captured_at,
+        actor_id=actor_id,
+    )
+    session.add(case)
+    session.flush()
+    return changed, True
+
+
 def apply_production(
     session: Session,
     production: Production | None,
@@ -1208,7 +1351,11 @@ def _ingest_one(
     compared = [(row, _compare(session, row, item, organization.id, source_id)["conflicts"]) for row in exact]
     clean = [row for row, conflicts in compared if not conflicts]
     if len(clean) == 1:
-        return "merged" if apply(clean[0])[1] else "unchanged"
+        production, changed = apply(clean[0])
+        venues_changed, review = _sync_venue_review(
+            session, production, item, organization, source_id, captured_at, actor_id
+        )
+        return "review" if review else "merged" if changed or venues_changed else "unchanged"
     if linked and item.get("schedule") is not None:
         _refresh_linked_programme(session, linked, item, source_id, captured_at, actor_id)
     if compared:
@@ -1220,8 +1367,10 @@ def _ingest_one(
         scored = [(title_similarity(item["incoming"]["name"], row.name), row) for row in candidates]
         best_score, best = max(scored, key=itemgetter(0), default=(0.0, None))
         if best is None or best_score < TITLE_THRESHOLD:
-            productions.append(apply(None)[0])
-            return "created"
+            production = apply(None)[0]
+            productions.append(production)
+            _, review = _sync_venue_review(session, production, item, organization, source_id, captured_at, actor_id)
+            return "review" if review else "created"
         suggested, reason = best, f"Ähnlicher Titel ({best_score:.0%})"
     case = _queue(
         session,
@@ -1425,6 +1574,26 @@ def _review(
     organization = session.get(Organization, organization_id)
     theatre = organization.name if organization else "Unbekanntes Theater"
     item = _item(case)
+    if case.context.get("venue_only"):
+        if create or (target_id and str(target_id) != case.context["suggested_target_id"]):
+            raise ValueError("Venue review must use its original production")
+        production = session.get(
+            Production, resolve_id(session, EntityType.PRODUCTION, case.context["suggested_target_id"])
+        )
+        if production is None or production.organization_id != organization_id:
+            raise ValueError("Production for venue review not found")
+        matches = [
+            row for row in _venue_matches(session, production, item) if row["date"] in case.context["venue_dates"]
+        ]
+        return {
+            "case_id": str(case.id),
+            "status": case.status,
+            "venue_only": True,
+            "incoming_label": production_label(production, theatre),
+            "target": {"id": str(production.id), "label": production_label(production, theatre)},
+            "venue_matches": matches,
+            "revision": stable_digest([str(case.id), case.status, entity_snapshot(production), matches]),
+        }
     productions = session.exec(select(Production).where(Production.organization_id == organization_id)).all()
     candidates = sorted(
         (
@@ -1538,6 +1707,7 @@ def resolve_production_case(
     omitted_credits: list[int] | None = None,
     edited_credits: dict[int, dict[str, object]] | None = None,
     added_credits: list[dict[str, object]] | None = None,
+    venue_choices: dict[str, str] | None = None,
 ) -> uuid.UUID:
     """Merge the upload into ``target_id`` (or create it) including people, text and source.
 
@@ -1561,9 +1731,70 @@ def resolve_production_case(
             omitted_credits=omitted_credits,
             edited_credits=edited_credits,
             added_credits=added_credits,
+            venue_choices=venue_choices,
         )
         session.commit()
         return production_id
+
+
+def _resolve_venue_case(
+    session: Session,
+    case: ReconciliationCase,
+    review: dict,
+    selections: dict[str, str],
+    actor_id: str | None,
+    note: str,
+) -> uuid.UUID:
+    available = {row["date"]: {candidate["id"] for candidate in row["candidates"]} for row in review["venue_matches"]}
+    if any(
+        date not in available or (venue != "remove" and venue not in available[date])
+        for date, venue in selections.items()
+    ):
+        raise ValueError("Venue selection is not in the preview")
+    writes = EntityWriter(session, actor_id)
+    production_id = uuid.UUID(review["target"]["id"])
+    existing = {
+        row.date: row for row in session.exec(select(Performance).where(Performance.production_id == production_id))
+    }
+    for date, venue in selections.items():
+        performance = existing.get(date)
+        if venue == "remove":
+            if performance:
+                writes.record(performance, "delete")
+                session.delete(performance)
+        elif performance:
+            writes.update(performance, {"venue_id": venue})
+        else:
+            writes.create(Performance, {"production_id": production_id, "date": date, "venue_id": venue})
+    writes.finish()
+    case.context = {
+        **case.context,
+        "decision": {
+            "venue_choices": selections,
+            "reviewed_matches": [_venue_match_digest(row) for row in review["venue_matches"]],
+        },
+    }
+    case.target_id = production_id
+    case.status, case.actor_id, case.decision_note = "approved", actor_id, note
+    case.decided_at = dt.datetime.now(dt.UTC)
+    session.add(case)
+    session.flush()
+    return production_id
+
+
+def _sync_reviewed_venues(session: Session, case: ReconciliationCase, production: Production, item: dict) -> None:
+    if case.source_id is None:
+        raise ValueError("Upload case without source")
+    organization_id = uuid.UUID(case.context["organization_id"])
+    _, latest_at = _source_production(session, case.source_id, item["record_key"], organization_id)
+    if latest_at and (
+        case.captured_at is None or case.captured_at.replace(tzinfo=dt.UTC) < latest_at.replace(tzinfo=dt.UTC)
+    ):
+        return
+    organization = session.get(Organization, organization_id)
+    if organization is None:
+        raise ValueError("Theatre not found")
+    _sync_venue_review(session, production, item, organization, case.source_id, case.captured_at, case.actor_id)
 
 
 def resolve_production_case_in_session(
@@ -1580,6 +1811,7 @@ def resolve_production_case_in_session(
     omitted_credits: list[int] | None = None,
     edited_credits: dict[int, dict[str, object]] | None = None,
     added_credits: list[dict[str, object]] | None = None,
+    venue_choices: dict[str, str] | None = None,
 ) -> uuid.UUID:
     """Apply a reviewed theatre upload, leaving commit and rollback to the caller."""
     choices = choices or {}
@@ -1591,6 +1823,8 @@ def resolve_production_case_in_session(
     review = _review(session, case, target_id, create)
     if review["revision"] != revision:
         raise ValueError("Data changed since preview. Refresh and review again.")
+    if case.context.get("venue_only"):
+        return _resolve_venue_case(session, case, review, venue_choices or {}, actor_id, note)
     item = _reviewed_item(case, review, omitted_credits or [], edited_credits or {}, added_credits or [])
     overrides = dict(overrides or {})
     if overrides.keys() - FIELD_LABELS.keys():
@@ -1634,6 +1868,7 @@ def resolve_production_case_in_session(
     case.decided_at = dt.datetime.now(dt.UTC)
     session.add(case)
     session.flush()
+    _sync_reviewed_venues(session, case, production, item)
     return production.id
 
 

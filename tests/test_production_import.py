@@ -18,6 +18,7 @@ from backend.models import (
     EntityType,
     ImportRun,
     Organization,
+    OrganizationVenue,
     Performance,
     Person,
     Production,
@@ -154,6 +155,225 @@ def test_performance_dates_survive_uploads_and_review(db, theatre) -> None:
     assert rows(db, Production)[0].performance_venues == updated["performance_venues"]
     assert upload(theatre, updated)["unchanged"] == ["Play"]
     assert rows(db, Production)[0].id == production.id
+
+
+def test_import_links_only_unique_associated_venues_and_preserves_manual_links(db, theatre) -> None:
+    other = save(db, Organization(name="Host"))[0]
+    own = save(db, Venue(name="Main Stage", organization_id=theatre.id))[0]
+    shared = save(db, Venue(name="Stadthalle", organization_id=other.id))[0]
+    save(db, OrganizationVenue(organization_id=theatre.id, venue_id=shared.id))
+    record = {
+        "title": "Tour",
+        "url": "https://theatre.example/tour",
+        "performance_dates": ["2026-10-01", "2026-10-02", "2026-10-03"],
+        "performance_venues": {
+            "2026-10-01": "  MAIN stage ",
+            "2026-10-02": "Stadthalle",
+            "2026-10-03": "Unknown",
+        },
+    }
+    assert upload(theatre, record)["created"] == ["Tour"]
+    assert {row.date: row.venue_id for row in rows(db, Performance)} == {
+        "2026-10-01": own.id,
+        "2026-10-02": shared.id,
+    }
+    assert upload(theatre, record)["unchanged"] == ["Tour"]
+    with Session(db) as session:
+        performance = session.exec(select(Performance).where(Performance.date == "2026-10-01")).one()
+        performance.venue_id = shared.id
+        session.add(performance)
+        session.commit()
+    assert upload(theatre, record)["review"] == ["Tour"]
+    assert rows(db, Performance, Performance.date == "2026-10-01")[0].venue_id == shared.id
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    assert review["venue_matches"][0]["existing_id"] == str(shared.id)
+    resolve_production_case(case["id"], revision=review["revision"], actor_id="test")
+    assert upload(theatre, record)["unchanged"] == ["Tour"]
+    assert not list_production_cases()
+
+
+def test_ambiguous_and_unassociated_venues_require_review_and_remember_decisions(db, theatre) -> None:
+    host = save(db, Organization(name="Host"))[0]
+    first = save(db, Venue(name="Hall", organization_id=theatre.id))[0]
+    second = save(db, Venue(name="hall", organization_id=host.id, address_locality="Karlsruhe"))[0]
+    foreign = save(db, Venue(name="Museum", organization_id=host.id))[0]
+    save(db, OrganizationVenue(organization_id=theatre.id, venue_id=second.id))
+    record = {
+        "title": "Tour",
+        "url": "https://theatre.example/tour",
+        "performance_dates": ["2026-10-01", "2026-10-02"],
+        "performance_venues": {"2026-10-01": "Hall", "2026-10-02": "Museum"},
+    }
+    assert upload(theatre, record)["review"] == ["Tour"]
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    assert {row["date"]: len(row["candidates"]) for row in review["venue_matches"]} == {
+        "2026-10-01": 2,
+        "2026-10-02": 1,
+    }
+    with pytest.raises(ValueError, match="not in the preview"):
+        resolve_production_case(
+            case["id"], revision=review["revision"], actor_id="test", venue_choices={"2026-10-02": str(first.id)}
+        )
+    resolve_production_case(
+        case["id"],
+        revision=review["revision"],
+        actor_id="test",
+        venue_choices={"2026-10-01": str(second.id)},
+    )
+    assert {row.date: row.venue_id for row in rows(db, Performance)} == {"2026-10-01": second.id}
+    assert upload(theatre, record, captured_at=CAPTURE + dt.timedelta(days=1))["unchanged"] == ["Tour"]
+    assert not list_production_cases()
+    assert foreign.id != second.id
+
+
+def test_venue_review_rejects_stale_preview_and_cancelled_dates(db, theatre) -> None:
+    host = save(db, Organization(name="Host"))[0]
+    venue = save(db, Venue(name="Hall", organization_id=host.id))[0]
+    record = {
+        "title": "Tour",
+        "url": "https://theatre.example/tour",
+        "performance_dates": ["2026-10-01"],
+        "performance_venues": {"2026-10-01": "Hall"},
+        "schedule": {
+            "covered_months": ["2026-10"],
+            "events": [{"identifier": "event", "start_date": "2026-10-01"}],
+        },
+    }
+    assert upload(theatre, record)["review"] == ["Tour"]
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    with Session(db) as session:
+        row = session.get(Venue, venue.id)
+        assert row is not None
+        row.address_locality = "Munich"
+        session.add(row)
+        session.commit()
+    with pytest.raises(ValueError, match="Data changed"):
+        resolve_production_case(case["id"], revision=review["revision"], actor_id="test")
+    cancelled = {
+        **record,
+        "performance_dates": [],
+        "performance_venues": {},
+        "schedule": {
+            "covered_months": ["2026-10"],
+            "events": [{"identifier": "event", "start_date": "2026-10-01", "event_status": "EventCancelled"}],
+        },
+    }
+    assert upload(theatre, cancelled, captured_at=CAPTURE + dt.timedelta(days=1))["merged"] == ["Tour"]
+    assert not list_production_cases()
+    assert not rows(db, Performance)
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_changed_schedule_venue_requires_review_before_replacing_link(db, theatre, remove) -> None:
+    first, second = save(
+        db, Venue(name="First", organization_id=theatre.id), Venue(name="Second", organization_id=theatre.id)
+    )
+    record = {
+        "title": "Tour",
+        "url": "https://theatre.example/tour",
+        "performance_dates": ["2026-10-01"],
+        "performance_venues": {"2026-10-01": "First"},
+        "schedule": {
+            "covered_months": ["2026-10"],
+            "events": [{"identifier": "event", "start_date": "2026-10-01"}],
+        },
+    }
+    assert upload(theatre, record)["created"] == ["Tour"]
+    assert rows(db, Performance)[0].venue_id == first.id
+    updated = {**record, "performance_venues": {"2026-10-01": "Second"}}
+    assert upload(theatre, updated, captured_at=CAPTURE + dt.timedelta(days=1))["review"] == ["Tour"]
+    assert rows(db, Performance)[0].venue_id == first.id
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    resolve_production_case(
+        case["id"],
+        revision=review["revision"],
+        actor_id="test",
+        venue_choices={"2026-10-01": "remove" if remove else str(second.id)},
+    )
+    performances = rows(db, Performance)
+    assert [row.venue_id for row in performances] == ([] if remove else [second.id])
+    assert upload(theatre, updated, captured_at=CAPTURE + dt.timedelta(days=2))["unchanged"] == ["Tour"]
+    assert [row.venue_id for row in rows(db, Performance)] == ([] if remove else [second.id])
+
+
+def test_venue_review_follows_production_conflict_and_can_remove_a_link(db, theatre) -> None:
+    host = save(db, Organization(name="Host"))[0]
+    existing = save(db, Venue(name="Old", organization_id=theatre.id))[0]
+    save(db, Venue(name="New", organization_id=host.id))
+    production = save(db, Production(name="Tour", organization_id=theatre.id, description="Existing"))[0]
+    create_entity(
+        Performance,
+        payload={"production_id": production.id, "date": "2026-10-01", "venue_id": existing.id},
+        actor_id="test",
+    )
+    record = {
+        "title": "Tour",
+        "url": "https://theatre.example/tour",
+        "description": "Different",
+        "performance_dates": ["2026-10-01"],
+        "performance_venues": {"2026-10-01": "New"},
+    }
+    assert upload(theatre, record)["review"] == ["Tour"]
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    resolve_production_case(case["id"], revision=review["revision"], actor_id="test")
+    case = list_production_cases()[0]
+    review = production_review(case["id"])
+    assert review["venue_matches"][0]["existing_id"] == str(existing.id)
+    resolve_production_case(
+        case["id"], revision=review["revision"], actor_id="test", venue_choices={"2026-10-01": "remove"}
+    )
+    assert not rows(db, Performance)
+    assert rows(db, Production)[0].performance_dates == ["2026-10-01"]
+    assert not list_production_cases()
+
+
+def test_venue_review_ui_can_choose_an_unassociated_venue(db, theatre) -> None:
+    host = save(db, Organization(name="Host"))[0]
+    venue = save(db, Venue(name="Hall", organization_id=host.id, address_locality="Karlsruhe"))[0]
+    record = {
+        "title": "Tour",
+        "url": "https://theatre.example/tour",
+        "performance_dates": ["2026-10-01"],
+        "performance_venues": {"2026-10-01": "Hall"},
+    }
+    upload(theatre, record)
+    app = AppTest.from_file(str(REVIEW_APP)).run()
+    assert not app.exception
+    selector = next(select for select in app.selectbox if select.label == "2026-10-01 · Hall")
+    label = f"Hall · Host · Karlsruhe [{str(venue.id)[:8]}]"
+    assert label in selector.options
+    selector.select(label).run()
+    next(button for button in app.button if button.label == "Spielstätten speichern").click().run()
+    assert not app.exception
+    assert rows(db, Performance)[0].venue_id == venue.id
+    assert not list_production_cases()
+
+
+def test_venue_matching_does_not_override_another_sources_schedule_label(db, theatre) -> None:
+    first, _ = save(
+        db, Venue(name="First", organization_id=theatre.id), Venue(name="Second", organization_id=theatre.id)
+    )
+    record = {
+        "title": "Tour",
+        "url": "https://first.example/tour",
+        "performance_dates": ["2026-10-01"],
+        "performance_venues": {"2026-10-01": "First"},
+        "schedule": {
+            "covered_months": ["2026-10"],
+            "events": [{"identifier": "event", "start_date": "2026-10-01"}],
+        },
+    }
+    upload(theatre, record, source="first")
+    other = {**record, "url": "https://second.example/tour", "performance_venues": {"2026-10-01": "Second"}}
+    upload(theatre, other, source="second")
+    assert rows(db, Production)[0].performance_venues == {"2026-10-01": "First"}
+    assert rows(db, Performance)[0].venue_id == first.id
+    assert not list_production_cases()
 
 
 def test_source_schedule_replaces_covered_dates_venues_and_season_entries(db, theatre) -> None:
