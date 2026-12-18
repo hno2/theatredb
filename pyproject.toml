@@ -28,6 +28,7 @@ dependencies = [
 ]
 
 [dependency-groups]
+mcp = ["mcp>=1.26,<2"]
 dev = [
     "prek>=0.4.4",
     "ruff>=0.15.18",
@@ -39,6 +40,7 @@ dev = [
     "types-tqdm>=4.70.0.20261106",
     "watchfiles>=1.1",
     "pytest-xdist>=3.9.0",
+    { include-group = "mcp" },
 ]
 ingest=[
 	"babel>=2.17",
