@@ -101,6 +101,7 @@ services:
       POSTGRES_PORT: "5432"
       THEATERDB_DATABASE_URL: ""
       DATABASE_URL: ""
+      AI_BASE_URL: ${AI_WORKER_BASE_URL:-${AI_BASE_URL:-}}
     volumes:
       - crawl-data:/app/data/crawls
 

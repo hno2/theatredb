@@ -37,6 +37,38 @@ be appended, for example `--server.port=8502`. With production or unset mode,
 the launcher runs Streamlit normally. Environment variables override `.env`.
 Docker and production keep their existing launch commands.
 
+## Easy Edit
+
+Administrators can use **Datenabgleich & Duplikate → Easy Edit** to extract
+production proposals from pasted text. Set `AI_BASE_URL=http://127.0.0.1:8888/v1`,
+`AI_API_KEY` to the server's configured key, and `AI_MODEL` to its model ID in
+the crawl worker's environment (or ignored `.env`). Start the worker with
+`uv run python -m backend.crawling.worker`; Docker Compose runs `crawl-worker`.
+The endpoint is reached from the worker, so `127.0.0.1` inside Docker refers to
+that container, not the host. For a model on the Mac host, set
+`AI_WORKER_BASE_URL=http://host.docker.internal:8888/v1` when starting Compose;
+otherwise the worker uses `AI_BASE_URL`. Restart the worker after changing its
+environment. To disable thinking with Unsloth Studio, set
+`AI_DISABLE_THINKING=1`; this sends the Unsloth-specific `enable_thinking: false`
+on all AI requests. Leave it unset for providers that do not support it.
+Easy Edit waits up to 15 minutes for a response. Do not commit credentials.
+Easy Edit requires an AI provider that supports `response_format: json_schema`;
+it validates the response again locally.
+
+The configured service receives the pasted text; it and the resulting
+proposals are retained in review records. The background task and its result
+survive leaving the page; failures can be retried there. Check the editable extraction, then
+choose the producing theatre and review each production comparison before
+approval. Names are suggestions, not proof of identity. The source is recorded
+as pasted text rather than an invented URL. Up to 30,000 characters and 20
+productions are accepted per submission. Descriptions contain only the page's
+production description, not reviews or date, location, contact, or people
+details. Press quotations are not extracted. New proposals contain an
+ORIF-shaped `production` and separate `evidence` for the theatre, venue, and
+events without a source-provided UTC offset. They are incomplete review drafts,
+not valid ORIF exchange documents; missing identifiers and URLs are not invented.
+Existing proposals remain reviewable.
+
 ## Database
 
 ```bash

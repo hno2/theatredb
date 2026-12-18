@@ -12,6 +12,7 @@ from backend.user_management import DATABASE_URL
 
 TASK_NAME = "theaterdb.crawl"
 REVIEW_TASK_NAME = "theaterdb.review_keep_both"
+EASY_EDIT_TASK_NAME = "theaterdb.easy_edit"
 
 
 @lru_cache(maxsize=1)
@@ -64,6 +65,15 @@ def enqueue_review(session: Session, case_id: str, revision: str, actor_id: str)
                 "Queue-Schema veraltet: Procrastinate-3.12-Migrationen ausführen und Worker neu starten."
             ) from exc
         raise
+
+
+def enqueue_easy_edit(session: Session, case_id: str) -> int:
+    """Queue extraction in the same transaction as its saved input and status."""
+    return (
+        app()
+        .configure_task(EASY_EDIT_TASK_NAME, connection=_connection(session), queueing_lock=f"easy-edit:{case_id}")
+        .defer(case_id=case_id)
+    )
 
 
 def cancel(session: Session, job_id: int) -> None:

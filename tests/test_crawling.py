@@ -21,7 +21,7 @@ from sqlalchemy import Engine, event
 from sqlmodel import Session, SQLModel, create_engine, select
 from streamlit.testing.v1 import AppTest
 
-from backend import user_management
+from backend import easy_edit, easy_edit_jobs, user_management
 from backend.crawling import http, queue, runner, service
 from backend.crawling.config import DEFINITION
 from backend.crawling.schema import ensure_queue_schema
@@ -751,6 +751,55 @@ def test_postgres_keep_both_queue_and_worker(postgres, monkeypatch) -> None:
         assert created is not None and created.status == "approved"
         assert created.target_id not in {left_id, right_id}
         assert len(session.exec(select(Person)).all()) == 3
+
+
+def test_postgres_easy_edit_queue_and_worker(postgres, monkeypatch) -> None:
+    db, app = postgres
+    from backend.crawling.worker import easy_edit as worker_task  # ruff: ignore[import-outside-top-level]
+
+    app.task(name=queue.EASY_EDIT_TASK_NAME)(worker_task.func)
+    original = queue.enqueue_easy_edit
+
+    def fail_after_enqueue(session: Session, case_id: str) -> int:
+        original(session, case_id)
+        raise ValueError("rollback queue transaction")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "enqueue_easy_edit", fail_after_enqueue)
+        with pytest.raises(ValueError, match="rollback queue"):
+            easy_edit_jobs.start("Source", actor_id="editor")
+    assert easy_edit_jobs.jobs(actor_id="editor") == []
+    with db.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM procrastinate_jobs").scalar_one() == 0
+
+    proposal = {
+        "title": "Play",
+        "theatre": None,
+        "description": None,
+        "premiere": None,
+        "performance_dates": [],
+        "venue": None,
+        "critics": [],
+        "text_title": None,
+        "authors": [],
+        "memberships": [],
+    }
+    monkeypatch.setattr(easy_edit, "extract", lambda text: [proposal])
+    case_id = easy_edit_jobs.start("Source", actor_id="editor")
+
+    async def run() -> None:
+        async with app.open_async():
+            await app.run_worker_async(wait=False, install_signal_handlers=False)
+
+    asyncio.run(run())
+    job = easy_edit_jobs.jobs(actor_id="editor")[0]
+    assert job["status"] == "extracted"
+    assert job["context"]["pasted_evidence"] == "Source"
+    ids = easy_edit_jobs.save_proposals(case_id, job["context"]["proposals"], actor_id="editor")
+    with Session(db) as session:
+        case = session.get(ReconciliationCase, ids[0])
+        assert case is not None and case.operation == easy_edit.EASY_EDIT
+        assert not session.exec(select(Production)).all()
 
 
 def test_postgres_concurrent_start_has_exactly_one_job(postgres) -> None:

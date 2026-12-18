@@ -12,6 +12,7 @@ from procrastinate.exceptions import ProcrastinateException
 from sqlalchemy.exc import SQLAlchemyError
 from streamlit.typing import DataEditorState
 
+from backend import easy_edit_jobs
 from backend.ai import AIError, rerank_merge_candidates
 from backend.ai import enabled as ai_enabled
 from backend.config import ENTITY_LABELS as KINDS
@@ -26,6 +27,8 @@ from backend.config import ROLE_LABELS as ROLES
 from backend.config import SCRAPE_FRESHNESS as FRESHNESS
 from backend.config import SCRAPE_SCOPES as SCOPES
 from backend.data_quality import public_summary, season_label
+from backend.easy_edit import EASY_EDIT, MAX_INPUT, proposal_theatre, suggested_theatre
+from backend.easy_edit import prepare_review as prepare_easy_edit_review
 from backend.entity_management import entities_by_ids, entity_page
 from backend.import_status import FIELDS, scrape_overview, theatre_status
 from backend.models import Organization
@@ -56,6 +59,7 @@ from backend.reconciliation import (
 )
 from backend.reconciliation_jobs import enqueue_keep_both
 from backend.texts import TEXT_METADATA_FIELDS
+from backend.user_management import get_session
 from frontend.management.mentions import render as render_mentions
 from frontend.management.merge import FIELD_LABELS, format_organization_names
 from frontend.management.merge import format_value as _format
@@ -106,6 +110,130 @@ def _unique(labels: dict) -> dict:
 
 def _actor() -> str:
     return _actor_id() or "reconciliation-ui"
+
+
+def _easy_edit_tab() -> None:
+    st.write("Text einfügen und KI-Vorschläge erstellen. Erst nach Prüfung werden Daten übernommen.")
+    st.caption("Der Worker sendet den Text an den konfigurierten KI-Dienst; er wird dauerhaft gespeichert.")
+    with st.form("easy_edit_form"):
+        text = st.text_area("Vorlage", height=240, max_chars=MAX_INPUT, key="easy_edit_text")
+        submitted = st.form_submit_button("Vorschläge erzeugen", key="easy_edit_extract")
+    if submitted:
+        try:
+            job_id = easy_edit_jobs.start(text or "", actor_id=_actor())
+        except (ValueError, TypeError, SQLAlchemyError, ProcrastinateException) as exc:
+            st.error(f"Auswertung konnte nicht gestartet werden: {exc}")
+        else:
+            st.session_state["easy_edit_job"] = str(job_id)
+            st.success("Auswertung vorgemerkt. Sie läuft im Hintergrund.")
+    _easy_edit_jobs()
+
+
+def _easy_edit_jobs() -> None:  # ruff: ignore[complex-structure]
+    jobs = easy_edit_jobs.jobs(actor_id=_actor())
+    if not jobs:
+        return
+    labels = {
+        "queued": "Wartet auf den Worker oder wird ausgewertet",
+        "extracted": "Vorschläge prüfen",
+        "failed": "Fehlgeschlagen",
+        "approved": "Zur Prüfung gespeichert",
+    }
+    by_id = {job["id"]: job for job in jobs}
+    selected = st.selectbox(
+        "Meine Auswertungen",
+        list(by_id),
+        format_func=lambda key: (
+            f"{by_id[key]['created_at'][:19].replace('T', ' ')} · "
+            f"{labels.get(by_id[key]['status'], by_id[key]['status'])} · {key[:8]}"
+        ),
+        key="easy_edit_job",
+    )
+    job = by_id[selected]
+    with st.expander("Eingefügter Ausgangstext"):
+        st.text(job["context"]["pasted_evidence"])
+    if job["status"] == "queued":
+        _easy_edit_progress(selected)
+    elif job["status"] == "failed":
+        st.error(f"Auswertung fehlgeschlagen: {job['context'].get('error', 'Unbekannter Fehler')}")
+        if st.button("Auswertung erneut starten", key=f"easy_retry_{selected}"):
+            try:
+                easy_edit_jobs.retry(UUID(selected), actor_id=_actor())
+            except (ValueError, TypeError, SQLAlchemyError, ProcrastinateException) as exc:
+                st.error(f"Auswertung konnte nicht gestartet werden: {exc}")
+            else:
+                st.rerun()
+    elif job["status"] == "extracted":
+        edited = st.text_area(
+            "Vorschläge (JSON, vor dem Einreichen korrigierbar)",
+            value=json.dumps(job["context"]["proposals"], ensure_ascii=False, indent=2),
+            height=300,
+            key=f"easy_edit_json_{selected}",
+        )
+        if st.button("Vorschläge zur Prüfung speichern", key=f"easy_edit_queue_{selected}"):
+            try:
+                proposals = json.loads(edited)
+                if not isinstance(proposals, list):
+                    raise TypeError("Eine Liste von Produktionen ist erforderlich.")
+                easy_edit_jobs.save_proposals(UUID(selected), proposals, actor_id=_actor())
+            except (ValueError, KeyError, TypeError, SQLAlchemyError) as exc:
+                st.error(f"Vorschläge konnten nicht gespeichert werden: {exc}")
+            else:
+                st.rerun()
+    elif job["status"] == "approved":
+        st.success(f"{len(job['context']['case_ids'])} Vorschläge gespeichert. Weiter unter Produktionen prüfen.")
+
+
+@st.fragment(run_every="5s")
+def _easy_edit_progress(case_id: str) -> None:
+    job = next((job for job in easy_edit_jobs.jobs(actor_id=_actor()) if job["id"] == case_id), None)
+    if job is None or job["status"] != "queued":
+        st.rerun()
+    st.info("Wartet auf den Hintergrund-Worker oder wird ausgewertet. Status wird automatisch aktualisiert.")
+
+
+def _easy_edit_case(case: dict) -> None:
+    proposal = case["context"]["proposal"]
+    with st.expander("Eingefügter Ausgangstext"):
+        st.text(case["context"]["pasted_evidence"])
+    edited = st.text_area(
+        "Vorschlag (JSON)",
+        value=json.dumps(proposal, ensure_ascii=False, indent=2),
+        height=300,
+        key=f"easy_review_json_{case['id']}",
+    )
+    query = st.text_input(
+        "Theater suchen", value=proposal_theatre(proposal) or "", key=f"easy_theatre_query_{case['id']}"
+    )
+    theatres, _ = entity_page(Organization, query, limit=50, offset=0)
+    options = {org.id: theatre_label(org.name, org.address_locality) for org in theatres}
+    with get_session() as session:
+        suggested = suggested_theatre(session, proposal_theatre(proposal))
+    selected = st.selectbox(
+        "Produzierendes Theater",
+        list(options),
+        index=list(options).index(suggested) if suggested in options else None,
+        format_func=options.__getitem__,
+        placeholder="Theater auswählen",
+        key=f"easy_theatre_{case['id']}",
+    )
+    if st.button("Weiter zum Produktionsvergleich", disabled=selected is None, key=f"easy_next_{case['id']}"):
+        try:  # ruff: ignore[too-many-statements-in-try-clause]
+            edited_proposal = json.loads(edited)
+            if not isinstance(edited_proposal, dict):
+                raise TypeError("Ein Produktionsobjekt ist erforderlich.")
+            if selected is None:
+                raise ValueError("Bitte ein Theater auswählen.")
+            with get_session() as session:
+                prepare_easy_edit_review(session, UUID(case["id"]), edited_proposal, selected, actor_id=_actor())
+                session.commit()
+        except (ValueError, KeyError, TypeError, SQLAlchemyError) as exc:
+            st.error(f"Vorschlag konnte nicht vorbereitet werden: {exc}")
+        else:
+            st.rerun()
+    if st.button("Vorschlag ablehnen", key=f"easy_reject_{case['id']}"):
+        decide_case(case["id"], status="rejected", actor_id=_actor(), note="Easy Edit abgelehnt")
+        st.rerun()
 
 
 def _import_tab() -> None:
@@ -546,6 +674,9 @@ def _venue_conflict_case(case_id: str, review: dict) -> None:
 
 def _render_conflict_case(case_id: str) -> None:
     suggested = production_review(case_id)
+    if suggested.get("pasted_evidence"):
+        with st.expander("Eingefügter Ausgangstext"):
+            st.text(suggested["pasted_evidence"])
     if suggested.get("venue_only"):
         _venue_conflict_case(case_id, suggested)
         return
@@ -1540,6 +1671,8 @@ def render_review_queue(kind: str | None = None) -> None:  # ruff: ignore[comple
     if status == "pending":
         if case["operation"] == OPERATION:
             _conflict_case(case_id)
+        elif case["operation"] == EASY_EDIT:
+            _easy_edit_case(case)
         else:
             with st.spinner("Vergleich wird geladen …"):
                 _pending_case(case)
@@ -1587,6 +1720,7 @@ def _render_tabs() -> None:
         _review_progress(processing)
     kinds = ["production", "person", "text", "organization", "award"]
     other_tabs = {
+        "Easy Edit": _easy_edit_tab,
         MAPPING_TAB: render_theatertexte_mapping,
         IMPORT_TAB: _import_tab,
         "Duplikate suchen / melden": _duplicates_tab,

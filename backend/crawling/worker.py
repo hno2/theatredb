@@ -5,9 +5,10 @@ import asyncio
 import logging
 import uuid
 
-from backend.crawling.queue import REVIEW_TASK_NAME, TASK_NAME, worker_app
+from backend.crawling.queue import EASY_EDIT_TASK_NAME, REVIEW_TASK_NAME, TASK_NAME, worker_app
 from backend.crawling.runner import execute
 from backend.crawling.service import schedule_daily_karlsruhe
+from backend.easy_edit_jobs import execute_extraction
 from backend.reconciliation_jobs import execute_keep_both
 from backend.user_management import init_db
 
@@ -29,6 +30,12 @@ async def daily_karlsruhe(timestamp: int) -> None:
 async def review_keep_both(case_id: str, revision: str, actor_id: str) -> None:
     """Apply a queued reconciliation decision without blocking the crawler."""
     await asyncio.to_thread(execute_keep_both, case_id, revision, actor_id)
+
+
+@worker_app().task(name=EASY_EDIT_TASK_NAME)
+async def easy_edit(case_id: str) -> None:
+    """Run local AI extraction without blocking the worker's event loop."""
+    await asyncio.to_thread(execute_extraction, case_id)
 
 
 async def _worker() -> None:

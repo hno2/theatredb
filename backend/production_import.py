@@ -280,7 +280,7 @@ def prepare_record(record: dict) -> dict:
             "performance_venues": record.get("performance_venues", {}),
             "duration": record.get("duration"),
             "suggested_min_age": record.get("suggested_min_age"),
-            "url": record["url"],
+            "url": record.get("url"),
             "tags": record.get("tags", []),
             "critics": record.get("critics", []),
         },
@@ -296,7 +296,7 @@ def prepare_record(record: dict) -> dict:
         "translators": list(dict.fromkeys(c["name"] for c in credits if c["role"] == "translator")),
         "schedule": record.get("schedule"),
         "season_entries": record.get("season_entries", []),
-        "record_key": canonical_url(record["url"]),
+        "record_key": canonical_url(record["url"]) if record.get("url") else None,
     }
 
 
@@ -566,6 +566,16 @@ def _item_texts(item: dict) -> list[dict]:
 
 def _text_row(session: Session, production: Production | None, item: dict) -> dict:
     staged_texts = _item_texts(item)
+    if item.get("pasted_evidence") and not staged_texts:
+        existing = "; ".join(text.title for text in _production_texts(session, production)) or None
+        return {
+            "field": "text",
+            "label": "Werk / Autor:in",
+            "existing": existing,
+            "incoming": None,
+            "result": existing,
+            "status": "kept",
+        }
     incoming_authors: list[str] = []
     if len(staged_texts) > 1:
         incoming = "; ".join(
@@ -1155,7 +1165,9 @@ def apply_production(
         changed |= person_changed
         changed |= apply_credit(writes, production, person.id, credit["role"], credit["character"])
         session.flush()
-    if not text_conflict or choices.get("text") == "incoming":
+    if (not item.get("pasted_evidence") or _item_texts(item)) and (
+        not text_conflict or choices.get("text") == "incoming"
+    ):
         changed |= _apply_text(session, production, item, replace=text_conflict)
         _flag_text_people(session, item.get("text"))
     changed |= _apply_programme(writes, production, item, source_id, captured_at, actor_id)
@@ -1166,7 +1178,7 @@ def apply_production(
             kind=EntityType.PRODUCTION,
             entity_id=production.id,
             record_key=item["record_key"],
-            external_url=item["record_key"],
+            external_url=item.get("external_url", item["record_key"]),
             payload={
                 "incoming": item["incoming"],
                 "credits": item["credits"],
@@ -1179,6 +1191,7 @@ def apply_production(
                 **({"texts": item["texts"]} if item.get("texts") else {}),
                 "schedule": item.get("schedule"),
                 "season_entries": item.get("season_entries", []),
+                **({"pasted_evidence": item["pasted_evidence"]} if item.get("pasted_evidence") else {}),
             },
             captured_at=captured_at,
         ),
@@ -1557,6 +1570,11 @@ def _item(case: ReconciliationCase) -> dict:
         "texts": list(case.context.get("texts") or []),
         "translators": list(dict.fromkeys(normalize_person_name(name) for name in case.context.get("translators", []))),
         "record_key": case.record_key,
+        **(
+            {"external_url": case.context.get("external_url"), "pasted_evidence": case.context["pasted_evidence"]}
+            if case.context.get("pasted_evidence")
+            else {}
+        ),
         "schedule": case.context.get("schedule"),
         "season_entries": case.context.get("season_entries", []),
     }
@@ -1608,7 +1626,10 @@ def _review(
     )
     target = None
     if not create:
-        wanted = target_id or case.context.get("suggested_target_id") or (candidates[0]["id"] if candidates else None)
+        default = candidates[0] if candidates else None
+        if case.context.get("manual_proposal") and default and float(default["similarity"]) < TITLE_THRESHOLD:
+            default = None
+        wanted = target_id or case.context.get("suggested_target_id") or (str(default["id"]) if default else None)
         if wanted:
             target = session.get(Production, resolve_id(session, EntityType.PRODUCTION, wanted))
             if target is not None and target.organization_id != organization_id:
@@ -1641,6 +1662,7 @@ def _review(
         "organization_id": str(organization_id),
         "source": {"name": source.name if source else "?", "url": case.context.get("external_url")},
         "captured_at": case.captured_at.date().isoformat() if case.captured_at else None,
+        **({"pasted_evidence": case.context["pasted_evidence"]} if case.context.get("pasted_evidence") else {}),
         "incoming_label": production_label(case.incoming, theatre),
         "candidates": candidates,
         "target": (

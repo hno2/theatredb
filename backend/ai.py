@@ -55,16 +55,18 @@ def _finite_number(value: str) -> float:
     return number
 
 
-def _completion_body(request: Request) -> bytes:
+def _completion_body(request: Request, timeout: float) -> bytes:
     # URL scheme validated by complete_json.
-    with urlopen(request, timeout=TIMEOUT) as response:  # ruff: ignore[suspicious-url-open-usage]
+    with urlopen(request, timeout=timeout) as response:  # ruff: ignore[suspicious-url-open-usage]
         body = response.read(MAX_RESPONSE_BYTES + 1)
     if len(body) > MAX_RESPONSE_BYTES:
         raise AIError("AI response exceeds size limit")
     return body
 
 
-def complete_json(prompt: str, schema: dict) -> dict:
+def complete_json(  # ruff: ignore[complex-structure]
+    prompt: str, schema: dict, *, timeout: float = TIMEOUT, structured: bool = False
+) -> dict:
     """Validate completions with JSON Schema 2020-12; schema references stay offline."""
     if not enabled():
         raise AIDisabledError("AI disabled: set AI_BASE_URL, AI_API_KEY and AI_MODEL")
@@ -78,15 +80,20 @@ def complete_json(prompt: str, schema: dict) -> dict:
     if parts.scheme not in {"http", "https"} or not parts.netloc or parts.query or parts.fragment or parts.username:
         raise AIError("AI_BASE_URL must be an HTTP(S) API base URL without credentials or query")
     url = base if base.endswith("/chat/completions") else base + "/chat/completions"
+    response_format = {"type": "json_object"}
+    if structured:
+        response_format = {"type": "json_schema", "json_schema": {"name": "proposal", "strict": True, "schema": schema}}
     payload = {
         "model": os.environ["AI_MODEL"].strip(),
         "messages": [
             {"role": "system", "content": "Return only a JSON object matching this schema: " + json.dumps(schema)},
             {"role": "user", "content": prompt},
         ],
-        "response_format": {"type": "json_object"},
+        "response_format": response_format,
         "temperature": 0,
     }
+    if os.environ.get("AI_DISABLE_THINKING") == "1":
+        payload["enable_thinking"] = False
     request = Request(  # ruff: ignore[suspicious-url-open-usage] - Scheme validated above.
         url,
         data=json.dumps(payload).encode(),
@@ -97,7 +104,9 @@ def complete_json(prompt: str, schema: dict) -> dict:
         method="POST",
     )
     try:
-        envelope = json.loads(_completion_body(request), parse_constant=_finite_number, parse_float=_finite_number)
+        envelope = json.loads(
+            _completion_body(request, timeout), parse_constant=_finite_number, parse_float=_finite_number
+        )
         content = envelope["choices"][0]["message"]["content"]
         result = json.loads(content, parse_constant=_finite_number, parse_float=_finite_number)
     except HTTPError as exc:

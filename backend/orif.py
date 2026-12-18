@@ -329,12 +329,13 @@ def _staged_texts(works: list, languages: list[str]) -> list[dict]:
     return result
 
 
-def _staged_production(production: dict, organization_name: str | None = None) -> dict:
+def staged_production(production: dict, organization_name: str | None = None, *, require_url: bool = True) -> dict:
+    """Convert one ORIF production; incomplete review drafts may omit an event URL."""
     events = [event for event in production.get("events") or [] if isinstance(event, dict)]
     active = [event for event in events if event.get("eventStatus") not in INACTIVE_EVENT_STATUSES]
     premiere = next((event for event in active if "Premiere" in (event.get("eventType") or [])), None)
     url = next((event["url"] for event in ([premiere] if premiere else []) + events if event.get("url")), None)
-    if not url:
+    if require_url and not url:
         raise ValueError(f"ORIF production {production.get('identifier')!r} needs an event url as its source link")
     # shortcut: Organization agents (ensembles, bands) are skipped; staged credits are people only.
     people = [
@@ -406,6 +407,6 @@ def as_staged(data: object) -> object:
         raise ValueError(f"Unsupported ORIF version {data.get('version')!r}; expected {ORIF_VERSION!r}")
     try:
         organization_name = _plain((data.get("organization") or {}).get("name"))
-        return [_staged_production(production, organization_name) for production in data["productions"]]
+        return [staged_production(production, organization_name) for production in data["productions"]]
     except (AttributeError, KeyError, TypeError) as error:
         raise ValueError(f"Invalid ORIF document: {error!r}") from error

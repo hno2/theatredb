@@ -40,7 +40,7 @@ def no_network(monkeypatch):
 
     monkeypatch.setattr(wikidata, "urlopen", forbidden)
     monkeypatch.setattr(ai, "urlopen", forbidden)
-    for key in ("AI_BASE_URL", "AI_API_KEY", "AI_MODEL"):
+    for key in ("AI_BASE_URL", "AI_API_KEY", "AI_MODEL", "AI_DISABLE_THINKING"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -298,6 +298,17 @@ def test_ai_transport_schema_validation_and_bounded_timeout(monkeypatch):
     assert ai.complete_json("choose", schema) == {"ids": ["Q1"]}
     assert calls[0][0].full_url == "https://example.invalid/v1/chat/completions"
     assert calls[0][1] == ai.TIMEOUT
+    original = json.loads(calls[0][0].data)
+    assert "enable_thinking" not in original
+    assert original["response_format"] == {"type": "json_object"}
+    monkeypatch.setenv("AI_DISABLE_THINKING", "1")
+    assert ai.complete_json("choose", schema, structured=True) == {"ids": ["Q1"]}
+    structured = json.loads(calls[1][0].data)
+    assert structured["enable_thinking"] is False
+    assert structured["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "proposal", "strict": True, "schema": schema},
+    }
     monkeypatch.setattr(ai, "urlopen", lambda *args, **kwargs: completion({"ids": [42]}))
     with pytest.raises(ai.AIError, match="schema mismatch"):
         ai.complete_json("choose", schema)

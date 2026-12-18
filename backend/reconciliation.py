@@ -1307,6 +1307,7 @@ def list_mergeable_cases(
             ReconciliationCase.status == status,
             ReconciliationCase.entity_type == _kind(kind),
             ReconciliationCase.operation != MENTION_OPERATION,
+            ReconciliationCase.operation != "easy_edit",
         )
         if query.strip():
             try:
@@ -3469,6 +3470,8 @@ def _selected_changes(entity: Entity, options: dict, selected: list[str]) -> dic
 def _require_general_case(case: ReconciliationCase) -> None:
     if case.operation == MENTION_OPERATION:
         raise ValueError("Use the description mention inbox to resolve this case")
+    if case.operation in {"easy_edit", "easy_edit_extraction"}:
+        raise ValueError("Use Easy Edit to review this case")
     if case.operation == "ambiguous_credits":
         raise ValueError("Split this legacy case into individual person credits first")
 
