@@ -11,6 +11,7 @@ import logging
 import re
 import sys
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import ClassVar
 from urllib.parse import urljoin, urlsplit
@@ -379,10 +380,57 @@ class _Fetcher(Fetcher):
             raise
 
 
+async def _download_incremental(
+    stubs: list[dict],
+    process: Callable[[dict], Awaitable[dict]],
+    *,
+    directory: Path,
+    dataset: str,
+    concurrency: int,
+) -> list[dict]:
+    model = StagedOrganization if dataset == "organizations" else StagedCritique
+    adapter = TypeAdapter(list[StagedOrganization]) if dataset == "organizations" else TypeAdapter(list[StagedCritique])
+    previous: dict[str, dict] = {}
+    for path in await asyncio.to_thread(lambda: sorted(directory.glob(f"*_{dataset}.json"))):
+        for record in adapter.validate_json(path.read_text(encoding="utf-8")):
+            previous[record.external_id] = record.model_dump(mode="json")
+    cache = directory / ".cache" / dataset
+    errors: list[Exception] = []
+
+    async def resume(stub: dict) -> dict | None:
+        identity = stub["external_id"]
+        path = cache / f"{hashlib.sha256(identity.encode()).hexdigest()}.json"
+        if path.exists():
+            record = model.model_validate_json(path.read_text(encoding="utf-8"))
+            if record.external_id != identity:
+                raise ValueError(f"Cached {dataset} identity mismatch: {path}")
+            return record.model_dump(mode="json")
+        if identity in previous:
+            result = previous[identity]
+        else:
+            try:
+                result = await process(stub)
+            except (TimeoutError, aiohttp.ClientError) as error:
+                LOG.error("Failed %s %s: %r", dataset, identity, error)
+                errors.append(error)
+                return None
+        write_json(path, result)
+        return result
+
+    with tqdm(total=len(stubs), desc=dataset, unit="record") as progress:
+        results = await parallel(stubs, resume, concurrency, progress=progress)
+    if errors:
+        raise aiohttp.ClientError(
+            f"{len(errors)} {dataset} downloads failed; successful records cached. Rerun to retry missing records."
+        ) from errors[0]
+    return [record for record in results if record is not None]
+
+
 async def _download_organizations(
     session: aiohttp.ClientSession,
     fetcher: _Fetcher,
     *,
+    directory: Path,
     limit: int | None,
     concurrency: int,
 ) -> list[dict]:
@@ -394,14 +442,16 @@ async def _download_organizations(
         html = await fetcher.fetch_optional(session, stub["source_url"])
         return parse_organization_detail(html, stub).model_dump(mode="json")
 
-    with tqdm(total=len(stubs), desc="organizations", unit="org") as progress:
-        return await parallel(stubs, process, concurrency, progress=progress)
+    return await _download_incremental(
+        stubs, process, directory=directory, dataset="organizations", concurrency=concurrency
+    )
 
 
 async def _download_critiques(
     session: aiohttp.ClientSession,
     fetcher: _Fetcher,
     *,
+    directory: Path,
     limit: int | None,
     concurrency: int,
 ) -> list[dict]:
@@ -438,8 +488,9 @@ async def _download_critiques(
         html = await fetcher.fetch(session, stub["url"])
         return parse_critique_detail(html, stub).model_dump(mode="json")
 
-    with tqdm(total=len(stubs), desc="critiques", unit="critique") as progress:
-        return await parallel(stubs, process, concurrency, progress=progress)
+    return await _download_incremental(
+        stubs, process, directory=directory, dataset="critiques", concurrency=concurrency
+    )
 
 
 async def download(
@@ -449,28 +500,32 @@ async def download(
     limit: int | None = None,
     concurrency: int = 4,
 ) -> dict[str, Path]:
-    """Download selected theaterkompass.de datasets and save validated staged JSON snapshots."""
+    """Download missing details, caching successes before publishing validated JSON snapshots."""
     selected = list(dict.fromkeys(DATASETS if datasets is None else datasets))
     if not selected or any(name not in DATASETS for name in selected):
         raise ValueError(f"Expected datasets from {DATASETS}")
     if (limit is not None and limit < 1) or concurrency < 1:
         raise ValueError("Limit and concurrency must be positive")
 
-    stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%d_%H%M%S")
+    stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%d_%H%M%S_%f")
     fetcher = _Fetcher()
     outputs: dict[str, Path] = {}
     async with aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=60),
+        timeout=aiohttp.ClientTimeout(total=180, connect=15, sock_read=120),
         connector=aiohttp.TCPConnector(limit=concurrency),
         headers={"User-Agent": "TheatreDB-Theaterkompass/1.0"},
     ) as session:
         if "organizations" in selected:
-            records = await _download_organizations(session, fetcher, limit=limit, concurrency=concurrency)
+            records = await _download_organizations(
+                session, fetcher, directory=directory, limit=limit, concurrency=concurrency
+            )
             path = directory / f"{stamp}_organizations.json"
             write_json(path, records)
             outputs["organizations"] = path
         if "critiques" in selected:
-            records = await _download_critiques(session, fetcher, limit=limit, concurrency=concurrency)
+            records = await _download_critiques(
+                session, fetcher, directory=directory, limit=limit, concurrency=concurrency
+            )
             path = directory / f"{stamp}_critiques.json"
             write_json(path, records)
             outputs["critiques"] = path

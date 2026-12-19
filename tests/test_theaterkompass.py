@@ -174,6 +174,89 @@ def test_download_orgs_and_critiques_stops_on_repeated_page_and_404(tmp_path, mo
     assert critiques[0]["body"] == "Volltext der Kritik."
 
 
+@pytest.mark.parametrize("dataset", ["organizations", "critiques"])
+@pytest.mark.parametrize("failure", ["timeout", "504"])
+def test_download_resumes_successes_and_continues_after_slow_page(tmp_path, monkeypatch, dataset, failure):
+    requested = []
+    failing = True
+
+    def fake_fetch(_session, url):
+        if url == theaterkompass.ORG_FEED_URL:
+            return json.dumps([{"uid": identity, "name": f"Haus {identity}"} for identity in (1, 2, 3)])
+        if url == theaterkompass.CRITIQUES_LIST_URL:
+            return _critique_list_html(
+                [(f"/beitraege/kritik-{identity}", f"Kritik {identity}", None, None) for identity in (1, 2, 3)]
+            )
+        if url == f"{theaterkompass.CRITIQUES_LIST_URL}/2":
+            raise aiohttp.ClientResponseError(None, (), status=404)  # type: ignore[arg-type]
+        identity = url[-1]
+        requested.append(identity)
+        if identity == "2" and failing:
+            if failure == "timeout":
+                raise TimeoutError("slow page")
+            raise aiohttp.ClientResponseError(None, (), status=504)  # type: ignore[arg-type]
+        return "<article><p>Kritiktext.</p></article>" if dataset == "critiques" else _org_detail_html()
+
+    monkeypatch.setattr(theaterkompass._Fetcher, "fetch", AsyncMock(side_effect=fake_fetch))
+    with pytest.raises(aiohttp.ClientError, match=f"1 {dataset} downloads failed"):
+        asyncio.run(theaterkompass.download(tmp_path, datasets=[dataset], concurrency=1))
+    assert requested == ["1", "2", "3"]
+    assert not list(tmp_path.glob(f"*_{dataset}.json"))
+
+    failing = False
+    outputs = asyncio.run(theaterkompass.download(tmp_path, datasets=[dataset], concurrency=1))
+    assert requested == ["1", "2", "3", "2"]
+    records = json.loads(outputs[dataset].read_text())
+    assert [record["external_id"] for record in records] == ["1", "2", "3"]
+    asyncio.run(theaterkompass.download(tmp_path, datasets=[dataset], limit=1, concurrency=1))
+    asyncio.run(theaterkompass.download(tmp_path, datasets=[dataset], concurrency=1))
+    assert requested == ["1", "2", "3", "2"]
+
+
+def test_download_reuses_organizations_from_older_snapshots(tmp_path, monkeypatch):
+    records = [
+        theaterkompass.parse_organization_detail(None, stub).model_dump(mode="json")
+        for stub in theaterkompass.parse_organization_feed(
+            json.dumps([{"uid": identity, "name": f"Haus {identity}"} for identity in (1, 2)])
+        )
+    ]
+    (tmp_path / "20260101_organizations.json").write_text(json.dumps(records))
+    (tmp_path / "20260102_organizations.json").write_text(json.dumps(records[:1]))
+
+    def fake_fetch(_session, url):
+        if url == theaterkompass.ORG_FEED_URL:
+            return json.dumps([{"uid": identity, "name": f"Haus {identity}"} for identity in (1, 2, 3)])
+        assert url.endswith("/organisation/3")
+        return _org_detail_html()
+
+    fetch = AsyncMock(side_effect=fake_fetch)
+    monkeypatch.setattr(theaterkompass._Fetcher, "fetch", fetch)
+    outputs = asyncio.run(theaterkompass.download(tmp_path, datasets=["organizations"]))
+    assert fetch.await_count == 2
+    assert len(json.loads(outputs["organizations"].read_text())) == 3
+
+
+def test_download_keeps_completed_details_on_cancellation(tmp_path, monkeypatch):
+    requested = []
+    interrupted = True
+
+    def fake_fetch(_session, url):
+        if url == theaterkompass.ORG_FEED_URL:
+            return json.dumps([{"uid": identity, "name": f"Haus {identity}"} for identity in (1, 2)])
+        identity = url[-1]
+        requested.append(identity)
+        if identity == "2" and interrupted:
+            raise asyncio.CancelledError
+        return _org_detail_html()
+
+    monkeypatch.setattr(theaterkompass._Fetcher, "fetch", AsyncMock(side_effect=fake_fetch))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(theaterkompass.download(tmp_path, datasets=["organizations"], concurrency=1))
+    interrupted = False
+    asyncio.run(theaterkompass.download(tmp_path, datasets=["organizations"], concurrency=1))
+    assert requested == ["1", "2", "2"]
+
+
 def test_ingest_organizations_creates_fills_blanks_and_queues_conflicts_and_ambiguities():
     engine = create_engine("sqlite://")
     SQLModel.metadata.create_all(engine)

@@ -32,6 +32,17 @@ there are no bundled downloaders for those publishers.
 
 ## Common workflows
 
+### Theaterkompass
+
+`theaterkompass download` is incremental within its `--directory`: existing
+organization and critique snapshots are reused, and each newly downloaded detail
+is saved atomically under `.cache/`. Feeds and overview pages are still fetched
+to discover new records; existing details are not refreshed automatically.
+Requests allow up to three minutes for slow pages, with transient-error retries.
+Exhausted detail requests are reported after processing the remaining records;
+the command fails without publishing an incomplete snapshot. Rerun the same
+command to retry missing details without downloading successful ones again.
+
 ### Theatre websites
 
 Bundled scraper configs include `karlsruhe`, `stuttgart` and
