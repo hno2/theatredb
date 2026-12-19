@@ -225,7 +225,7 @@ def _review(session: Session, root: str, query: str, snapshot: dict) -> None:  #
         try:
             apply_cleanup(session, UUID(root), decisions, digest, _actor_id())
             session.commit()
-        except Exception as exc:  # ruff: ignore[blind-except]
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
             session.rollback()
             st.error(f"Änderungen nicht gespeichert: {exc}")
         else:

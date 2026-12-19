@@ -82,14 +82,14 @@ def _titles(session: Session, text: Text) -> None:  # ruff: ignore[complex-struc
             session.commit()
             st.session_state[f"titles_epoch_{text.id}"] = st.session_state.get(f"titles_epoch_{text.id}", 0) + 1
             st.rerun()
-        except Exception as exc:  # ruff: ignore[blind-except]
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
             session.rollback()
             st.error(str(exc))
     st.caption("KI-Titelvorschläge übermitteln Textdaten an den KI-Anbieter und können Wikidata abfragen.")
     if st.button("KI-Titelvorschläge abrufen", key=f"title_suggest_{text.id}"):
         try:
             st.session_state[f"title_suggestions_{text.id}"] = suggest_titles(session, text.id, use_ai=True)
-        except Exception as exc:  # ruff: ignore[blind-except]
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
             st.error(f"Titelvorschläge fehlgeschlagen: {exc}")
     suggestions = st.session_state.get(f"title_suggestions_{text.id}", [])
     if suggestions:
@@ -112,7 +112,7 @@ def _titles(session: Session, text: Text) -> None:  # ruff: ignore[complex-struc
                 session.commit()
                 st.session_state[f"titles_epoch_{text.id}"] = st.session_state.get(f"titles_epoch_{text.id}", 0) + 1
                 st.rerun()
-            except Exception as exc:  # ruff: ignore[blind-except]
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
                 session.rollback()
                 st.error(str(exc))
 
@@ -213,7 +213,7 @@ def _link(session: Session, text: Text) -> None:
     if st.button("Wikidata suchen", key=f"wikidata_search_{text.id}", disabled=not query):
         try:
             st.session_state[f"wikidata_results_{text.id}"] = search_texts(query)
-        except Exception as exc:  # ruff: ignore[blind-except]
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
             st.error(f"Wikidata-Suche fehlgeschlagen: {exc}")
     results = st.session_state.get(f"wikidata_results_{text.id}", [])
     if results:
@@ -229,7 +229,7 @@ def _link(session: Session, text: Text) -> None:
                 session.commit()
                 st.session_state[f"wikidata_created_{text.id}"] = str(stub.id)
                 st.success(f"Werk angelegt: {stub.title}. Unten verknüpfen.")
-            except Exception as exc:  # ruff: ignore[blind-except]
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
                 session.rollback()
                 st.error(str(exc))
     created_id = st.session_state.get(f"wikidata_created_{text.id}")
@@ -246,7 +246,7 @@ def _link(session: Session, text: Text) -> None:
             add_lineage(session, source, derived, relation, notes.strip() or None)
             session.commit()
             st.rerun()
-        except Exception as exc:  # ruff: ignore[blind-except]
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
             session.rollback()
             st.error(str(exc))
 
@@ -328,7 +328,7 @@ def _credit(session: Session, text: Text, family_ids: set[UUID]) -> None:  # ruf
                 st.warning("Produktion behält ihren bisherigen Text. Zum Umhängen die Bestätigung wählen.")
             session.commit()
             st.success(f"Credit aufgelöst: {result.title} ({', '.join(result.languages) or 'Sprache unbekannt'}).")
-    except Exception as exc:  # ruff: ignore[blind-except]
+    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
         session.rollback()
         st.error(str(exc))
 
@@ -361,7 +361,7 @@ def _lineage_proposal(session: Session, text: Text) -> None:
                 st.success("Vorschlag im Text-Prüfpostfach gespeichert.")
             else:
                 st.info("Kein Vorschlag gefunden.")
-        except Exception as exc:  # ruff: ignore[blind-except]
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
             session.rollback()
             st.error(f"KI-Vorschlag fehlgeschlagen: {exc}")
 
