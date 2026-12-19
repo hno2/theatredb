@@ -55,6 +55,13 @@ def _compact(data: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in data.items() if value not in (None, "", [], {})}
 
 
+def _date_modified(entity: dict) -> str | None:
+    value = entity.get("date_modified")
+    if isinstance(value, dt.datetime):
+        return value.isoformat()
+    return value if isinstance(value, str) else None
+
+
 def _person(person: dict) -> dict:
     return _compact({"@type": "Person", "identifier": str(person.get("id") or ""), "name": person["name"]})
 
@@ -81,6 +88,7 @@ def organization_to_orif(organization: dict) -> dict:
             "identifier": str(organization["id"]),
             "name": organization["name"],
             "address": _address(organization),
+            "dateModified": _date_modified(organization),
         }
     )
 
@@ -104,6 +112,7 @@ def _work(text: dict | None) -> dict | None:
                 "name": text["title"],
                 "composer": people.get("composer"),
                 "lyricist": people.get("lyricist", []) + people.get("author", []),
+                "dateModified": _date_modified(text),
             }
         )
     return _compact(
@@ -112,6 +121,7 @@ def _work(text: dict | None) -> dict | None:
             "name": text["title"],
             "author": people.get("author"),
             "translator": people.get("translator"),
+            "dateModified": _date_modified(text),
         }
     )
 
@@ -244,6 +254,7 @@ def production_to_orif(production: dict, organization: dict | None = None) -> di
             "identifier": str(production["id"]),
             "name": production["name"],
             "description": production.get("description"),
+            "dateModified": _date_modified(production),
             "isBasedOn": works or None,
             "genre": genres,
             "productionType": next(

@@ -83,8 +83,12 @@ services:
       - "traefik.docker.network=web"
       - "traefik.http.routers.theater-api.rule=Host(`theater.simonklug.de`) && (Path(`/api`) || PathPrefix(`/api/`) || Path(`/docs`) || Path(`/redoc`) || Path(`/openapi.json`))"
       - "traefik.http.routers.theater-api.priority=100"
+      - "traefik.http.routers.theater-api.middlewares=theater-api-rate-limit"
       - "traefik.http.routers.theater-api.entrypoints=websecure"
       - "traefik.http.routers.theater-api.tls.certresolver=letsencrypt"
+      - "traefik.http.middlewares.theater-api-rate-limit.ratelimit.average=${API_RATE_LIMIT_AVERAGE:-120}"
+      - "traefik.http.middlewares.theater-api-rate-limit.ratelimit.period=1m"
+      - "traefik.http.middlewares.theater-api-rate-limit.ratelimit.burst=${API_RATE_LIMIT_BURST:-30}"
       - "traefik.http.services.theater-api.loadbalancer.server.port=8000"
 
   crawl-worker:

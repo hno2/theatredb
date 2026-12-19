@@ -65,6 +65,15 @@ validated before a run; relationship fields need a dedicated adapter. Respect
 source permissions and robots policies. Artifacts are stored under
 `data/crawls/` locally and in the `crawl-data` Docker volume.
 
+The editor is an internal, administrator-managed tool, not a public config API.
+Saving validates the definition and can enable it immediately. Starting a
+bounded crawl is not a dry run: accepted records still follow the production
+import/review rules. Generated configs are not currently supported. Any future
+self-service authoring must stage an inactive draft, validate it against the
+staged schema, show a diff and preview to an authorized reviewer, and require
+explicit approval before activation; failed validation must not change the
+active definition.
+
 ### Daily Karlsruhe refresh
 
 Save the current bundled `karlsruhe` YAML as an enabled theatre crawler for

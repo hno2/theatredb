@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, SQLModel, create_engine
 
 from backend.api import app
+from backend.entity_management import update_entity
 from backend.models import (
     EntityRedirect,
     EntitySource,
@@ -87,6 +88,7 @@ def client(api_db):
 def test_list_search_and_get_reuse_public_catalog(client, api_db, resource, query):
     first = client.get(f"/api/{resource}", params={"limit": 1})
     assert first.status_code == 200
+    assert first.headers["cache-control"] == "public, max-age=60, stale-while-revalidate=300"
     assert first.json()["total"] == 2
     assert len(first.json()["items"]) == 1
     assert first.json()["items"][0]["id"] == str(api_db[resource])
@@ -126,10 +128,13 @@ def test_details_preserve_relationships_redaction_and_merged_ids(client, api_db)
 def test_open_repertoire_exports_use_orif_documents(client, api_db):
     organization = client.get(f"/api/organizations/{api_db['organizations']}/orif")
     assert organization.headers["content-type"] == "application/ld+json"
+    assert organization.headers["cache-control"] == "public, max-age=60, stale-while-revalidate=300"
     document = organization.json()
     assert (document["version"], document["organization"]["name"]) == ("v2", "Test Theatre")
     [production] = document["productions"]
     assert (production["identifier"], production["name"]) == (str(api_db["productions"]), "Test Production")
+    assert "dateModified" not in document["organization"]
+    assert "dateModified" not in production
     assert production["creator"][0]["creator"][0]["name"] == "Test Director"
     assert production["isBasedOn"] == [{"@type": "CreativeWork", "name": "Test Play"}]
     assert [event["startDate"] for event in production["events"]] == ["2026-05-02T19:30:00+02:00"]
@@ -138,7 +143,71 @@ def test_open_repertoire_exports_use_orif_documents(client, api_db):
     other = client.get("/api/productions", params={"q": "Other"}).json()["items"][0]["id"]
     assert client.get(f"/api/productions/{other}/orif").status_code == 404
     for resource in ("organizations", "productions", "people"):
-        assert client.get(f"/api/{resource}/{uuid4()}/orif").status_code == 404
+        missing = client.get(f"/api/{resource}/{uuid4()}/orif")
+        assert missing.status_code == 404
+        assert missing.headers["cache-control"] == "no-store"
+
+
+def test_orif_exports_use_current_audit_timestamps_only(client, api_db):
+    update_entity(
+        Organization,
+        entity_id=str(api_db["organizations"]),
+        payload={"description": "Updated theatre"},
+        actor_id="test",
+    )
+    update_entity(
+        Production,
+        entity_id=str(api_db["productions"]),
+        payload={"name": "Updated Production"},
+        actor_id="test",
+    )
+    update_entity(
+        Text,
+        entity_id=str(api_db["texts"]),
+        payload={"description": "Updated work"},
+        actor_id="test",
+    )
+    document = client.get(f"/api/productions/{api_db['productions']}/orif").json()
+    production = document["productions"][0]
+    assert document["organization"]["dateModified"].endswith("+00:00")
+    assert production["dateModified"].endswith("+00:00")
+    assert production["isBasedOn"][0]["dateModified"].endswith("+00:00")
+
+
+def test_open_repertoire_bulk_feed_is_bounded_and_keyset_paginated(client):
+    first = client.get("/api/orif/organizations", params={"limit": 1})
+    assert first.status_code == 200
+    assert first.headers["content-type"] == "application/json"
+    first_page = first.json()
+    assert len(first_page["items"]) == 1
+    assert first_page["next_cursor"]
+    assert "general_verified_by" not in first_page["items"][0]["organization"]
+
+    second = client.get("/api/orif/organizations", params={"limit": 1, "after": first_page["next_cursor"]}).json()
+    assert len(second["items"]) == 1
+    assert second["next_cursor"] is None
+    assert first_page["items"][0]["organization"]["identifier"] != second["items"][0]["organization"]["identifier"]
+
+    empty = client.get(
+        "/api/orif/organizations",
+        params={"after": "ffffffff-ffff-ffff-ffff-ffffffffffff"},
+    ).json()
+    assert empty == {"items": [], "next_cursor": None}
+
+
+def test_open_repertoire_bulk_feed_exports_current_entity_changes(client, api_db):
+    update_entity(
+        Production,
+        entity_id=str(api_db["productions"]),
+        payload={"name": "Updated Production"},
+        actor_id="test",
+    )
+
+    response = client.get("/api/orif/organizations").json()
+    document = next(
+        item for item in response["items"] if item["organization"]["identifier"] == str(api_db["organizations"])
+    )
+    assert document["productions"][0]["name"] == "Updated Production"
 
 
 @pytest.mark.parametrize(
@@ -161,9 +230,17 @@ def test_unexpected_errors_are_not_reported_as_missing_entities(client, api_db, 
 def test_openapi_exposes_only_get_routes_and_parameter_bounds():
     with TestClient(app) as client:
         schema = client.get("/openapi.json").json()
-    assert len(schema["paths"]) == 11
+    assert len(schema["paths"]) == 12
     assert all(set(operations) == {"get"} for operations in schema["paths"].values())
     parameters = {parameter["name"]: parameter for parameter in schema["paths"]["/api/texts"]["get"]["parameters"]}
     assert parameters["limit"]["schema"]["minimum"] == 1
     assert parameters["limit"]["schema"]["maximum"] == 100
     assert parameters["offset"]["schema"]["minimum"] == 0
+    orif_parameters = {
+        parameter["name"]: parameter for parameter in schema["paths"]["/api/orif/organizations"]["get"]["parameters"]
+    }
+    assert orif_parameters["limit"]["schema"]["maximum"] == 25
+    assert client.get("/api/orif/organizations", params={"after": "not-a-uuid"}).status_code == 422
+    assert schema["paths"]["/api/orif/organizations"]["get"]["responses"]["429"]["description"]
+    standard = next(tag for tag in schema["tags"] if tag["name"] == "open-repertoire")
+    assert standard["externalDocs"]["url"] == "https://buehnenverein.github.io/open-repertoire/"

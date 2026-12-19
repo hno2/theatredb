@@ -3,6 +3,8 @@
 TheatreDB exports and imports the
 [Open Repertoire Interchange Format](https://buehnenverein.github.io/open-repertoire/)
 v2 from the Deutscher Bühnenverein. The mapping lives in `backend/orif.py`.
+The read-only HTTP API is documented at `/docs`; the official standard is linked
+from its OpenAPI documentation.
 
 ## Renamed fields
 
@@ -32,6 +34,28 @@ one document. `GET /api/people/{id}/orif` returns an array with one document per
 theatre. Responses use the `application/ld+json` media type. The same documents
 can be downloaded from **Technische Angaben** on theatre, production, and person
 pages.
+
+### Bulk export
+
+`GET /api/orif/organizations?limit=10&after=<uuid>` returns at most 25 complete
+organization documents, ordered by organization UUID. Follow `next_cursor` as
+the next request's `after` value; it is `null` at the end. Each item is a
+current full snapshot, not a patch. Consumers should replace the cached document
+for that organization rather than merge fields. Pagination is keyset-based, but
+pages are not one database snapshot: edits and deletions between requests can
+change later results; newly added organizations may appear on later pages.
+Deletions are not emitted as tombstones. Repeat a full scan to reconcile
+removals.
+
+All successful public API `GET` responses, including ORIF exports, have
+`Cache-Control: public, max-age=60, stale-while-revalidate=300`. Error responses
+are marked `no-store`. The production Traefik router rate-limits each client
+address to 120 requests per minute with a burst of 30; excess requests receive
+`429`. If another proxy sits in front of Traefik, configure its forwarded-client
+address strategy at Traefik using only the trusted proxy chain; otherwise
+requests may be grouped under the upstream proxy's address. Do not trust
+arbitrary `X-Forwarded-For` values. `API_RATE_LIMIT_AVERAGE` and
+`API_RATE_LIMIT_BURST` override the 120/minute and 30-request defaults.
 
 - Organization: `identifier`, `name`, and `address`. `address` is included only
   when both postal code and locality are known, because ORIF requires both.
@@ -100,7 +124,11 @@ converted to staged records before validation:
     `eventStatus` is read on import to exclude inactive dates
   - images, videos, `logo`
   - accessibility fields, `contentWarning`, `funder`, `sponsor`, `creditText`
-  - `dateModified`
+  - `dateModified` is exported for organizations, productions and linked works
+    only when their current SCD2 update record supplies a modification timestamp.
+    It is omitted for entities without a current update record; it is not inferred
+    from creation, source capture, crawl, or verification timestamps.
+  - images, videos, `logo`
 - TheatreDB data that ORIF cannot hold is dropped from exports:
   - date-only performances and premieres; month or year premieres
   - critics, sources, `url_plays`, region, venues, founding dates, and quality
@@ -112,3 +140,18 @@ converted to staged records before validation:
 - Productions without a theatre cannot be exported.
 - Without a timed event, character names are lost and actors are listed as
   creators.
+
+## Scraper configuration and ORIF intake
+
+The API is read-only; it does not accept public ORIF submissions or scraper
+configuration changes. Internal crawler configuration is edited by an
+administrator and validated against its configuration and staged-record schemas
+before saving and again before a run. A bounded crawl is not a dry run: it can
+import records under the existing review rules. There is no generated
+configuration endpoint or automatic publication.
+
+Any future self-service authoring must use source-scoped permissions and limits,
+save generated configuration as an inactive draft, show its diff and staged
+validation results, and require explicit human approval before enabling or
+running it. Failed validation or preview must leave the active configuration
+unchanged. This remains a design requirement, not an implemented service.

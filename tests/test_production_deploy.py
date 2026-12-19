@@ -37,6 +37,10 @@ def test_api_compose_routes_and_uses_release_image() -> None:
     assert compose["services"]["app"]["environment"]["THEATERDB_INTERNAL_API_URL"] == "http://api:8000"
     assert "./data/profile-images:/app/data/profile-images" in compose["services"]["app"]["volumes"]
     assert "traefik.http.routers.theater-api.priority=100" in labels
+    assert "traefik.http.routers.theater-api.middlewares=theater-api-rate-limit" in labels
+    assert "traefik.http.middlewares.theater-api-rate-limit.ratelimit.average=${API_RATE_LIMIT_AVERAGE:-120}" in labels
+    assert "traefik.http.middlewares.theater-api-rate-limit.ratelimit.burst=${API_RATE_LIMIT_BURST:-30}" in labels
+    assert "traefik.http.middlewares.theater-api-rate-limit.ratelimit.period=1m" in labels
     assert production["services"]["api"]["image"] == production["services"]["app"]["image"]
     assert "healthcheck" in production["services"]["api"]
 
