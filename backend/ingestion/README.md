@@ -23,6 +23,7 @@ their access terms.
 | Deutscher Theaterverlag (DTVer) | Publisher catalogue | `dtver download` → `dtver import` |
 | BNN | Authorized article snapshots and critique records | `bnn download` → `bnn import` |
 | Theaterkompass | Organization and critique snapshots and import | `theaterkompass download` → `theaterkompass import` |
+| Nachtkritik | Article, roundup and comment snapshots only | `nachtkritik` |
 | Karlsruhe theatre blogs | Article snapshots only; no catalogue importer | `blogspot download` |
 
 Commands are subcommands of `uv run python -m backend.ingestion.<module>`.
@@ -183,6 +184,14 @@ not inferred from search results.
 
 `blogspot download` saves snapshots only. It does not write catalogue records.
 Use it only with permission to download and retain the authors' texts.
+
+### Nachtkritik
+
+`uv run python -m backend.ingestion.nachtkritik --limit 1` downloads a bounded
+sample. Omit `--limit` to traverse the archive. Snapshots separate articles,
+roundup paragraphs and comments; there is no importer or review screen yet.
+The downloader stops rather than silently omit paginated comments. A manifest
+records whether archive traversal completed.
 
 ## Review and managed crawls
 
