@@ -209,7 +209,10 @@ def test_focus_disables_out_of_scope_mention_links(focus_db, monkeypatch):
     with Session(engine) as session:
         singer = session.exec(select(Person).where(Person.name == "Singer")).one()
         singer_id = str(singer.id)
-    previews = [{"kind": "person", "id": str(actor.id)}, {"kind": "person", "id": singer_id}]
+    previews = [
+        {"kind": "person", "id": str(actor.id), "name": actor.name},
+        {"kind": "person", "id": singer_id, "name": "Singer"},
+    ]
     monkeypatch.setenv("THEATERDB_INLINE_LINKING", "1")
     monkeypatch.setattr(mention_view, "_catalog", lambda: SimpleNamespace(candidates=[1]))
     monkeypatch.setattr(mention_view.mentions, "render_description", lambda *args: ("text", previews))

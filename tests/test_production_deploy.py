@@ -124,17 +124,23 @@ def test_deploy_workflow_reports_ssh_status(tmp_path: Path, ssh_status: int) -> 
 
 
 @pytest.mark.parametrize(
-    "command,backup_status,health_status,api_health_status",
+    "command,preflight_status,backup_status,health_status,api_health_status",
     [
-        (IMAGE, "0", "0", "0"),
-        (IMAGE, "1", "0", "0"),
-        (IMAGE + " extra", "0", "0", "0"),
-        (IMAGE, "0", "22", "0"),
-        (IMAGE, "0", "0", "22"),
+        (IMAGE, "0", "0", "0", "0"),
+        (IMAGE, "42", "0", "0", "0"),
+        (IMAGE, "0", "1", "0", "0"),
+        (IMAGE + " extra", "0", "0", "0", "0"),
+        (IMAGE, "0", "0", "22", "0"),
+        (IMAGE, "0", "0", "0", "22"),
     ],
 )
 def test_production_deploy(
-    tmp_path: Path, command: str, backup_status: str, health_status: str, api_health_status: str
+    tmp_path: Path,
+    command: str,
+    preflight_status: str,
+    backup_status: str,
+    health_status: str,
+    api_health_status: str,
 ) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -149,6 +155,7 @@ exit "$HEALTH_STATUS"
 echo "$*" >> "$CALLS"
 case " $* " in
     *" ps --status running -q db "*) echo database ;;
+    *" run --rm --no-deps --entrypoint python app -m backend.db check-upgrade "*) exit "$PREFLIGHT_STATUS" ;;
     *" exec -T db "*) test "$BACKUP_STATUS" = 0 && echo database-backup ;;
     *" ps -q crawl-worker "*) echo worker ;;
     *" inspect "*) echo 'true 0' ;;
@@ -168,6 +175,7 @@ esac
             "HOME": str(tmp_path),
             "CALLS": str(calls),
             "SSH_ORIGINAL_COMMAND": command,
+            "PREFLIGHT_STATUS": preflight_status,
             "BACKUP_STATUS": backup_status,
             "HEALTH_STATUS": health_status,
             "API_HEALTH_STATUS": api_health_status,
@@ -184,6 +192,13 @@ esac
 
     calls_text = calls.read_text()
     backups = list((tmp_path / ".local/state/theatredb/production").glob("*.dump"))
+    if preflight_status != "0":
+        assert result.returncode == int(preflight_status)
+        assert "check-upgrade" in calls_text
+        assert " exec -T db " not in calls_text
+        assert " up -d " not in calls_text
+        assert not backups
+        return
     if backup_status != "0":
         assert result.returncode != 0
         assert " up -d " not in calls_text

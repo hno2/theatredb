@@ -23,6 +23,8 @@ flock -n 9 || fail "Another deployment is already running for $project"
 db=$("${compose[@]}" ps --status running -q db)
 [[ -n $db ]] || fail "No running database for Compose project $project; check the project name and directory"
 "${compose[@]}" pull --policy always app api crawl-worker
+printf 'Checking database migration compatibility with the pulled image...\n'
+"${compose[@]}" run --rm --no-deps --entrypoint python app -m backend.db check-upgrade
 backup=$(mktemp "$state_dir/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
 trap 'rm -f -- "$backup"' EXIT
 "${compose[@]}" exec -T db sh -ec '

@@ -199,6 +199,29 @@ def test_migrations_match_models(postgres) -> None:
     assert db.main(["status"]) == 0
 
 
+def test_check_upgrade_accepts_current_revision(monkeypatch, capsys) -> None:
+    engine = create_engine("sqlite://")
+    scripts = ScriptDirectory.from_config(user_management.alembic_config())
+    with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+        connection.exec_driver_sql("INSERT INTO alembic_version VALUES (?)", (scripts.get_current_head(),))
+    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+
+    assert db.main(["check-upgrade"]) == 0
+    assert "can upgrade to image head" in capsys.readouterr().out
+
+
+def test_check_upgrade_rejects_unknown_database_revision(monkeypatch, capsys) -> None:
+    engine = create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+        connection.exec_driver_sql("INSERT INTO alembic_version VALUES ('unknown')")
+    monkeypatch.setattr(user_management, "_get_engine", lambda: engine)
+
+    assert db.main(["check-upgrade"]) == 1
+    assert "Database revision unknown cannot upgrade to image head" in capsys.readouterr().err
+
+
 def test_social_migration_preserves_dates_and_backfills_protected_lists(postgres) -> None:
     with postgres.begin() as connection:
         config = user_management.alembic_config(connection)

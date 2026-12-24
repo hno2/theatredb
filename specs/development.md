@@ -466,8 +466,9 @@ the workflow as a workaround.
    package public in GHCR so it can pull without a registry credential. The
    image contains public source, not the server's `.env` or database.
 2. Each deployment pulls the same digest for `app`, `api` and `crawl-worker`,
-   backs up PostgreSQL, and replaces those containers. The app
-   applies migrations at startup; deployment waits for its health check before
+   verifies that image can upgrade the live database, backs up PostgreSQL, and
+   replaces those containers. A failed compatibility check leaves containers
+   untouched. The app applies migrations at startup; deployment waits for its health check before
    starting the API and worker. The API is publicly routed at
    `https://theater.simonklug.de/api/`, with documentation at `/docs`.
    Expect a short interruption, and avoid
