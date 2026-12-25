@@ -5,8 +5,32 @@ services:
       THEATERDB_ENV: production
     volumes:
       - ./data/streamlit:/home/nonroot/.streamlit:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8501/app/_stcore/health', timeout=3).close()"]
+    labels:
+      traefik.http.routers.theater.rule: "Host(`theater.simonklug.de`) && (Path(`/app`) || PathPrefix(`/app/`))"
+      traefik.http.routers.theater.priority: "20"
+      traefik.http.routers.theater.middlewares: theater-compress
+      traefik.http.routers.theater-legacy.rule: "Host(`theater.simonklug.de`)"
+      traefik.http.routers.theater-legacy.priority: "1"
+      traefik.http.routers.theater-legacy.entrypoints: websecure
+      traefik.http.routers.theater-legacy.tls.certresolver: letsencrypt
+      traefik.http.routers.theater-legacy.middlewares: theater-app-prefix
+      traefik.http.routers.theater-legacy.service: theater
+      traefik.http.middlewares.theater-app-prefix.redirectregex.regex: "^https?://theater[.]simonklug[.]de/(.*)"
+      traefik.http.middlewares.theater-app-prefix.redirectregex.replacement: "https://theater.simonklug.de/app/$${1}"
+      traefik.http.middlewares.theater-app-prefix.redirectregex.permanent: "true"
+      traefik.http.middlewares.theater-compress.compress: "true"
   api:
     image: ${THEATREDB_IMAGE:?Set THEATREDB_IMAGE to the release image digest}
+    labels:
+      traefik.http.routers.theater-api.middlewares: theater-api-rate-limit,theater-compress
+      traefik.http.routers.theater-public.rule: "Host(`theater.simonklug.de`) && (Path(`/`) || Path(`/datenschutz`) || Path(`/datenschutz/`))"
+      traefik.http.routers.theater-public.priority: "200"
+      traefik.http.routers.theater-public.entrypoints: websecure
+      traefik.http.routers.theater-public.tls.certresolver: letsencrypt
+      traefik.http.routers.theater-public.middlewares: theater-compress
+      traefik.http.routers.theater-public.service: theater-api
     environment:
       THEATERDB_ENV: production
     healthcheck:

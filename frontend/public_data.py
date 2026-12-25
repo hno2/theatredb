@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
 from threading import Lock
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, Protocol, TypedDict, cast
 
 import streamlit as st
 from sqlalchemy import event
@@ -15,6 +15,8 @@ from sqlmodel import SQLModel
 
 from backend import entity_management, user_management
 from backend.entity_management import CatalogModel
+from backend.focus import entity_filter
+from backend.models import Award, Organization, Person, Production, Source, Text
 from backend.taxonomy import facet_options
 from frontend.focus import focused
 
@@ -70,6 +72,60 @@ def public_facet_options() -> dict[str, list[tuple[str, str]]]:
     """Share active taxonomy options across public filters."""
     with user_management.get_session() as session:
         return facet_options(session)
+
+
+@public_cache
+def homepage_organization_coverage(
+    verified_only: bool,
+) -> tuple[int, int, int, list[tuple[str, str, int]]]:
+    """Cache public homepage coverage aggregates."""
+    return entity_management.organization_coverage(verified_only=verified_only, focused=focused())
+
+
+@public_cache
+def homepage_entity_counts() -> dict[type[SQLModel], int]:
+    """Cache public homepage entity counts."""
+    return entity_management.count_entities_many(Production, Person, Text, Award, Source, focused=focused())
+
+
+class HomepageOrganization(TypedDict):
+    """Public fields needed by the homepage map and directory."""
+
+    id: str
+    name: str
+    address_locality: str | None
+    address_country: str | None
+    latitude: float | None
+    longitude: float | None
+
+
+def homepage_organization_records(search: str, verified_only: bool) -> list[HomepageOrganization]:
+    """Cache the initial directory; leave live search queries uncached."""
+    if search:
+        return _load_homepage_organization_records(search, verified_only)
+    return _homepage_initial_organization_records(verified_only)
+
+
+@public_cache
+def _homepage_initial_organization_records(verified_only: bool) -> list[HomepageOrganization]:
+    return _load_homepage_organization_records("", verified_only)
+
+
+def _load_homepage_organization_records(search: str, verified_only: bool) -> list[HomepageOrganization]:
+    filters: tuple[ColumnElement[bool], ...] = (entity_management.verified_organization_filter(),) if verified_only else ()
+    if focused():
+        filters += (entity_filter(Organization),)
+    return [
+        {
+            "id": str(organization.id),
+            "name": organization.name,
+            "address_locality": organization.address_locality,
+            "address_country": organization.address_country,
+            "latitude": organization.latitude,
+            "longitude": organization.longitude,
+        }
+        for organization in entity_management.list_matching_entities(Organization, search, filters=filters)
+    ]
 
 
 type FilterKey = tuple[tuple[str, MutableMapping[str, Any]], ...]

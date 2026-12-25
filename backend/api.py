@@ -3,11 +3,12 @@
 import datetime as dt
 from collections.abc import Awaitable, Callable
 from itertools import starmap
+from pathlib import Path as FilePath
 from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import func, tuple_
 from sqlmodel import SQLModel, col, select
 
@@ -32,6 +33,7 @@ RATE_LIMITED: dict[int | str, dict[str, Any]] = {
     429: {"description": "Public request limit exceeded; retry after a short delay."}
 }
 ORIF_STANDARD_URL = "https://buehnenverein.github.io/open-repertoire/"
+PUBLIC_SITE = FilePath(__file__).resolve().parents[1] / "frontend" / "static" / "site"
 
 
 class CatalogPage(SQLModel):
@@ -128,7 +130,26 @@ async def cache_public_api_responses(
         response.headers["Cache-Control"] = (
             "public, max-age=60, stale-while-revalidate=300" if response.status_code == 200 else "no-store"
         )
+    elif request.method in {"GET", "HEAD"} and request.url.path in {"/", "/datenschutz", "/datenschutz/"}:
+        response.headers["Cache-Control"] = (
+            "public, max-age=300, s-maxage=300, stale-while-revalidate=60"
+            if response.status_code == 200
+            else "no-store"
+        )
     return response
+
+
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+def public_homepage() -> FileResponse:
+    """Serve the public landing page without starting a Streamlit session."""
+    return FileResponse(PUBLIC_SITE / "index.html")
+
+
+@app.api_route("/datenschutz", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/datenschutz/", methods=["GET", "HEAD"], include_in_schema=False)
+def public_privacy_policy() -> FileResponse:
+    """Serve the dedicated, crawler-readable privacy policy."""
+    return FileResponse(PUBLIC_SITE / "datenschutz.html")
 
 
 @app.post("/internal/language", include_in_schema=False, dependencies=[Depends(require_internal_token)])

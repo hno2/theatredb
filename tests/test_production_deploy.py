@@ -20,6 +20,8 @@ def test_api_compose_routes_and_uses_release_image() -> None:
     production = yaml.safe_load((ROOT / "deploy" / "compose.production.yml").read_text())
     api = compose["services"]["api"]
     labels = api["labels"]
+    app_labels = compose["services"]["app"]["labels"]
+    all_labels = labels + app_labels
     assert api["command"] == [
         "uvicorn",
         "backend.api:app",
@@ -37,11 +39,26 @@ def test_api_compose_routes_and_uses_release_image() -> None:
     assert compose["services"]["app"]["environment"]["THEATERDB_INTERNAL_API_URL"] == "http://api:8000"
     assert "./data/profile-images:/app/data/profile-images" in compose["services"]["app"]["volumes"]
     assert "traefik.http.routers.theater-api.priority=100" in labels
-    assert "traefik.http.routers.theater-api.middlewares=theater-api-rate-limit" in labels
+    assert "traefik.http.routers.theater-api.middlewares=theater-api-rate-limit,theater-compress" in labels
+    assert "Path(`/`) || Path(`/datenschutz`) || Path(`/datenschutz/`)" in next(
+        label for label in all_labels if "routers.theater-public.rule=" in label
+    )
+    assert "traefik.http.routers.theater-public.service=theater-api" in all_labels
+    assert "Path(`/app`) || PathPrefix(`/app/`)" in next(
+        label for label in all_labels if "routers.theater.rule=" in label
+    )
+    assert "traefik.http.routers.theater-legacy.middlewares=theater-app-prefix" in all_labels
+    assert "traefik.http.middlewares.theater-compress.compress=true" in all_labels
     assert "traefik.http.middlewares.theater-api-rate-limit.ratelimit.average=${API_RATE_LIMIT_AVERAGE:-120}" in labels
     assert "traefik.http.middlewares.theater-api-rate-limit.ratelimit.burst=${API_RATE_LIMIT_BURST:-30}" in labels
     assert "traefik.http.middlewares.theater-api-rate-limit.ratelimit.period=1m" in labels
     assert production["services"]["api"]["image"] == production["services"]["app"]["image"]
+    assert production["services"]["app"]["labels"]["traefik.http.routers.theater.rule"].endswith(
+        "PathPrefix(`/app/`))"
+    )
+    assert (
+        production["services"]["api"]["labels"]["traefik.http.routers.theater-public.service"] == "theater-api"
+    )
     assert "healthcheck" in production["services"]["api"]
 
 
@@ -82,7 +99,7 @@ def test_public_health_retries_transient_404() -> None:
             curl_line = next(line for line in SCRIPT.read_text().splitlines() if line.startswith("curl "))
             args = shlex.split(curl_line.removesuffix(" \\"))
             result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - Local test server only.
-                [*args, f"http://127.0.0.1:{server.server_port}/_stcore/health"],
+                [*args, f"http://127.0.0.1:{server.server_port}/app/_stcore/health"],
                 capture_output=True,
                 text=True,
                 check=False,

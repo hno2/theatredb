@@ -112,6 +112,32 @@ def test_list_search_and_get_reuse_public_catalog(client, api_db, resource, quer
     assert client.delete(f"/api/{resource}/{api_db[resource]}").status_code == 405
 
 
+def test_public_landing_and_privacy_pages_are_cacheable_html(client):
+    homepage = client.get("/")
+    assert homepage.status_code == 200
+    assert homepage.headers["content-type"].startswith("text/html")
+    assert homepage.headers["cache-control"] == (
+        "public, max-age=300, s-maxage=300, stale-while-revalidate=60"
+    )
+    assert "<h1>Abendzettel</h1>" in homepage.text
+    assert 'href="/app/"' in homepage.text
+    assert 'href="/datenschutz"' in homepage.text
+
+    privacy = client.get("/datenschutz")
+    assert privacy.status_code == 200
+    assert privacy.headers["content-type"].startswith("text/html")
+    assert privacy.headers["cache-control"] == homepage.headers["cache-control"]
+    assert "<h1>Datenschutzerklärung</h1>" in privacy.text
+    assert "E-Mail-Adresse" in privacy.text
+    assert "ausgewählte Listen" in privacy.text
+    assert "Nutzungsanalyse" in privacy.text
+    for path in ("/", "/datenschutz", "/datenschutz/"):
+        head = client.head(path)
+        assert head.status_code == 200
+        assert head.headers["cache-control"] == homepage.headers["cache-control"]
+        assert not head.content
+
+
 def test_details_preserve_relationships_redaction_and_merged_ids(client, api_db):
     production = client.get(f"/api/productions/{api_db['productions']}").json()
     assert production["organization"]["name"] == "Test Theatre"

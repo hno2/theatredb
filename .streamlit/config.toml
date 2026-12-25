@@ -6,6 +6,7 @@ toolbarMode = "minimal"
 
 [server]
 headless=true
+baseUrlPath = "app"
 # Serves frontend/static; fonts are self-hosted so no visitor data goes to Google Fonts.
 enableStaticServing = true
 

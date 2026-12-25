@@ -39,7 +39,7 @@ services:
       DATABASE_URL: ""
       THEATERDB_INTERNAL_API_URL: http://api:8000
     healthcheck:
-      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3).close()"]
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8501/app/_stcore/health', timeout=3).close()"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -51,11 +51,22 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=web"
-      - "traefik.http.routers.theater.rule=Host(`theater.simonklug.de`)"
-      - "traefik.http.routers.theater.priority=1"
+      - "traefik.http.routers.theater.rule=Host(`theater.simonklug.de`) && (Path(`/app`) || PathPrefix(`/app/`))"
+      - "traefik.http.routers.theater.priority=20"
       - "traefik.http.routers.theater.entrypoints=websecure"
       - "traefik.http.routers.theater.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.theater.middlewares=theater-compress"
       - "traefik.http.services.theater.loadbalancer.server.port=8501"
+      - "traefik.http.routers.theater-legacy.rule=Host(`theater.simonklug.de`)"
+      - "traefik.http.routers.theater-legacy.priority=1"
+      - "traefik.http.routers.theater-legacy.entrypoints=websecure"
+      - "traefik.http.routers.theater-legacy.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.theater-legacy.middlewares=theater-app-prefix"
+      - "traefik.http.routers.theater-legacy.service=theater"
+      - "traefik.http.middlewares.theater-app-prefix.redirectregex.regex=^https?://theater[.]simonklug[.]de/(.*)"
+      - "traefik.http.middlewares.theater-app-prefix.redirectregex.replacement=https://theater.simonklug.de/app/$${1}"
+      - "traefik.http.middlewares.theater-app-prefix.redirectregex.permanent=true"
+      - "traefik.http.middlewares.theater-compress.compress=true"
 
   api:
     build: .
@@ -83,13 +94,19 @@ services:
       - "traefik.docker.network=web"
       - "traefik.http.routers.theater-api.rule=Host(`theater.simonklug.de`) && (Path(`/api`) || PathPrefix(`/api/`) || Path(`/docs`) || Path(`/redoc`) || Path(`/openapi.json`))"
       - "traefik.http.routers.theater-api.priority=100"
-      - "traefik.http.routers.theater-api.middlewares=theater-api-rate-limit"
+      - "traefik.http.routers.theater-api.middlewares=theater-api-rate-limit,theater-compress"
       - "traefik.http.routers.theater-api.entrypoints=websecure"
       - "traefik.http.routers.theater-api.tls.certresolver=letsencrypt"
       - "traefik.http.middlewares.theater-api-rate-limit.ratelimit.average=${API_RATE_LIMIT_AVERAGE:-120}"
       - "traefik.http.middlewares.theater-api-rate-limit.ratelimit.period=1m"
       - "traefik.http.middlewares.theater-api-rate-limit.ratelimit.burst=${API_RATE_LIMIT_BURST:-30}"
       - "traefik.http.services.theater-api.loadbalancer.server.port=8000"
+      - "traefik.http.routers.theater-public.rule=Host(`theater.simonklug.de`) && (Path(`/`) || Path(`/datenschutz`) || Path(`/datenschutz/`))"
+      - "traefik.http.routers.theater-public.priority=200"
+      - "traefik.http.routers.theater-public.entrypoints=websecure"
+      - "traefik.http.routers.theater-public.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.theater-public.middlewares=theater-compress"
+      - "traefik.http.routers.theater-public.service=theater-api"
 
   crawl-worker:
     build: .

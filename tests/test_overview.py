@@ -11,7 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from backend import user_management
 from backend.data_quality import apply_quality_action
-from backend.models import Organization, Person, Production
+from backend.models import Award, Organization, Person, Production, Source, Text
 from frontend.views import overview
 
 OVERVIEW_SCRIPT = "from frontend.views.overview import render_overview\nrender_overview()"
@@ -50,7 +50,18 @@ def test_coordinate_validation(lat: float | None, lon: float | None, expected: b
 
 def test_directory_preserves_missing_coordinates_and_links() -> None:
     org = Organization(name="Theater & Bühne", address_locality=" Wien ", address_country=" Österreich ")
-    data = overview.organization_data([org])
+    data = overview.organization_data(
+        [
+            {
+                "id": str(org.id),
+                "name": org.name,
+                "address_locality": org.address_locality,
+                "address_country": org.address_country,
+                "latitude": org.latitude,
+                "longitude": org.longitude,
+            }
+        ]
+    )
     assert len(data) == 1
     row = data.iloc[0]
     assert row["city"] == "Wien"
@@ -63,7 +74,17 @@ def test_directory_preserves_missing_coordinates_and_links() -> None:
 @pytest.mark.parametrize("positions", [[(0, 0)], [(48, 16), (48, 16)], [(48, 16), (52, 13)]])
 def test_map_supports_single_shared_and_multiple_locations(positions: list[tuple[float, float]]) -> None:
     data = overview.organization_data(
-        [Organization(name=f"Theater {i}", latitude=lat, longitude=lon) for i, (lat, lon) in enumerate(positions)]
+        [
+            {
+                "id": str(i),
+                "name": f"Theater {i}",
+                "address_locality": None,
+                "address_country": None,
+                "latitude": lat,
+                "longitude": lon,
+            }
+            for i, (lat, lon) in enumerate(positions)
+        ]
     )
     points = data.drop(columns="detail").to_dict("records")
     app = AppTest.from_string(
@@ -123,8 +144,8 @@ def homepage(monkeypatch: pytest.MonkeyPatch, tmp_path) -> Iterator[HomepageFixt
         session.commit()
     monkeypatch.setattr(
         overview,
-        "count_entities_many",
-        lambda *models, **kwargs: {model: {Production: 1234, Person: 27}.get(model, 0) for model in models},
+        "homepage_entity_counts",
+        lambda: {Production: 1234, Person: 27, Text: 0, Award: 0, Source: 0},
     )
     app = AppTest.from_string(OVERVIEW_SCRIPT)
     app.query_params["verified_only"] = "0"
@@ -189,9 +210,13 @@ def test_selected_marker_has_internal_detail_link(homepage: HomepageFixture, mon
 
 
 def test_empty_homepage(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(overview, "list_matching_entities", lambda *args, **kwargs: [])
-    monkeypatch.setattr(overview, "organization_coverage", lambda **kwargs: (0, 0, 0, []))
-    monkeypatch.setattr(overview, "count_entities_many", lambda *models, **kwargs: dict.fromkeys(models, 0))
+    monkeypatch.setattr(overview, "homepage_organization_records", lambda *args, **kwargs: [])
+    monkeypatch.setattr(overview, "homepage_organization_coverage", lambda _: (0, 0, 0, []))
+    monkeypatch.setattr(
+        overview,
+        "homepage_entity_counts",
+        lambda: dict.fromkeys((Production, Person, Text, Award, Source), 0),
+    )
     app = AppTest.from_string(OVERVIEW_SCRIPT).run()
     assert not app.exception
     assert all(metric.value == "0" for metric in app.metric)

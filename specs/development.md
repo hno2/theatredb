@@ -97,7 +97,7 @@ Streamlit's native OIDC (`st.login`). Configure a provider in the ignored
 
 ```toml
 [auth]
-redirect_uri = "http://localhost:8501/oauth2callback"
+redirect_uri = "http://localhost:8501/app/oauth2callback"
 cookie_secret = "REPLACE_WITH_A_STRONG_RANDOM_SECRET"
 
 [auth.google]
@@ -107,6 +107,15 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
 ```
 
 For production, use a separate OIDC client, cookie secret and HTTPS redirect URI.
+The Streamlit app is served under `/app`; keep the landing page at `/` and the
+standalone privacy policy at `/datenschutz`. Set the production OIDC redirect
+URI to `https://theater.simonklug.de/app/oauth2callback` and register that exact
+URI with Google. Local Streamlit URLs use `http://localhost:8501/app/`.
+Before the first release with this route layout, install the updated
+`deploy-production` helper and `compose.production.yml` on the server; the
+deployment workflow uses those operator-managed copies. Update the production
+OIDC `redirect_uri` and Google's authorized redirect URI before enabling login
+on the new path.
 The production Compose override mounts `data/streamlit` from the production
 checkout read-only at `/home/nonroot/.streamlit` in the app container, where
 Streamlit reads its global secrets. Without a secrets file, browsing remains
@@ -344,7 +353,7 @@ THEATREDB_IMAGE=$(docker inspect --format '{{.Config.Image}}' "$(docker compose 
 export THEATREDB_IMAGE
 docker compose -p "$PROJECT" -f docker-compose.yml -f /usr/local/lib/theatredb/compose.production.yml \
   up -d --no-deps --no-build --wait app
-curl -fsS https://theater.simonklug.de/_stcore/health
+curl -fsS https://theater.simonklug.de/app/_stcore/health
 ```
 
 Verify a pageview in Umami, then test the legal page's opt-out in the same

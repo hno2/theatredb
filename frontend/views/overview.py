@@ -4,34 +4,33 @@ from typing import cast
 import pandas as pd
 import streamlit as st
 
-from backend.entity_management import (
-    count_entities_many,
-    list_matching_entities,
-    organization_coverage,
-    verified_organization_filter,
-)
-from backend.focus import entity_filter
-from backend.models import Award, Organization, Person, Production, Source, Text
+from backend.models import Award, Person, Production, Source, Text
 from backend.reconciliation import stable_digest
 from frontend.focus import focused
 from frontend.i18n import gettext_text as _
+from frontend.public_data import (
+    HomepageOrganization,
+    homepage_entity_counts,
+    homepage_organization_coverage,
+    homepage_organization_records,
+)
 from frontend.views.catalog_map import theatre_map
 from frontend.views.helpers import entity_anchor, entity_url, has_coordinates, theatre_city
 from frontend.views.settings import render_verified_toggle, verified_only
 
 
-def organization_data(organizations: list[Organization]) -> pd.DataFrame:
+def organization_data(organizations: list[HomepageOrganization]) -> pd.DataFrame:
     """Prepare directory records, including organizations without coordinates."""
     return pd.DataFrame(
         [
             {
-                "id": str(org.id),
-                "name": org.name,
-                "city": theatre_city(org.name, org.address_locality),
-                "country": (org.address_country or "").strip(),
-                "lat": org.latitude,
-                "lon": org.longitude,
-                "detail": entity_url("organization", str(org.id), name=org.name),
+                "id": org["id"],
+                "name": org["name"],
+                "city": theatre_city(org["name"], org["address_locality"]),
+                "country": (org["address_country"] or "").strip(),
+                "lat": org["latitude"],
+                "lon": org["longitude"],
+                "detail": entity_url("organization", org["id"], name=org["name"]),
             }
             for org in organizations
         ],
@@ -67,10 +66,7 @@ def _render_theatre_search(only_verified: bool, total: int) -> None:
         bind="query-params",
     ).strip()
     render_verified_toggle("_map_verified_only")
-    filters = (verified_organization_filter(),) if only_verified else ()
-    if focused():
-        filters += (entity_filter(Organization),)
-    data = organization_data(list_matching_entities(Organization, search, filters=filters))
+    data = organization_data(homepage_organization_records(search, only_verified))
     positions = data[["lat", "lon"]].itertuples(index=False, name=None)
     visible = data.take([index for index, valid in enumerate(starmap(has_coordinates, positions)) if valid])
 
@@ -127,8 +123,8 @@ def render_overview() -> None:
     )
 
     only_verified = verified_only()
-    total, positioned, places, top = organization_coverage(verified_only=only_verified, focused=focused())
-    counts = count_entities_many(Production, Person, Text, Award, Source, focused=focused())
+    total, positioned, places, top = homepage_organization_coverage(only_verified)
+    counts = homepage_entity_counts()
 
     st.space("small")
     metrics = [
